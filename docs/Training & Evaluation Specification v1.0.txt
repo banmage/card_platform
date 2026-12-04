@@ -1,0 +1,808 @@
+# Training & Evaluation Specification v1.0
+
+> **文档性质**：下游规格文档，依据《拱猪 AI 策略训练与竞技平台技术设计文档 v1.1》（下称“TDD v1.1”）第 4.6、12、13、14、18 章及第 22 章编写，落实 TDD v1.1 中训练引擎、评估引擎、matchPair 公平性、同牌换位、配对差值、策略重演、训练/验证/排名分离、防探测等约束。  
+> **权威顺序**：`R-xx` 硬规则 > 合法出牌集合 > 公开硬事实 > 规则基线 `PLG/OPS/CFG/AC` > TDD v1.1 > 本规格。本规格不得与 `R-xx` 冲突；冲突时以规则基线为准；与 TDD v1.1 冲突时以 TDD v1.1 为准。  
+> **适用范围**：训练引擎、评估引擎、比赛大厅 `MatchScheduler`、`RankingService` 的训练/评估/排名相关功能；策略包、游戏插件、裁判引擎的接口在各自规格中定义，本规格只定义训练/评估如何调用它们。  
+> **版本**：v1.0（2026-12-04 评审修订；不改变版本号，修订内容见下方修订记录）。  
+> **适用对象**：训练引擎实现者、评估引擎实现者、RankingService 实现者、策略训练者、测试与审计人员。
+
+**修订记录**
+
+| 版本 | 主要变更 |
+|---|---|
+| v1.0 | 初版。 |
+| v1.0-r1（评审修订） | 评估/训练请求改用 `StrategyRef`（支持 `profileRevisionId`）；`StrategyBinding`/`DecisionRecord`/训练记录增加 `paramsHash`；重演校验冻结配置；补充同包不同 Profile 对比、默认策略/声明式包引用与 `seedSet[k]` 下标映射。 |
+
+---
+
+## 1. 文档定位
+
+### 1.1 本规格解决什么
+
+本规格定义“AI 策略训练与评估”的**可执行契约**，回答：
+
+- 训练引擎如何申请牌例、调度对弈、收集轨迹、产出新策略包；
+- 评估引擎如何组织固定/随机牌例、matchPair 同牌换位、多座位轮换、交叉对战；
+- matchPair 在 5 局制可变副数下如何保证公平（按局 seedSet、前缀公平性）；
+- 配对差值 `ΔA` 如何计算、如何统计、如何避免非零和与局对齐问题；
+- 训练集/验证集/排名集如何分离，如何防探测；
+- 策略重演如何用于抽检/争议，如何处理回退/停用注入；
+- 训练数据授权、隐私、对手池；
+- 验收用例。
+
+### 1.2 与 TDD v1.1 的对应
+
+| TDD v1.1 | 本规格 |
+|---|---|
+| 第 4.6 节 层级关系与可变副数 | 第 6 章 matchPair 公平性 |
+| 第 12 章 比赛大厅 | 第 5、6、8 章 |
+| 第 13 章 训练引擎 | 第 3、4、5、7 章 |
+| 第 14 章 评估引擎 | 第 6、7、8 章 |
+| 第 18.3 节 策略重演 | 第 9 章 |
+| 第 22 章 PLAT-06/15/28/32 | 第 12 章 |
+
+### 1.3 不在本规格范围
+
+- 具体 AI 算法（规则、MCTS、RL、NN 等）；
+- 策略包格式、Profile 与默认策略（见《Strategy Package & Profile Specification》）；
+- 策略接口 ABI（见《Strategy Interface Specification》）；
+- 游戏规则插件接口（见《Game Plugin Specification》）；
+- 具体排名算法（ELO/TrueSkill 等）的数学实现；本规格只定义输入、输出和统计口径；
+- 商业运营策略（赛季长度、奖励、定价）。
+
+---
+
+## 2. 术语与引用
+
+| 术语 | 定义 |
+|---|---|
+| 训练引擎 / Training Engine | 调度自对弈/多策略对弈、收集轨迹、训练模型、产出策略包草稿 |
+| 评估引擎 / Evaluation Engine | 组织固定/随机牌例、matchPair、统计配对差值、生成评估报告 |
+| MatchScheduler | 比赛大厅模块，负责调度 matchPair，只持 `seedSetId` 不透明引用 |
+| RankingService | 比赛大厅模块，负责排名结果管理 |
+| `Match` | 一场完整比赛（盘），MVP 固定 5 局制 |
+| `Round` | 一局（画猪头段），可含多副 |
+| `Board` | 一副牌（MVP 合并 `Deal`） |
+| `MatchPair` | 同牌例序列、换位重赛的两场 |
+| `seedSet` | 按局分段预生成的 `dealSeed` 序列；`seedSet[k][j]` 为第 `k+1` 局第 `j+1` 副（数组下标从 0 起，`roundIndex` 从 1 起） |
+| `seedSetId` | `seedSet` 的不透明引用；MatchScheduler 只持此，不持 `dealSeed` |
+| `prefixLength_k` | 第 `k+1` 局（下标 `k`）两场 Match 实际消耗副数的较小值 |
+| `ΔA` | 策略 A 在 Match 1 与 Match 2 的配对差值 |
+| `Score(A, M)` | 策略 A 在 Match M 所控制座位的累计正式成绩 |
+| TRAIN / VALIDATION / RANKING | 训练集 / 验证集 / 排名集 |
+| `DecisionRecord` | 单次决策记录，用于策略重演；含 `profileRevisionId`、`paramsHash`、`engineKind` |
+| `FallbackStatus` | 回退状态枚举（见《Strategy Interface Specification》第 10.4 节） |
+| `StrategyRef` | 策略引用；评估/训练请求写作 `{packageId, version, checksum?, profileRevisionId?}`；`checksum` 缺省时由 registry 补全；支持同包不同 Profile |
+| `StrategyBinding` | 开赛冻结的 `{packageRef, profileRevisionId?, paramsHash, engineKind, interpreterApiVersion?, interpreterVersion?}` |
+| `StrategyProfile` | 用户对某个策略包的参数与规则开关配置，追加式 revision |
+| `paramsHash` | 生效参数与规则开关的规范化哈希；用于冻结、重演与报告 |
+
+**引用规则基线**：`R-xx`、`PLG-xx`、`OPS-xx`、`CFG-xx`、`AC-xx` 均指《拱猪单机版规则基线文档 v1.0》对应条款。
+
+---
+
+## 3. 训练引擎
+
+### 3.1 职责
+
+- 申请牌例（不接触 `dealSeed`）；
+- 调度自对弈/多策略对弈；
+- 收集轨迹；
+- 训练模型、产出新策略包草稿；
+- 不负责规则裁决；所有对局由裁判执行。
+
+### 3.2 权限边界
+
+| 资源 | 训练引擎权限 |
+|---|---|
+| `dealSeed` / `seedSet` | **不可读**；只能申请牌例句柄 |
+| 牌例句柄 | 可读；含 `seedSetId`、局/副序号、`dealSeedHash`（审计哈希，非明文） |
+| `GameState` | 不可读 |
+| `Observation` | 可读（自己控制的座位） |
+| `GameEvent` 公开视图 | 可读 |
+| `GameEvent` 审计日志 | 不可读（除平台审计角色） |
+| 策略包 | 可读自己训练的包；不可读未授权其他包 |
+| 训练数据 | 可读自己授权的数据；不可读他人未授权数据 |
+
+**硬规则**：训练引擎永远不接触 `dealSeed` 明文；牌例由裁判生成，训练引擎拿到的是**不透明句柄**，只能转交给 `MatchScheduler` 启动对局。
+
+### 3.3 牌例申请
+
+```text
+TrainingEngine.requestBoards(request):
+  request:
+    gameId
+    ruleSetId
+    matchCount
+    boardsPerMatch          // 预生成数量，必须 ≥ 实际可能消耗
+    seedSetPurpose          // TRAIN | VALIDATION | RANKING（训练引擎只能用 TRAIN/VALIDATION）
+  response:
+    seedSetHandles: [
+      { seedSetId, matchCount, boardsPerMatch, dealSeedSetHash, dealSeedHashPerBoard[] }
+    ]
+```
+
+**约束**：
+
+- 训练引擎只能申请 `TRAIN`/`VALIDATION` 用途的牌例；`RANKING` 由评估引擎/`RankingService` 申请，训练引擎不可申请；
+- `boardsPerMatch` 必须 ≥ 5 局 × 20 副 = 100（`CFG-02` 上限），加安全余量；MVP 默认 120；
+- `dealSeedHashPerBoard` 是每副 `dealSeed` 的审计哈希（加盐），**不可反推 `dealSeed`**；
+- `seedSetHandles` 只返回句柄，不返回 `dealSeed` 明文；
+- 训练引擎不得请求同一 `seedSetId` 用于不同用途（TRAIN/VALIDATION 分离）。
+
+### 3.4 训练模式
+
+| 模式 | 说明 | MVP |
+|---|---|---|
+| 自对弈 | 同一策略包南北 vs 东西，同牌换位 | 是 |
+| 版本池 | 历史版本 + 当前版本混合对弈 | 是 |
+| 异质对弈 | A 策略 vs B 策略，同牌换位 | 是 |
+| 固定陪练 | 内置默认策略（`role=DEFAULT`，出厂内容可为基线 AI）、OPS-02 回退策略 | 是 |
+| 课程学习 | 简单牌例到复杂牌例 | V1 |
+| 多策略种群 | 多风格策略混合 | V2 |
+
+### 3.5 训练调度
+
+```text
+TrainingEngine.scheduleJob(job):
+  job:
+    jobId
+    strategyPackageId / version
+    mode: SELF_PLAY | VERSION_POOL | HETEROGENEOUS | FIXED_SPARRING | CURRICULUM
+    opponentPool: FIXED_OPPONENT | VERSION_POOL | RANDOM_OPPONENT
+    matchPairCount
+    seedSetPurpose: TRAIN
+    resourceQuota
+  → 生成 TrainingTask 队列
+  → MatchScheduler 按配额取任务
+  → 裁判执行对局，写事件日志
+  → 训练引擎读取授权轨迹
+```
+
+**约束**：
+
+- 训练任务走**批量执行接口**，不走真人联网 WebSocket；
+- 训练 Worker 独立进程/节点、独立队列、独立资源配额（`CFG-28`）；
+- 训练任务不得占用在线比赛执行资源配额；
+- 同 `matchPair` 两场必须使用同一 `seedSet`、同一规则版本、同一 `StrategyBinding`（含 `packageId`/`version`/`checksum`/`profileRevisionId`/`paramsHash`）；
+- 训练引擎不得在训练过程中修改策略包或 Profile（版本与配置冻结到任务结束）。
+
+### 3.6 对手池（MVP 三种）
+
+| 配置 | 说明 | 约束 |
+|---|---|---|
+| `FIXED_OPPONENT` | 固定对手包版本 | 必须已 `ENABLED`；版本固定到任务结束 |
+| `VERSION_POOL` | 历史版本池随机抽取 | 池内版本必须已 `ENABLED` 或 `DISABLED`（保留回放）；不得抽取 `RETIRED` 用于新对局 |
+| `RANDOM_OPPONENT` | 从已启用包中随机抽取 | 必须已 `ENABLED`；抽取可审计、可复现（用 `decisionSeed` 派生选择） |
+
+完整对手池/搭档池生态列 V2。
+
+### 3.7 训练产出
+
+- 训练产出新策略包草稿（`packageId + version` 新版本）；
+- 草稿必须经校验、签名后进入策略仓库；
+- 新版本必须用**独立验证集**验证，不能只用训练牌例；
+- 训练记录类型区分 `SELF_REPORTED` / `PLATFORM_VERIFIED`（TDD v1.1 第 15.2 节）；
+- 排名前冻结策略包与 Profile（见《Strategy Package & Profile Specification》第 8、9 章）；
+- 训练引擎可直接产出 `declarative` 纯数据包（调优权重），与 wasm 包一样进入策略仓库；MVP-1/2 即可安装与 PK。
+
+---
+
+## 4. 训练数据
+
+### 4.1 数据格式
+
+```text
+TrainingRecord
+  matchId
+  pairId
+  seedSetId
+  dealSeedHash              // 审计哈希，非明文
+  roundIndex
+  boardIndex
+  trickIndex?
+  phase
+  decisionPoint
+  observationHash
+  legalActionsHash
+  canonicalActionHash
+  deltaFromSeq
+  deltaToSeq
+  submittedAction
+  fallbackStatus
+  result: WIN | LOSS | DRAW
+  scoreDelta
+  runtimeVersion
+  strategyPackageId
+  strategyVersion
+  profileRevisionId?        // 使用 Profile 时记录，格式 "<profileId>@<revision>"
+  paramsHash                // 生效参数+开关的规范化哈希
+  engineKind                // DECLARATIVE | WASM
+  interpreterApiVersion?    // declarative 解释器 API 主版本，如 "pig.declarative/1"
+  interpreterVersion?       // declarative 解释器精确 build，如 "1.0.3"
+```
+
+**约束**：
+
+- 训练记录按 `strategyPackageId` + `seat` 隔离；A 的轨迹不泄露给 B，除非双方授权；
+- `dealSeedHash` 加盐，`dealSeed` 熵 ≥128 bit，不可离线暴力枚举；
+- `submittedAction` 必须是 `CanonicalAction` 的规范编码；
+- `fallbackStatus` 用于区分正常决策与回退决策；训练时可按需过滤。
+
+### 4.2 数据隔离
+
+| 数据 | 训练引擎可读 | 说明 |
+|---|---|---|
+| 自己策略的轨迹 | 是 | 按 `strategyPackageId` 授权 |
+| 他人策略的轨迹 | 否（除非授权） | 需 `trainingDataPolicy` 允许 |
+| 完整 `GameState` | 否 | 仅裁判/审计 |
+| 审计日志 | 否 | 仅平台审计 |
+| 对手 `Observation` | 否 | 仅公开视图 |
+
+### 4.3 采样策略
+
+- 关键决策点优先采样：亮牌、首引、毒墩跟牌、垫牌路由、变压器目标选择；
+- 可按 `fallbackStatus` 过滤：正常决策用于训练，回退决策可单独分析；
+- 可按 `phase`/`trickIndex` 分层采样；
+- 采样策略必须可审计、可复现（用 `decisionSeed` 派生）。
+
+### 4.4 数据授权与隐私
+
+- 真人对局数据用于训练必须经用户明确授权；
+- 匿名化、保留周期、撤回机制由《数据政策》定义；
+- 训练平台只能使用授权数据；
+- 策略作者可通过 `trainingDataPolicy` 选择其策略轨迹是否允许平台用于其他策略训练；
+- 遵守适用隐私法规（GDPR/个人信息保护法等），数据最小化；
+- **MVP 单机版不收集个人数据入库**。
+
+---
+
+## 5. 评估引擎
+
+### 5.1 职责
+
+- 组织固定/随机评估牌例；
+- 执行 matchPair 同牌换位、多座位轮换、交叉对战；
+- 统计配对差值、均值、方差、置信区间、座位分层结果；
+- 生成评估报告；
+- 不负责排名展示（由 `RankingService` 负责）。
+
+### 5.2 数据体系
+
+| 数据集 | 用途 | 可反复使用 | 公开性 | 申请方 |
+|---|---|---|---|---|
+| `TRAIN` | 训练 | 是 | 可公开或私有 | 训练引擎 |
+| `VALIDATION` | 调参、版本比较 | 有限 | 延迟公开 | 训练引擎/评估引擎 |
+| `RANKING` | 正式排名 | 否（定期轮换） | 隐藏 | 评估引擎/RankingService |
+
+**技术设计只定义数据结构与生命周期字段**：
+
+```text
+Dataset
+  datasetId
+  purpose: TRAIN | VALIDATION | RANKING
+  seasonId?
+  status: ACTIVE | RETIRED
+  retireAt?
+  revealPolicy: PUBLIC | DELAYED | HIDDEN
+  seedSetIds[]
+  createdAt
+  retiredAt?
+```
+
+**运营策略**（赛季长度、轮换周期、公布延迟、查询频率限制）放《评估规范》，本规格只定义字段和约束。
+
+### 5.3 固定评估集与随机评估集
+
+| 类型 | 说明 | 用途 |
+|---|---|---|
+| 固定评估集 | 预生成、版本化、可复现 | 版本比较、回归测试 |
+| 随机评估集 | 每次评估按 `decisionSeed` 派生新牌例 | 泛化能力评估 |
+| 隐藏排名集 | 固定或随机，对提交者不可见 | 正式排名 |
+
+- 固定评估集必须绑定 `datasetId`、`VersionBinding`、`seedSetIds`；
+- 随机评估集必须记录派生种子和牌例哈希，可复现；
+- 隐藏排名集不得提前泄露给策略作者；`actualDealSequenceHash`/`prefixLength_k` 不回报提交者（防弱信息泄漏）。
+
+### 5.4 评估任务
+
+```text
+EvaluationEngine.runEvaluation(request):
+  request:
+    evaluationId
+    strategyA: StrategyRef { packageId, version, checksum?, profileRevisionId? }
+    strategyB: StrategyRef { packageId, version, checksum?, profileRevisionId? }
+    mode: TEAM_MATCH | INDIVIDUAL_MATCH | SELF_PLAY_MATCH
+    datasetId
+    matchPairCount
+    seatRotation: [A_NORTH_SOUTH, A_EAST_WEST]  // 或更细粒度
+    resourceQuota
+  → 为每个 matchPair 申请同一 seedSet
+  → MatchScheduler 调度两场 Match，座位/阵营轮换
+  → 裁判执行对局，写事件日志
+  → 评估引擎读取授权结果
+  → 统计 ΔA
+  → 生成评估报告
+```
+
+**约束**：
+
+- 同一 `matchPair` 两场必须使用同一 `seedSet`、同一规则版本、同一 `StrategyBinding`（含 `profileRevisionId`/`paramsHash`）；
+- 请求解析时把 `StrategyRef` 解析为 `StrategyBinding`，开赛即冻结；`profileRevisionId` 缺省时使用包内默认参数并计算 `paramsHash`；
+- `StrategyRef` 可携带可选 `checksum`；缺省时由 registry 补全，显式给出且与 registry 不一致则拒绝（见《Strategy Package & Profile Specification》3.2）；
+- 座位/阵营轮换必须覆盖 `A 南北 / A 东西`（`TEAM_MATCH`）；
+- 评估任务不得修改策略包或 Profile；
+- 评估任务的结果不得反馈给策略训练（除非授权且明确为训练用）。
+
+### 5.5 多座位轮换与交叉对战
+
+| 评估方式 | 说明 | MVP |
+|---|---|---|
+| 同牌换位（`matchPair`） | 两场同牌，座位/阵营轮换 | 是 |
+| 多座位轮换 | 同一牌例多座位组合 | V1 |
+| 交叉对战 | 多个对手组合 | V1 |
+| 固定对手评估 | 固定对手版本 | 是 |
+| 随机对手评估 | 从对手池随机抽取 | V1 |
+
+MVP 只要求 `matchPair` 同牌换位 + 固定对手。
+
+---
+
+## 6. matchPair 公平性
+
+### 6.1 按局分配 seedSet（TDD v1.1 第 4.6 节）
+
+```text
+MatchPair(pairId, seedSetId)
+  ├── Match A
+  │     ├── Round 1: seedSet[0][0..]（按需消耗）
+  │     ├── Round 2: seedSet[1][0..]（按需消耗）
+  │     └── ...
+  └── Match B
+        ├── Round 1: seedSet[0][0..]（复用）
+        ├── Round 2: seedSet[1][0..]（复用）
+        └── ...
+```
+
+**规则**：
+
+- `seedSet` 按局分段：`seedSet[k][j]` 表示第 `k+1` 局第 `j+1` 副的 `dealSeed`；下标从 0 起，`seedSet[k]` 对应 `roundIndex = k+1`；
+- **第 `k+1` 局（`roundIndex=k+1`）在两场 Match 中都从 `seedSet[k][0]` 起**；
+- 每段最多 20 副（`CFG-02`）；MVP 预生成 20 副/局；
+- 两场 Match 共享同一 `seedSet`，按实际需要顺序消耗；
+- **禁止**两场使用不同 `seedSet` 或不同段起点；
+- `seedSet[k][j] = HMAC-SHA256(seedSetMasterKey, "deal" || seedSetId || k || j)`；
+- `seedSetMasterKey` 每 `seedSet` 独立生成，不传训练/评估引擎；
+- `MatchScheduler` 只持 `seedSetId` 不透明引用，不接触 `dealSeed`。
+
+### 6.2 可变副数与前缀公平性
+
+拱猪一局副数由画猪头/满贯/20 副上限动态决定，事先不固定。因此：
+
+- `lenA_k` = Match A 第 `k+1` 局实际消耗副数；`lenB_k` = Match B 第 `k+1` 局实际消耗副数；
+- `prefixLength_k = min(lenA_k, lenB_k)`；
+- 两场 Match 第 `k+1` 局共享 `seedSet[k][0..prefixLength_k-1]` 前缀；
+- 非配对尾部（`lenA_k - prefixLength_k` 或 `lenB_k - prefixLength_k`）记录为 `unpairedTail_k`；
+- **配对差值由《评估规范》按局对齐处理**：MVP 评估报告必须同时给出“按局对齐的 `ΔA`”和“按完整实际得分的 `ΔA`”，并注明非配对尾部噪声；
+- `actualDealSequenceHash` = 各局实际消耗前缀的哈希集合；
+- `dealSeedSetHash` = 完整预生成序列哈希。
+
+### 6.3 对策略作者的可见性
+
+| 字段 | 提交者可见 | 说明 |
+|---|---|---|
+| `pairId` | 是 | 评估报告可见 |
+| `seedSetId` | 是 | 不透明引用 |
+| `dealSeedSetHash` | 是 | 审计哈希 |
+| `actualDealSequenceHash` | **否** | 仅评估内部，防弱信息泄漏 |
+| `prefixLength_k` | **否** | 仅评估内部，防暗示副数/满贯/画头 |
+| `unpairedTail_k` | **否** | 仅评估内部 |
+
+### 6.4 decisionSeed 派生
+
+- 两场 Match 的 `decisionSeed` 按新 `DecisionPoint`（含 `matchId`）重新派生；
+- `matchId` 在 pair 内必不同，保证同位置种子不同；
+- 禁止复用原座位子种子。
+
+---
+
+## 7. 配对差值与统计
+
+### 7.1 Score 定义
+
+```text
+Score(A, M) = A 在 Match M 所控制座位的累计正式成绩
+```
+
+| 模式 | Score 定义 |
+|---|---|
+| `TEAM_MATCH` | A 队两名实例**正式个人分之和**（个人分按 R-46/R-58，团队分仅评估汇总，不改变规则计分） |
+| `INDIVIDUAL_MATCH` | A 所控制座位的正式个人分 |
+| `SELF_PLAY_MATCH` | 同一包两实例正式个人分之和（用于自对弈统计） |
+
+**注意**：拱猪规则层按个人计分（R-46、R-58）；`Team` 仅评估层概念，不是插件计分依据。
+
+### 7.2 配对差值
+
+```text
+ΔA = Score(A, M1) − Score(A, M2)
+```
+
+- `M1`：A 控制南北；`M2`：A 控制东西（`TEAM_MATCH`）；
+- 保留每场原始分数，不只存差值；
+- 拱猪非零和（R-68），不能假设两场总分抵消；
+- `ΔA` 的符号约定：正值表示 A 在南北位表现优于东西位；需结合座位偏差解释。
+
+### 7.3 统计口径
+
+评估报告必须包含：
+
+| 指标 | 说明 |
+|---|---|
+| `ΔA` 分布 | 均值、方差、中位数、分位数 |
+| 配对 bootstrap 置信区间 | 95% CI；按 `matchPair` 重采样 |
+| 按局对齐的 `ΔA` | 只用共享前缀的局；注明 `prefixLength_k` |
+| 按完整实际得分的 `ΔA` | 含非配对尾部；注明噪声 |
+| 座位分层结果 | 南北表现、东西表现 |
+| 对手类型分层 | 对不同对手的胜负 |
+| 样本数 | `matchPairCount` |
+| 回退率 | 策略违规/故障回退比例 |
+| 确定性超时率 | `DETERMINISTIC_TIMEOUT` 比例 |
+| 合法动作率 | 合法决策比例 |
+| 平均决策耗时 | 不含基线 AI 成本 |
+
+### 7.4 非零和与置信区间
+
+- 拱猪非零和（R-68）：不能用“两场总分抵消”简化；
+- 配对差值 `ΔA` 的方差性质需单独估计；
+- MVP 使用**配对 bootstrap**：按 `matchPair` 重采样，计算 `ΔA` 均值的置信区间；
+- 不得用普通独立样本 t 检验替代配对方法；
+- 评估报告必须注明样本量和方法。
+
+### 7.5 版本比较
+
+```text
+compare(strategyA_old, strategyA_new, datasetId, matchPairCount):
+  → 分别计算 ΔA_old、ΔA_new
+  → 计算 ΔΔ = ΔA_new − ΔA_old
+  → 配对 bootstrap 置信区间
+  → 报告：新版本是否显著优于旧版本
+```
+
+**约束**：
+
+- 新旧版本必须用**同一评估集**、同一 `matchPairCount`、同一对手；
+- 必须用独立于训练集的评估集；
+- 必须报告置信区间，不能只报均值；
+- 若置信区间跨 0，不能宣称“显著提升”。
+
+### 7.6 同包不同 Profile 对比（调参对比）
+
+```text
+compareProfiles(packageRef, profileRevisionIdA, profileRevisionIdB, datasetId, matchPairCount):
+  → strategyA = StrategyRef { packageId, version, checksum, profileRevisionId: profileRevisionIdA }
+  → strategyB = StrategyRef { packageId, version, checksum, profileRevisionId: profileRevisionIdB }
+  // packageId/version/checksum 取自 packageRef；profileRevisionId 形如 "<profileId>@<revision>"
+  → 计算 ΔA、ΔB 与 ΔΔ，报告置信区间
+  → 报告同时记录双方 StrategyBinding（含 paramsHash）
+```
+
+- 两个 Profile 必须绑定同一 `packageRef`（含 checksum），只允许参数与规则开关不同；
+- 不允许通过修改 Profile 新增规则逻辑；改逻辑须发布新包版本；
+- 报告必须能让读者区分“包版本差异”和“配置差异”。
+
+---
+
+## 8. 排名与防探测
+
+### 8.1 排名输入
+
+`RankingService` 接收评估引擎输出，至少记录：
+
+- 配对差值分布；
+- 平均得分、方差；
+- 座位表现；
+- 对手类型胜负；
+- 样本量、置信区间；
+- 合法动作率、回退率、确定性超时率、平均决策耗时；
+- 双方完整 `StrategyBinding`（`packageId`/`version`/`checksum`/`profileRevisionId`/`paramsHash`/`engineKind`）。
+
+具体排名模型（ELO/TrueSkill/自定义）由《评估规范》定义，本规格只定义输入口径。
+
+### 8.2 防探测（PLAT-32，V1）
+
+| 措施 | 说明 |
+|---|---|
+| 提交频率限制 | 每账户/策略包每日提交次数上限 |
+| 排名结果延迟/批量公布 | 不实时返回排名变化 |
+| 异常提交审计 | 频繁提交、异常模式记录并告警 |
+| 赛季隔离 | 每赛季独立排名集 |
+| 旧排名集退役后才可公开或用于训练 | `Dataset.status=RETIRED` 后按 `revealPolicy` 处理 |
+| 不回报 `actualDealSequenceHash`/`prefixLength_k` | 防弱信息泄漏 |
+
+MVP 单机版不涉及在线排名，防探测机制 V1 启用。
+
+### 8.3 排名集生命周期
+
+```text
+Dataset(status=RANKING)
+  → ACTIVE：用于当前赛季排名
+  → RETIRED：赛季结束；按 revealPolicy 处理
+      ├─ PUBLIC：可公开或用于训练
+      ├─ DELAYED：延迟 N 天后公开
+      └─ HIDDEN：永不公开
+```
+
+- 排名集不得提前泄露给策略作者；
+- 旧排名集退役后才可考虑用于训练或公开；
+- 每个赛季维护独立排名集；
+- 排名查询频率限制、延迟公布属于运营策略，放《评估规范》。
+
+---
+
+## 9. 策略重演
+
+### 9.1 用途与边界
+
+- **用途**：抽检/争议复核；验证确定性；调试异常；
+- **不用于**：每次评估都重演（成本高）；
+- MVP 基线：从比赛开始完整重放该策略历史决策，复杂度 O(决策点数)；
+- 重演只重跑策略，不重跑游戏插件规则；插件版本、`VersionBinding`、`ruleBaselineHash` 必须与原始记录一致。
+
+### 9.2 重演流程
+
+```text
+replayStrategy(decisionRecordList, strategyPackage, runtime):
+  1. 校验 VersionBinding、StrategyBinding、ruleBaselineHash、包版本与原始记录一致；校验 paramsHash 与 DecisionRecord 一致
+  2. 创建新策略实例，initialize(config)（使用冻结的 effectiveParameters/effectiveToggles，不读取最新 Profile）
+  3. reset(matchContext)
+  4. 按决策点顺序遍历：
+       a. 重建 Observation（按 deltaFromSeq/deltaToSeq）
+       b. 重建 LegalActionSet（用游戏插件，不重跑裁判状态变更）
+       c. 重建 DecisionContext（含 decisionSeed）
+       d. 调用 decide
+       e. 比较输出与原始 submittedAction 的 canonicalActionHash
+       f. 若原始 fallbackStatus != NOT_FALLBACK，跳过该决策点，注入回退动作，不调用策略
+  5. 输出重演结果：一致/不一致/错误
+```
+
+### 9.3 回退/停用注入
+
+- 回退/停用事件在重放中注入；
+- 回退不调用策略，不推进策略内部状态；
+- 重放时跳过该决策点并注入回退动作；
+- `FallbackStatus` 依据 `DecisionRecord.fallbackStatus`；
+- 策略被停用后换入的新实例首次调用强制 `FULL`，重演时同样处理。
+
+### 9.4 delta 边界重建
+
+- 按 `DecisionRecord.deltaFromSeq`/`deltaToSeq` 重建 `Observation.publicEventsDelta`；
+- `observationHash` 用于校验重建的 `Observation` 与原始一致；
+- 若重建的 `Observation` 哈希不一致，重演失败，记录并告警。
+
+### 9.5 重演失败处理
+
+- 重演失败说明确定性被破坏；
+- 记录失败决策点、原始动作、重演动作、`observationHash`、`legalActionsHash`、`decisionSeedId`；
+- 告警平台审计；
+- 排名赛重演失败可能导致该策略包被暂停/取消资格（由《评估规范》定义）。
+
+---
+
+## 10. 训练/验证/排名分离
+
+### 10.1 数据隔离
+
+| 数据集 | 训练引擎 | 评估引擎 | RankingService |
+|---|---|---|---|
+| TRAIN | 可申请 | 可读（授权） | 不可 |
+| VALIDATION | 可申请 | 可申请 | 不可 |
+| RANKING | **不可申请** | 可申请（仅评估） | 可申请（仅排名） |
+
+### 10.2 用途隔离
+
+- 训练只能使用 TRAIN；验证只能使用 VALIDATION；排名只能使用 RANKING；
+- 同一 `seedSetId` 不得跨用途复用；
+- 训练结果不得直接用于排名；排名前必须用独立 RANKING 集评估；
+- 策略包在排名期间冻结，不得自动更新。
+
+### 10.3 审计
+
+- 每次数据申请记录 `datasetId`、用途、申请方、时间、配额；
+- 每次评估记录 `evaluationId`、数据集、策略包版本、`profileRevisionId`、`paramsHash`、`matchPairCount`、结果；
+- 每次排名记录 `rankingId`、赛季、数据集、策略包版本、`profileRevisionId`、`paramsHash`、排名变化；
+- 审计日志与对局事件日志分开存储。
+
+---
+
+## 11. 资源与配额
+
+### 11.1 训练资源
+
+| 资源 | 配置 | 说明 |
+|---|---|---|
+| 训练 Worker CPU/内存 | `CFG-28` | 独立配额 |
+| 训练任务队列 | 独立队列 | 不与在线对局共享 |
+| 训练数据存储 | 独立实例/隔离 schema | 不与在线业务混用 |
+| 单任务最大 `matchPairCount` | 由《运行配置》定义 | 防资源滥用 |
+
+### 11.2 评估资源
+
+- 评估任务优先级低于在线对局；
+- 评估任务可使用独立 Worker；
+- 排名赛评估优先于普通评估；
+- 评估任务不得影响在线 P99（PLAT-24）。
+
+### 11.3 在线隔离
+
+- 训练/评估任务不得占用在线比赛执行资源配额；
+- 即使同机部署，也必须进程隔离和资源限制；
+- 训练负载不得使在线 P99 恶化超过 20%（TDD v1.1 第 19.3 节）。
+
+---
+
+## 12. 验收测试
+
+### 12.1 规格级验收
+
+| 编号 | 验收内容 | 对应 TDD v1.1 |
+|---|---|---|
+| TES-01 | 训练引擎不接触 `dealSeed` 明文；只拿不透明句柄 | PLAT-06 |
+| TES-02 | 训练引擎只能申请 TRAIN/VALIDATION；不能申请 RANKING | PLAT-06 |
+| TES-03 | `boardsPerMatch` ≥ 100；`dealSeedHashPerBoard` 加盐不可反推 | PLAT-16 |
+| TES-04 | matchPair 按局 seedSet 对齐；第 `k+1` 局两场从 `seedSet[k][0]` 起 | PLAT-03/PLAT-15 |
+| TES-05 | `prefixLength_k` 正确；非配对尾部记录 | PLAT-15 |
+| TES-06 | `MatchScheduler` 只持 `seedSetId`，不接触 `dealSeed` | PLAT-06 |
+| TES-07 | 策略作者不可见 `actualDealSequenceHash`/`prefixLength_k` | PLAT-32 |
+| TES-08 | `ΔA` 计算正确；保留原始分数 | PLAT-15 |
+| TES-09 | 配对 bootstrap 置信区间；非零和不假设抵消 | PLAT-15 |
+| TES-10 | 按局对齐 `ΔA` 与完整实际 `ΔA` 同时报告 | PLAT-15 |
+| TES-11 | 训练/验证/排名数据集分离；不跨用途复用 `seedSetId` | PLAT-06 |
+| TES-12 | 排名集隐藏；`actualDealSequenceHash` 不回报提交者 | PLAT-32（V1） |
+| TES-13 | 策略重演：从比赛开始完整重放；回退/停用注入 | PLAT-13/PLAT-28 |
+| TES-14 | 重演 delta 边界按 `deltaFromSeq/deltaToSeq` 重建 | PLAT-28 |
+| TES-15 | 重演 `observationHash` 校验；失败告警 | PLAT-28 |
+| TES-16 | 训练 Worker 独立进程/配额；不影响在线 P99 | PLAT-24 |
+| TES-17 | 对手池 `FIXED_OPPONENT`/`VERSION_POOL`/`RANDOM_OPPONENT` 正确 | PLAT-14 |
+| TES-18 | 训练数据按包 ID/座位隔离；未授权不可读 | PLAT-06 |
+| TES-19 | 真人对局数据训练需授权；`trainingDataPolicy` 生效 | PLAT-06 |
+| TES-20 | 版本比较用独立评估集；报告置信区间 | PLAT-15 |
+| TES-21 | 评估任务不得修改策略包；版本冻结 | PLAT-05 |
+| TES-22 | 固定评估集版本化、可复现；随机评估集记录派生种子 | PLAT-15 |
+| TES-23 | 排名模型输入口径正确；不写死排名算法 | PLAT-15 |
+| TES-24 | 审计记录完整：数据申请、评估、排名 | PLAT-24 |
+| TES-25 | 评估请求使用 `StrategyRef`；同包不同 Profile 可对比 | PLAT-15 |
+| TES-26 | `StrategyBinding`/`DecisionRecord` 含 `paramsHash`；重演校验一致 | PLAT-13/PLAT-28 |
+| TES-27 | 开赛后改 Profile 不影响进行中的比赛；报告记录双方 binding | PLAT-05/PLAT-15 |
+
+### 12.2 测试层次
+
+- **单元测试**：`ΔA` 计算、bootstrap、`prefixLength_k`、`seedSet[k][j]` 派生、数据集隔离；
+- **集成测试**：训练引擎 + MatchScheduler + 裁判 + 策略包完整训练闭环；评估引擎 + matchPair + 统计；策略重演；
+- **对抗测试**：`dealSeed` 泄漏、`actualDealSequenceHash` 泄漏、排名探测、数据集跨用途复用、回退注入错误、重演边界错位。
+
+### 12.3 关键验证示例（建议在冻结前完成）
+
+TDD v1.1 评审建议：**在冻结《Training & Evaluation Specification》前，先用伪代码 + 3 局 × 可变副数示例验证 seedSet 按局对齐与 delta 重演一致性**。
+
+示例：
+
+```text
+Match A:
+  Round 1: 消耗 7 副（seedSet[0][0..6]）
+  Round 2: 消耗 5 副（seedSet[1][0..4]）
+  Round 3: 消耗 9 副（seedSet[2][0..8]）
+
+Match B:
+  Round 1: 消耗 9 副（seedSet[0][0..8]）
+  Round 2: 消耗 4 副（seedSet[1][0..3]）
+  Round 3: 消耗 8 副（seedSet[2][0..7]）
+
+prefixLength_1 = min(7,9) = 7
+prefixLength_2 = min(5,4) = 4
+prefixLength_3 = min(9,8) = 8
+
+按局对齐 ΔA：只用共享前缀的局得分
+完整实际 ΔA：含非配对尾部
+```
+
+---
+
+## 13. 附录
+
+### 13.1 引用项清单
+
+| 引用 | 含义 |
+|---|---|
+| R-46/R-58 | 个人计分、团队小分 |
+| R-68 | 计分非零和 |
+| R-90~R-105 | 5 局制、盘终 |
+| PLG-05/06/18/33/36 | 插件平台 |
+| OPS-05/10/13 | 审计、回放、事件 |
+| CFG-02/16/28/29 | 配置 |
+| AC-21/40/42/50 | 验收 |
+
+### 13.2 示例评估报告
+
+```text
+EvaluationReport
+  evaluationId: "eval_001"
+  datasetId: "val_2026Q1"
+  strategyA: { packageId: "alpha", version: "1.2.0", profileRevisionId: "alpha@3" }
+  strategyB: { packageId: "alpha", version: "1.1.0", profileRevisionId: "alpha@2" }
+  mode: TEAM_MATCH
+  matchPairCount: 200
+  versionBinding: { ... }
+  strategyBindings: { A: { paramsHash: "sha256:..." }, B: { paramsHash: "sha256:..." } }
+
+  ΔA_1.2.0: { mean: +12.3, median: +10.0, variance: 45.2, ci95: [+8.1, +16.5] }
+  ΔA_1.1.0: { mean: +3.1,  median: +2.5,  variance: 48.7, ci95: [-1.2, +7.4] }
+  ΔΔ:      { mean: +9.2, median: +8.0, variance: 22.1, ci95: [+5.0, +13.4] }
+
+  byRoundAligned: { ... }
+  byFullActual:   { ... }
+  bySeat:         { NORTH_SOUTH: ..., EAST_WEST: ... }
+  byOpponent:     { ... }
+  fallbackRate: 0.8%
+  deterministicTimeoutRate: 0.0%
+  legalActionRate: 99.2%
+  avgDecisionMs: 42
+  sampleCount: 200
+```
+
+### 13.3 示例数据集定义
+
+```text
+Dataset
+  datasetId: "rank_2026S1"
+  purpose: RANKING
+  seasonId: "2026S1"
+  status: ACTIVE
+  retireAt: "2026-04-01T00:00:00Z"
+  revealPolicy: DELAYED
+  seedSetIds: ["ss_rank_001", "ss_rank_002", ...]
+  createdAt: "2026-01-01T00:00:00Z"
+  retiredAt: null
+```
+
+### 13.4 示例策略重演记录
+
+```text
+DecisionRecord
+  matchId: "match_001"
+  pairId: "pair_001"
+  decisionPoint: { matchId: "match_001", roundIndex: 2, boardIndex: 5, phase: "PLAYING", trickIndex: 7, seat: "NORTH", purpose: "DECIDE" }
+  strategyPackageId: "alpha"
+  strategyVersion: "1.2.0"
+  profileRevisionId: "alpha@3"
+  paramsHash: "sha256:..."
+  engineKind: "DECLARATIVE"
+  interpreterApiVersion: "pig.declarative/1"
+  interpreterVersion: "1.0.3"
+  strategyStateHash: "EMPTY"
+  observationHash: "sha256:..."
+  legalActionsHash: "sha256:..."
+  canonicalActionHash: "sha256:..."
+  decisionSeedId: "seed_..._north_2_5_playing_7_decide"
+  deltaFromSeq: 120
+  deltaToSeq: 135
+  submittedAction: { actionType: "PLAYING", card: 12 }
+  fallbackStatus: NOT_FALLBACK
+  runtimeVersion: "runtime-1.0.0"
+```
+
+### 13.5 引用 TDD v1.1 配置项
+
+| 配置 | 说明 |
+|---|---|
+| `CFG-02` | 单局副数上限 20 |
+| `CFG-16` | 策略确定性预算 |
+| `CFG-22` | 排名集轮换周期（由《评估规范》定义） |
+| `CFG-28` | 训练 Worker 资源配额 |
+| `CFG-29` | 在线服务资源配额 |
+| `CFG-33` | 每局 seedSet 段长度 20 |
+| `CFG-34` | 快照间隔事件数 100 |
+
+---
+
+**Training & Evaluation Specification v1.0 结束。**

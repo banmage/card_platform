@@ -1,0 +1,1081 @@
+# Strategy Interface Specification v1.0
+
+> **文档性质**：下游规格文档，依据《拱猪 AI 策略训练与竞技平台技术设计文档 v1.1》（下称“TDD v1.1”）第 7、8 章及第 10、12、16、17 章编写，落实 TDD v1.1 中策略接口、策略包、delta 投递、decisionPoint、回退、沙箱、跨语言协议等约束。  
+> **权威顺序**：`R-xx` 硬规则 > 合法出牌集合 > 公开硬事实 > 规则基线 `PLG/OPS/CFG/AC` > TDD v1.1 > 本规格。本规格不得与 `R-xx` 冲突；冲突时以规则基线为准；与 TDD v1.1 冲突时以 TDD v1.1 为准。  
+> **适用范围**：AI 策略包（不可信、沙箱运行）的运行 ABI、观察输入、动作输出、记忆、重演、回退、沙箱、跨语言协议、生命周期、版本兼容和验收。**不规定具体策略算法**。  
+> **版本**：v1.0（2026-12-04 评审修订；不改变版本号，修订内容见下方修订记录）。  
+> **适用对象**：策略开发者、Strategy Runtime 实现者、Strategy Repository 实现者、Judge Engine 实现者、测试与审计人员。
+
+**修订记录**
+
+| 版本 | 主要变更 |
+|---|---|
+| v1.0 | 初版。 |
+| v1.0-r1（评审修订） | 拆分回退基线与默认策略；`VersionBinding`/`DecisionRecord` 增加 `profileRevisionId`、`paramsHash` 等冻结项；补充 `DISABLED`/`RETIRED`/`PURGED` 卸载语义；引入 `declarative` 纯数据策略包；`requestId` 改由 Runtime 分配；明确亮牌“不亮”与空集语义；补充 `roundIndex` 与 `seedSet[k]` 下标映射。 |
+
+---
+
+## 1. 文档定位
+
+### 1.1 本规格解决什么
+
+本规格定义“AI 策略包”必须满足的**可执行契约**，使 Strategy Runtime 能在不修改裁判内核的前提下加载、调用、校验、重演任意符合本规格的策略包。它回答：
+
+- 策略包如何声明自己（manifest）、如何被注册、校验、启用、停用、退役；
+- 策略必须实现哪些接口，每个接口的输入、输出、前置/后置条件、错误和确定性要求；
+- 策略能看到什么（`Observation`）、能输出什么（`GameAction`）、如何被裁判校验；
+- `decisionSeed` 何时传入、何时不传；`DecisionPoint` 如何定义；
+- delta 事件投递语义与重演一致性；
+- 策略记忆生命周期、`snapshot/restore` 与完整历史重放；
+- 沙箱分阶段、确定性预算、回退链、基线 AI 约束；
+- 跨语言协议、策略包生命周期、版本兼容；
+- 验收用例。
+
+### 1.2 与 TDD v1.1 的对应
+
+| TDD v1.1 | 本规格 |
+|---|---|
+| 第 7 章 策略接口规范 | 第 5、6、7、8 章 |
+| 第 8 章 策略包规范 | 第 12 章 |
+| 第 10 章 策略运行环境 | 第 10、11 章 |
+| 第 11 章 玩家接入通道 | 第 8.4（requestId） |
+| 第 12 章 比赛大厅 | 第 7.3（matchPair decisionPoint） |
+| 第 16 章 信息隔离与安全 | 第 9 章 |
+| 第 17 章 确定性发牌与种子 | 第 7.4（decisionSeed） |
+| 第 22 章 PLAT-01/02/08/11/12/13/16/17/18/19/25/26/27/28/29/30/32 | 第 13 章 |
+
+### 1.3 不在本规格范围
+
+- 具体游戏规则（见《Game Plugin Specification》）；
+- 具体策略算法（规则、MCTS、RL、NN 等）；
+- 训练/评估规范（见《Training & Evaluation Specification》）；
+- 策略包市场、能力画像、策略生态（V2 以后）；
+- 游戏规则插件的接口（见《Game Plugin Specification》）。
+
+---
+
+## 2. 术语与引用
+
+| 术语 | 定义 |
+|---|---|
+| 策略包 / Strategy Package | 不可变、内容寻址的策略资产；可为 `declarative` 纯数据包或 `wasm` 可执行包 |
+| 策略配置 / StrategyProfile | 用户对某个策略包的参数与规则开关配置；每次修改产生新 revision |
+| 策略绑定 / StrategyBinding | 一场比赛实际冻结的 `{packageRef, profileRevisionId?, paramsHash, engineKind, interpreterApiVersion?, interpreterVersion?}` |
+| 默认策略 / Default Strategy | 系统出厂、可配置可替换的普通策略（`role=DEFAULT`），用于未显式绑定座位与 PK 默认对手 |
+| 回退基线 / Fallback Baseline | 平台内置、版本哈希钉死、不可配置不可卸载的兜底策略（`role=FALLBACK_BASELINE`），仅用于回退链 |
+| 基线 AI / Baseline AI | “回退基线”的历史称法；平台内置、固定版本、无记忆、始终 `FULL` 的回退策略 |
+| paramsHash | 生效参数与规则开关的规范化哈希，写入 `StrategyBinding` 与 `DecisionRecord` |
+| Strategy Runtime | 策略运行环境，负责加载、调用、资源限制、审计、回退 |
+| 策略实例 / Strategy Instance | 某策略包在某座位的一次运行 |
+| `Observation` | 策略允许看到的只读视图 |
+| `LegalActionSet` | 当前合法动作集合，由游戏插件生成 |
+| `GameAction` | 策略输出的结构化动作 |
+| `CanonicalAction` | 规范化动作编码，由游戏插件 `canonicalize` 生成，策略 SDK 复用 |
+| `DecisionContext` | 决策上下文，含 `DecisionPoint`、`purpose`、`decisionSeed` |
+| `DecisionPoint` | 决策点唯一标识，含 `matchId`/`roundIndex`/`boardIndex`/`phase`/`trickIndex`/`seat`/`purpose` |
+| `FallbackStatus` | 回退状态枚举 |
+| `requestId` | 幂等键，作用域 `matchId + seat`；由 Runtime/Action Gateway 分配，不由策略生成 |
+| `actionHash` | 动作内容哈希，审计/匹配用 |
+
+**引用规则基线**：`R-xx`、`PLG-xx`、`OPS-xx`、`CFG-xx`、`AC-xx` 均指《拱猪单机版规则基线文档 v1.0》对应条款。
+
+---
+
+## 3. 两类接口严格区分
+
+### 3.1 策略包与游戏插件
+
+| 维度 | 策略包 | 游戏规则插件 |
+|---|---|---|
+| 信任模型 | **不可信**，第三方提交 | **可信**，平台审核发布 |
+| 运行位置 | 沙箱（进程隔离 / WASI） | 服务端受控环境，编译期注册 |
+| 可访问状态 | 仅 `Observation` | 完整 `GameState` |
+| 能否改状态 | 不能，只输出 `GameAction` | 通过 Judge Engine 间接改 |
+| 版本管理 | `strategyApiVersion` / 包版本 | `pluginApiVersion` / `gameVersion` / `ruleSetVersion` |
+| 生命周期 | 安装→校验→启用→停用→退役 | 同左，但可信执行 |
+| 本规格适用 | **是** | 否，见《Game Plugin Specification》 |
+
+**禁止**：策略包不得实现规则裁决；游戏插件不得实现策略决策。两者不得共享进程、内存或文件。
+
+### 3.2 两层策略接口
+
+| 层 | 作用 | 归属 |
+|---|---|---|
+| **通用运行 ABI** | 加载、初始化、决策、重置、健康检查、快照/恢复 | 本规格第 5 章 |
+| **游戏专用适配** | `Observation`/`LegalActionSet`/`GameAction` 的具体 schema | 由游戏插件提供；本规格第 6、7、8 章定义通用约束 |
+
+策略包声明 `gameId`/`ruleSetId`/`strategyApiVersion`，只实现自己游戏的适配；不要求同时支持多游戏。
+
+---
+
+## 4. 策略包生命周期
+
+### 4.1 状态机
+
+```text
+INSTALLED → VALIDATED → ENABLED ⇄ DISABLED → RETIRED → PURGED
+                │            │
+                └────────────┴──→ VALIDATION_FAILED → RETIRED（仅清理）
+```
+
+| 状态 | 含义 | 允许转换 |
+|---|---|---|
+| `INSTALLED` | 已进入注册表，未校验 | `VALIDATED` / `VALIDATION_FAILED` |
+| `VALIDATED` | manifest、校验和、兼容性、沙箱冒烟/声明式静态校验、确定性、合法输出均通过 | `ENABLED` / `RETIRED` |
+| `ENABLED` | 可用于新比赛/训练 | `DISABLED` / `RETIRED` |
+| `DISABLED` | 暂停使用，保留内容与回放 | `ENABLED` / `RETIRED` |
+| `RETIRED` | 已卸载；不得用于新比赛，保留历史回放 | `PURGED` |
+| `PURGED` | 已物理删除内容与 Profile revision；引用计数必须为 0 | 无 |
+| `VALIDATION_FAILED` | 校验失败，不得启用 | `RETIRED`（仅清理）/ 重新安装新版本 |
+
+**卸载语义**（与《Strategy Package & Profile Specification》一致）：
+
+- `disable`：立即从新比赛的可选策略列表移除；进行中的比赛持有租约，不受影响；内容保留。
+- `uninstall`：进入 `RETIRED`，用户界面呈现为“已卸载”；被排名赛、回放或版本池引用时拒绝。
+- `purge`：仅允许从 `RETIRED` 进入，物理删除内容与 Profile revision；引用计数必须为 0；`FALLBACK_BASELINE` 永不可 `disable`/`uninstall`/`purge`。
+- `factory-reset`：仅作用于 `DEFAULT`，恢复出厂默认策略与默认 Profile，不触及 `USER` 策略与 `FALLBACK_BASELINE`。
+
+### 4.2 启用前校验清单
+
+Strategy Repository / Strategy Runtime 在 `VALIDATED → ENABLED` 前必须逐项校验并记录：
+
+1. `manifest.json` 必填字段完整、JSON Schema 校验通过；
+2. `strategyApiVersion` 与 Runtime 兼容（见 12.1）；
+3. `gameId`/`ruleSetId`/`gameVersion`/`ruleSetVersion` 与目标游戏插件兼容；
+4. `ruleBaselineHash` 与当前规则基线哈希匹配（见 12.2）；
+5. `checksum` 计算范围正确、值匹配；
+6. `signature` 验证通过（MVP 本地签名；V1 密钥服务+CRL）；
+7. 依赖解析成功、版本锁定哈希匹配；
+8. 沙箱冒烟/静态校验：`wasm` 包验证 `initialize`、`decide`（合法输入）、`reset`、`healthCheck` 可调用；`declarative` 包验证 `policy.json` 的 schema、表达式、特征目录、参数引用与区间分析（见 12.7）；
+9. 确定性测试：同输入重复调用 `decide` 输出一致（见 9）；
+10. 合法输出测试：`decide` 返回动作可被游戏插件 `canonicalize` 规范化，且属于 `LegalActionSet`；
+11. 信息隔离测试：策略只收到授权 `Observation`，不含隐藏信息；
+12. 资源限制测试：单次调用不超过 `CFG-16` 预算、输入/输出不超过 `CFG-15`；
+13. `healthCheck`/`snapshot` 输出不超过 `CFG-32`。
+
+### 4.3 一盘内固定
+
+- 一盘（`Match`）开始后，策略包 `packageId + version + checksum + ruleBaselineHash + strategyApiVersion` 与配置绑定 `profileRevisionId? + paramsHash + engineKind + interpreterApiVersion? + interpreterVersion?` 固定，不得切换；
+- 用户修改 Profile 只产生新 revision，不影响已开赛比赛；重演/回放必须使用冻结的 `effectiveParameters` 与 `effectiveToggles`，不得读取最新 Profile；
+- 盘间可切换版本（`DISABLED → ENABLED` 新版本）；
+- 排名赛提交时生成不可变包，排名期间不得自动更新；
+- 退役包保留用于历史回放（PLG-36），回放必须使用历史版本、参数、`VersionBinding` 和运行环境记录。
+
+### 4.4 审计记录
+
+每次状态转换记录：操作者、时间、原因、前后版本、校验结果、失败原因。审计日志与对局事件日志分开存储，访问权限仅平台管理员/审计。
+
+### 4.5 角色：默认策略与回退基线分离
+
+| role | 可停用 | 可卸载 | 可配置 | 用途 |
+|---|---|---|---|---|
+| `FALLBACK_BASELINE` | 否 | 否，永不 purge | 否 | 回退链（对应 `CFG-26`），版本哈希钉死 |
+| `DEFAULT` | 是 | 是（可 `factory-reset` 恢复） | 是 | 系统默认 AI；PK 的默认对手 |
+| `USER` | 是 | 是 | 是 | 用户导入或训练产出 |
+
+出厂时 `FALLBACK_BASELINE` 与 `DEFAULT` 的策略内容可以相同，但必须是两条独立 `InstallRecord`。修改 `DEFAULT` 的 Profile 不得影响回退链；`FALLBACK_BASELINE` 只承担兜底角色，不再作为“默认策略”。`role` 由 registry 按信任级别、命名空间与安装来源分配，manifest 自述仅为请求值；`builtin.*` 命名空间保留给平台签名包。
+
+### 4.6 信任级别
+
+| trust | 含义 | 允许用途 |
+|---|---|---|
+| `PLATFORM_SIGNED` | 平台签名 | 全部 |
+| `USER_SIGNED` | 用户签名，且公钥已注册到该用户 | 练习、PK、评估、排名 |
+| `UNSIGNED_LOCAL` | 无签名 | 仅本地练习与 PK，不得进入排名 |
+
+`engine.kind=wasm` 的包，在 MVP-3 沙箱落地前仅允许 `PLATFORM_SIGNED`；`declarative` 包不含可执行代码，不受此限。签名本身不构成防作弊保证，排名赛仍须平台复评/重演。
+
+---
+
+## 5. 通用策略运行 ABI
+
+### 5.0 通用约定
+
+- **调用方**：只有 Strategy Runtime 可调用策略包接口；Judge Engine 不直接调用策略包。
+- **输入不可变**：策略不得修改传入的 `Observation`、`LegalActionSet`、`DecisionContext`、`StrategyConfig`、`MatchContext`；Runtime 传入深冻结对象。
+- **输出不可变**：策略返回的 `GameAction`、`InitResult`、`HealthStatus`、`StrategyState` 必须是新对象，不得引用内部可变状态。
+- **纯函数式**：同输入同输出；不得读系统时钟、外部随机、文件、网络、进程环境（见 9）。
+- **异常**：策略内部异常必须捕获并返回错误；不得让异常穿透到 Runtime（见 10）。
+- **资源**：单次调用受 `CFG-16` 确定性预算和 `CFG-15` 输入/输出大小限制（见 10）。
+- **单线程**：Runtime 对同一策略实例的调用是串行的；策略不得依赖并发调用；若实现内部多线程，必须自行保证确定性。
+
+### 5.1 `initialize(config: StrategyConfig) -> InitResult`
+
+- **用途**：加载参数、校验 manifest、声明支持阶段；在策略实例创建时调用一次。
+- **前置**：`config` 已通过 manifest `parametersSchema` 校验。
+- **后置**：
+  - 返回 `InitResult { ok: bool, supportedPhases: string[], stateSchemaVersion?: string, error?: StrategyError }`；
+  - `supportedPhases` 必须是 manifest 声明阶段的子集；未声明阶段 Runtime 不得调用；
+  - 若支持 `snapshot/restore`，必须返回 `stateSchemaVersion`；
+  - 不得在此阶段读取隐藏信息或执行决策。
+- **错误**：`INIT_FAILED`、`UNSUPPORTED_API_VERSION`、`INVALID_CONFIG`。
+- **确定性**：同 `config` 同 `InitResult`。
+- **测试**：PLAT-12、PLAT-30。
+
+**`StrategyConfig` 结构：**
+
+```text
+StrategyConfig
+  packageId: string
+  version: string
+  gameId: string
+  ruleSetId: string
+  strategyApiVersion: string
+  parameters: JsonValue          // 按 manifest parametersSchema 校验；为合并后的 effectiveParameters
+  ruleToggles?: JsonValue        // 声明式包的规则开关（effectiveToggles）
+  profileRevisionId?: string     // 使用 Profile 时必填
+  paramsHash: string             // 生效参数+开关的规范化哈希
+  runtimeVersion: string
+  resourceLimits: { maxInputBytes, maxOutputBytes, maxMemoryBytes, deterministicBudget }
+```
+
+### 5.2 `decide(observation: Observation, legalActions: LegalActionSet, context: DecisionContext) -> GameAction`
+
+- **用途**：核心决策接口；根据观察、合法集合、上下文返回动作。
+- **前置**：
+  - `observation` 已通过字段级授权过滤，深冻结；
+  - `legalActions` 由游戏插件生成，元素为 `CanonicalAction`；
+  - `context.purpose` 为 `DECIDE`；`context.decisionSeed` 仅在 `DECIDE` 时提供；
+  - 策略实例已 `initialize`，未停用。
+- **后置**：
+  - 返回 `GameAction`，其规范化编码必须**完全等于** `legalActions` 中某一个元素，即 `canonicalize(action) ∈ legalActions`；
+  - 亮牌阶段：返回的 `lightingCards` 必须完全等于 `lightingOptions` 中某一个完整组合，不是子集；
+  - 出牌阶段：返回的 `card` 必须属于 `playOptions`；
+  - 不得修改 `observation`/`legalActions`/`context`；
+  - 不得读取隐藏信息、不得访问文件/网络/进程/系统时钟。
+- **错误**：`INVALID_ACTION`（动作不在合法集合）、`DETERMINISTIC_TIMEOUT`（预算耗尽）、`STRATEGY_INTERNAL_ERROR`、`INVALID_OUTPUT_FORMAT`。
+- **确定性**：同 `observation` + `legalActions` + `context`（含 `decisionSeed`）必须返回同 `GameAction` 或同确定性超时结果。
+- **测试**：PLAT-01、PLAT-08、PLAT-11、PLAT-13、PLAT-25、PLAT-27。
+
+### 5.3 `reset(matchContext: MatchContext) -> void`
+
+- **用途**：新比赛开始时重置策略内部记忆；清空跨比赛状态。
+- **前置**：`matchContext` 含 `matchId`、`pairId?`、`mode`、`seats`、`memoryAcrossRounds`。
+- **后置**：
+  - 策略内部记忆清空（除 manifest/config 中声明的持久参数）；
+  - 若策略有跨局记忆，`memoryAcrossRounds=true` 时允许保留本比赛内跨局公开信息，但不得跨比赛；
+  - 不得读取隐藏信息。
+- **错误**：`RESET_FAILED`。
+- **确定性**：同 `matchContext` 同行为。
+- **测试**：PLAT-12。
+
+**`MatchContext` 结构：**
+
+```text
+MatchContext
+  matchId: string
+  pairId?: string
+  mode: TEAM_MATCH | INDIVIDUAL_MATCH | SELF_PLAY_MATCH
+  seats: Seat[]
+  memoryAcrossRounds: bool
+  versionBinding: VersionBinding
+```
+
+### 5.4 `healthCheck() -> HealthStatus`
+
+- **用途**：Runtime 冒烟、启用前校验、运行时健康探测。
+- **前置**：无。
+- **后置**：
+  - 返回 `HealthStatus { ok: bool, apiVersion: string, message?: string }`；
+  - 输出不超过 `CFG-32`；不得含隐藏信息；不得作为隐蔽信道。
+- **错误**：不得抛出。
+- **确定性**：同版本同结果。
+- **测试**：PLAT-12、PLAT-07（输出限制）。
+
+### 5.5 `snapshot() -> StrategyState?`（可选）
+
+- **用途**：保存策略内部状态，用于策略重演优化；**MVP 不强制**。
+- **前置**：策略实例已 `initialize`。
+- **后置**：
+  - 返回可序列化 `StrategyState`，含 `stateSchemaVersion`、`stateHash`、`payload`；
+  - `payload` 不超过 `CFG-32`；不得含隐藏信息；
+  - 若不支持，返回 `null`。
+- **错误**：`SNAPSHOT_FAILED`。
+- **确定性**：同状态同快照（`stateHash` 一致）。
+- **测试**：PLAT-12、PLAT-28。
+
+### 5.6 `restore(state: StrategyState) -> RestoreResult?`（可选）
+
+- **用途**：从快照恢复策略内部状态；**MVP 不强制**。
+- **前置**：`state.stateSchemaVersion` 与策略声明的 `stateSchemaVersion` 兼容（见 12.4）；`state.stateHash` 校验通过。
+- **后置**：
+  - 返回 `RestoreResult { ok: bool, error?: StrategyError }`；
+  - 恢复后策略内部状态与快照时一致；
+  - 迁移失败拒绝恢复并返回错误。
+- **错误**：`RESTORE_FAILED`、`STATE_SCHEMA_MISMATCH`。
+- **确定性**：同快照同恢复结果。
+- **测试**：PLAT-12、PLAT-28。
+
+**`StrategyState` 结构：**
+
+```text
+StrategyState
+  stateSchemaVersion: string
+  stateHash: string              // "sha256:..."
+  payload: bytes                 // 规范化序列化
+```
+
+---
+
+## 6. Observation 规范
+
+### 6.1 通用结构
+
+```text
+Observation
+  gameId: string
+  pluginApiVersion: string
+  gameVersion: string
+  ruleSetId: string
+  ruleSetVersion: string
+  seat: Seat
+  team: Team
+  mode: MatchMode
+  phase: GamePhase
+  publicState: PublicStateView
+  publicEventsDelta: PublicEventView[]
+  deltaFromSeq: int
+  deltaToSeq: int
+  observationMode: FULL | DELTA
+  config: PublicConfig
+```
+
+**约束**：
+
+- 深冻结；策略不得修改；
+- 不得含他人手牌具体牌、牌堆顺序、未揭晓亮牌具体牌种（除本人 `myPendingLighting`）、`dealSeed`、发牌 RNG 状态；
+- `publicState` 是当前状态快照视图；`publicEventsDelta` 是增量事件视图，二者不重复；
+- `publicEventsDelta` 随比赛增长，但按增量传递，输入上限按增量计算（`CFG-15`）。
+
+### 6.2 delta 投递语义（TDD v1.1 P0-4）
+
+1. `publicEventsDelta` 包含自**上次成功调用**（`lastSuccessfulSeq + 1`）以来至本决策点前的全部事件；
+2. 若策略在某决策点被回退（策略未被调用），该次事件**不丢弃**，下次调用时合并投递；
+3. `deltaFromSeq`/`deltaToSeq` 写入 `DecisionRecord`，重演据此精确重建边界；
+4. **新实例首次调用强制 `FULL`**；`wasm` 包使用 `deltaFromSeq = 0`, `deltaToSeq = currentSeq`，`declarative` 包按第 8 条使用紧凑快照（`deltaFromSeq = deltaToSeq = currentSeq`）；策略被停用到盘终后换入的新实例同样强制 `FULL`；
+5. 无状态策略可请求 `FULL`；有状态策略用 `DELTA`；
+6. 基线 AI **始终 `FULL`、无记忆**，不依赖 delta；
+7. 策略可在 `initialize` 中声明 `observationPreference: FULL | DELTA`；Runtime 按声明和首次/新实例规则决定；
+8. `engine.kind=declarative` 的包固定 `FULL`。此处的 `FULL` 定义为**紧凑 `publicState` 快照**，`publicEventsDelta = []`，`deltaFromSeq = deltaToSeq = currentSeq`，不投递完整事件历史；声明式解释器需要的跨墩统计由插件在 `publicState` 中预计算（见《Strategy Package & Profile Specification》6.5）。
+
+### 6.3 拱猪扩展
+
+```text
+PigObservation extends Observation
+  hand: Card[]
+  originalHand: Card[]?          // 由配置决定；排名赛默认关闭
+  publicPlays: PlayRecord[]
+  collected: CollectedRecord[]
+  revealedLitCards: LitRecord[]
+  myPendingLighting: CardSet?    // 仅本人可见
+  lightingRevealStatus: NOT_REVEALED|REVEALED
+  redDoubled: bool
+  firstLedSuitStatus: SuitStatus
+  publicScores: PublicScores
+  roundIndex: int
+  boardIndex: int
+  trickIndex: int
+```
+
+**约束**：
+
+- `myPendingLighting` 仅本人可见；他人只见“已提交数量/牌背”（R-22）；
+- `revealedLitCards` 只含已揭晓亮牌；未揭晓不出现；
+- `originalHand` 由 InformationPolicy 配置决定；排名赛默认关闭；
+- 手牌张数等衍生信息按 TDD v1.1 第 6.7 节。
+
+### 6.4 `PublicStateView` 与 `PublicEventView`
+
+- `PublicStateView` 是游戏插件按 `FieldVisibility` 过滤后的状态视图；
+- `PublicEventView` 是游戏插件按 `EventFieldVisibility` 过滤后的事件视图；
+- 两者均深冻结；策略不得修改；
+- 具体字段由游戏插件 schema 定义。
+
+### 6.5 可见性
+
+策略只能收到：
+
+- 自己手牌、自己 `myPendingLighting`、自己 `originalHand`（如开启）；
+- 公开出牌、公开收牌、`revealedLitCards`、公开分数；
+- 合法集合、局/副/墩进度、座位/队伍、`DecisionContext`。
+
+不得收到：他人手牌具体牌、牌堆、未揭晓亮牌具体牌种（除本人）、`dealSeed`、发牌 RNG 状态、`TIMEOUT_FALLBACK`/`TIE_BREAK` 种子。
+
+---
+
+## 7. DecisionContext 与 DecisionPoint
+
+### 7.1 DecisionContext
+
+```text
+DecisionContext
+  matchId: string
+  pairId?: string
+  decisionPoint: DecisionPoint
+  purpose: DECIDE | TIMEOUT_FALLBACK | TIE_BREAK
+  decisionSeed?: SeedDerived      // 仅 DECIDE 时提供
+  memoryAcrossRounds: bool
+  timeoutBudget: DeterministicBudget
+```
+
+**约束**：
+
+- `decisionSeed` **只在 `purpose = DECIDE` 时传入策略**；`TIMEOUT_FALLBACK`/`TIE_BREAK` 种子不传，避免策略预测裁判回退；
+- `timeoutBudget` 是确定性预算，不是墙钟；策略应在此预算内完成决策；
+- `decisionSeed` 是本决策点子种子，不含 `dealSeed`，不可反推 `dealSeed`。
+
+### 7.2 DecisionPoint 格式（TDD v1.1 P0-3）
+
+```text
+DecisionPoint
+  matchId: string            // 必含，pair 内两场必不同
+  roundIndex: int            // 1~5
+  boardIndex: int            // 局内副号 1~20
+  phase: GamePhase           // 由游戏插件定义；拱猪 LIGHTING/PLAYING
+  trickIndex?: int           // PLAYING 时含；LIGHTING 时为空
+  seat: Seat
+  purpose: DECIDE | TIMEOUT_FALLBACK | TIE_BREAK
+```
+
+**约束**：
+
+- `matchId` 必须参与种子派生，保证 pair 内两场同位置种子不同；
+- `roundIndex`/`boardIndex` 按局对齐，保证 matchPair 按局比较时种子语义一致；`roundIndex` 从 1 起（1~5），`seedSet[k]` 从 0 起，二者映射为：`seedSet[k]` 对应第 `k+1` 局；
+- 同一决策点重复调用返回同一子种子；
+- 不同决策点不得复用子种子。
+
+### 7.3 种子派生
+
+```text
+secretDecisionKey（每 Match 独立生成，仅裁判内存/KMS）
+    └── HMAC-SHA256(
+          domain = "decision",
+          matchId,
+          roundIndex,
+          boardIndex,
+          phase,
+          trickIndex?,
+          seat,
+          purpose
+        )
+          ▼
+    decisionSeed
+```
+
+**要求**：
+
+- 不同用途（`DECIDE`/`TIMEOUT_FALLBACK`/`TIE_BREAK`）不同派生域，不得复用；
+- 不同决策点不重复；同决策点重复调用返回同一子种子；
+- 不允许由公开信息反推未来决策种子；
+- 不允许通过 `decisionSeed` 推导 `dealSeed`；
+- `secretDecisionKey` 不传策略；每场 Match 独立，泄漏影响限于单场；
+- 生成和使用可审计；`DecisionRecord` 记 `decisionSeedId`，不记明文。
+
+### 7.4 可见性
+
+| 字段 | 策略可见 | 说明 |
+|---|---|---|
+| `decisionPoint` | 是 | 策略可据此维护记忆/重演 |
+| `purpose` | 是 | 策略可区分决策/回退/平局 |
+| `decisionSeed` | 仅 `DECIDE` | 回退/平局不传 |
+| `timeoutBudget` | 是 | 确定性预算 |
+| `matchId`/`pairId` | 是 | 用于记忆隔离 |
+| `secretDecisionKey` | 否 | 仅裁判 |
+
+---
+
+## 8. LegalActionSet、GameAction 与 requestId
+
+### 8.1 LegalActionSet
+
+```text
+LegalActionSet
+  gameId: string
+  phase: GamePhase
+  actionTypes: string[]
+  isUnique: bool
+  payload: GameSpecificLegalActionSet
+```
+
+**拱猪扩展：**
+
+```text
+PigLegalActionSet
+  type: LIGHTING | PLAYING
+  lightingOptions: CanonicalAction[]   // 每个元素是一个完整亮牌组合
+  playOptions: CanonicalAction[]
+```
+
+**亮牌语义（必须强调）**：
+
+- `lightingOptions` 是**完整亮牌组合的离散集合**，不是“可亮牌张的集合”；
+- 策略返回的 `lightingCards` 必须**完全等于** `lightingOptions` 中某一个元素，即 `lightingCards ∈ lightingOptions`，不是 `⊆`；
+- “不亮”以空集 `{}` 表示。规则允许不亮时，`lightingOptions` **必须包含空集**，例如 `[{}, {猪}, {羊}, {猪,羊}]`，此时返回 `{}` 合法；规则不允许不亮时，空集不得出现在集合中，返回 `{}` 非法；
+- 策略亮牌失败时，回退动作取 `lightingOptions` 中的空集；若空集不在集合中，取规范编码最小项（见 10.4）；
+- `isUnique=true` 时，策略可直接返回唯一合法动作；调用策略时也必须返回该唯一候选（R-49）。
+
+### 8.2 GameAction
+
+```text
+GameAction
+  gameId: string
+  actionType: string
+  payload: GameSpecificAction
+```
+
+**拱猪扩展：**
+
+```text
+LightingAction { actionType: "LIGHTING"; lightingCards: CardSet }
+PlayAction     { actionType: "PLAYING";  card: Card }
+```
+
+**约束**：
+
+- 亮牌动作不得携带 `card`；出牌动作不得携带 `lightingCards`；
+- 字段名统一 `actionType`/`card`（TDD v1.1 P2-5）；
+- `Card` 为整数 `cardId`；`CardSet` 为整数数组；策略 SDK 提供 `decodeCard(cardId) -> {deckInstanceId, suit, rank}`。
+
+### 8.3 CanonicalAction 与 canonicalize
+
+**策略包不实现 `canonicalize`**；`canonicalize` 由游戏插件提供（见《Game Plugin Specification》第 7.9 节）。策略 SDK 必须内置同一 `canonicalize` 函数（由游戏插件 schema 生成），保证策略输出与 `LegalActionSet` 中的 `CanonicalAction` 用同一函数生成。
+
+```text
+CanonicalAction
+  gameId: string
+  actionType: string
+  canonicalEncoding: bytes     // UTF-8 JSON 或二进制
+  actionHash: string           // "sha256:..."
+```
+
+**规范化规则**（由游戏插件定义，策略 SDK 复用）：
+
+1. 按插件 JSON Schema 校验字段/类型/范围；
+2. 牌集合排序（花色→点数→`deckInstanceId`）；多副牌去重由插件定义；
+3. JSON 键字典序；空值/缺失按 schema 默认；
+4. 唯一规范编码；
+5. `actionHash = SHA-256(canonicalEncoding)`。
+
+### 8.4 三个标识区分（TDD v1.1 P1-3）
+
+| 标识 | 作用 | 作用域 | 本规格 |
+|---|---|---|---|
+| `requestId` | 幂等键，Runtime/Action Gateway 分配 | `matchId + seat` | **策略输出不带，由 Runtime 生成** |
+| `actionHash` | 动作内容哈希，审计/匹配 | 单动作 | 由 `canonicalize` 生成 |
+| `actionId` | 旧兼容别名 | — | **删除，不再使用** |
+
+**`requestId` 由 Runtime 在接收策略输出后分配**（或由 Action Gateway 统一分配），策略不需要也不得自行生成，以避免策略引入不确定性和跨实例冲突。Runtime 提交裁判时使用 `requestId` 做幂等，`actionHash` 做内容审计和合法集合匹配。重复 `requestId` 返回 `DUPLICATE_ACTION`，不重复执行。
+
+### 8.5 策略侧错误脱敏
+
+策略提交非法/畸形动作时，Runtime 返回统一 `INVALID_ACTION` 或 `INVALID_CANONICAL_ACTION`，**不返回**“该牌不在你手中”“该亮牌组合不存在”等状态细节；完整原因写内部审计日志。防止策略通过错误信息探测隐藏状态。
+
+---
+
+## 9. 确定性契约
+
+### 9.1 要求
+
+1. 同 `Observation` + `LegalActionSet` + `DecisionContext`（含 `decisionSeed`）→ 同 `GameAction` 或同确定性超时结果；
+2. 同 `StrategyConfig` → 同 `InitResult`；
+3. 同 `StrategyState` → 同 `RestoreResult`；
+4. 策略不得读取系统时钟、外部随机源、文件、网络、进程环境、环境变量；
+5. 策略不得依赖未声明输入（如全局变量、单例状态、跨实例共享内存）；
+6. 策略必须通过 PLAT-25 验收：属性测试 + 随机输入生成 + 跨平台二进制比对。
+
+### 9.2 时间与随机
+
+- 策略若需逻辑时间，只能使用 `DecisionContext.decisionPoint` 中的 `trickIndex`/`boardIndex` 等逻辑序号，不得用墙钟；
+- 策略若需随机，只能用 `decisionSeed` 派生；不得使用其他随机源；
+- `visualSeed` 不得参与决策。
+
+### 9.3 跨平台一致
+
+- 同策略版本、同输入，在不同 OS/CPU/运行时上必须输出相同 `GameAction`（经 `canonicalize` 后 `actionHash` 一致）；
+- 浮点数禁止用于决策哈希和计分；策略内部若用浮点，必须保证输出动作的确定性；
+- JSON 序列化必须规范化（键排序、数字格式固定、无 NaN/Infinity）。
+
+### 9.4 确定性预算
+
+- 正式决策以确定性预算为主（Fuel/指令步数/内存/调用次数/递归深度），墙钟仅安全保护；
+- 同输入、版本、参数、`decisionSeed` 必须同输出或同确定性超时结果；
+- 墙钟超时必须记录运行环境、执行预算、超时原因、回退结果；
+- 预算耗尽返回 `DETERMINISTIC_TIMEOUT`，Runtime 进入回退链。
+
+---
+
+## 10. 沙箱、资源限制、错误与回退
+
+### 10.1 沙箱分阶段（TDD v1.1 第 10.2 节）
+
+| 阶段 | 策略运行形态 |
+|---|---|
+| MVP-1/2 | 进程隔离 + 语言原生接口；记录来源；`wasm` 仅可信本地策略；`declarative` 包可由平台解释器安全加载 |
+| MVP-3 | 引入 WASI；第三方策略必须沙箱 |
+| V1 | 正式竞技沙箱；WASI 固定版本 |
+
+`declarative` 包不含可执行代码，由平台可信解释器在进程内执行，不要求 WASM 沙箱；但仍受输入/输出、确定性预算、信息隔离和静态校验约束。下表的 WASI 规定仅适用于 `engine.kind=wasm`。
+
+**WASI 规定（MVP-3 起）**：
+
+| 项 | 规定 |
+|---|---|
+| WASI 版本 | 固定 `wasi_snapshot_preview1` 或项目确定稳定版 |
+| 目标 ABI | `wasm32-wasi` |
+| Runtime | 固定版本，记录 `runtimeVersion`（`CFG-27`） |
+| 确定性计量 | Fuel 或等价预算；记录 `fuelConsumed` |
+| 内存 | 上限 `CFG-18` |
+| 栈/调用深度 | 上限《运行配置》 |
+| 输出大小 | 上限 `CFG-15` |
+| 随机源 | 宿主提供 `DECIDE` 子种子；禁止其他随机 |
+| 系统时钟 | 禁止或固定模拟 |
+| 文件/网络/进程 | 禁止 |
+| 宿主环境 | 记录 OS、Runtime 版本、编译配置、能力白名单版本 |
+
+**每座位一个独立 WASM Instance 和独立 Memory，禁止共享**（TDD v1.1 第 4.2 节）。
+
+### 10.2 资源限制
+
+| 限制 | 配置 | 说明 |
+|---|---|---|
+| 输入大小 | `CFG-15` | 单次 `decide` 输入字节上限；delta 按增量计 |
+| 输出大小 | `CFG-15` | 单次 `decide` 输出字节上限 |
+| 确定性预算 | `CFG-16` | 指令步数/Fuel/内存/调用次数/递归深度 |
+| 内存 | `CFG-18` | 沙箱内存上限 |
+| `healthCheck`/`snapshot` 输出 | `CFG-32` | 防隐蔽信道 |
+| 包体积/加载时间 | `CFG-31` | 策略包 |
+
+超限返回 `DETERMINISTIC_TIMEOUT` 或 `RESOURCE_LIMIT_EXCEEDED`；不得用墙钟作为跨平台确定性判据。
+
+### 10.3 错误码
+
+**策略侧错误码**：
+
+| 错误码 | 含义 |
+|---|---|
+| `INIT_FAILED` | 初始化失败 |
+| `UNSUPPORTED_API_VERSION` | API 版本不兼容 |
+| `INVALID_CONFIG` | 参数不符合 schema |
+| `INVALID_ACTION` | 动作不在合法集合或类型不匹配 |
+| `INVALID_CANONICAL_ACTION` | 规范动作编码非法 |
+| `INVALID_OUTPUT_FORMAT` | 输出结构不符合 schema |
+| `DETERMINISTIC_TIMEOUT` | 确定性预算耗尽 |
+| `STRATEGY_INTERNAL_ERROR` | 策略内部异常 |
+| `RESET_FAILED` | 重置失败 |
+| `SNAPSHOT_FAILED` | 快照失败 |
+| `RESTORE_FAILED` | 恢复失败 |
+| `STATE_SCHEMA_MISMATCH` | 快照 schema 版本不兼容 |
+| `RESOURCE_LIMIT_EXCEEDED` | 资源超限 |
+
+**Runtime/内核错误码**（由 Runtime/Judge Engine 产生）：`DUPLICATE_ACTION`、`STALE_STATE_VERSION`、`PERMISSION_DENIED`、`VERSION_MISMATCH`、`STRATEGY_STOPPED`。
+
+### 10.4 失败、回退与 FallbackStatus（TDD v1.1 P0-5）
+
+| 类型 | 判定 | 处理 | 排名影响 |
+|---|---|---|---|
+| 策略违规 | 主动返回非法动作/越界参数 | 拒绝，记录，统一回退 | 计入回退率，可能取消资格 |
+| 策略故障 | 超时/崩溃/预算耗尽 | 记录故障和资源，统一回退 | 计入回退率 |
+| 平台故障 | Runtime/裁判/网络故障 | 中止或重赛，不归责策略 | 不计入策略成绩 |
+
+**回退链**：
+
+1. 亮牌失败：优先回退 `lightingOptions` 中的空集（“不亮”）；若规则不允许空集，回退 `lightingOptions` 中规范编码最小项；不得回退集合外动作；
+2. 出牌失败：回退固定版本的回退基线 AI（`role=FALLBACK_BASELINE`，`CFG-26` 记录版本哈希）；基线 AI 独立沙箱/进程，受同样预算约束；
+3. 基线 AI 失败/超时：终极回退 OPS-02 最小合法牌；
+4. 信号/解释（V1）：回退“无信号解释”/通用解释。
+
+**FallbackStatus 枚举**：
+
+```text
+FallbackStatus
+  NOT_FALLBACK           // 正常调用
+  LIGHTING_NO_LIGHT      // 亮牌回退“不亮”（空集）或规范编码最小合法组合
+  BASELINE_AI            // 出牌回退基线 AI
+  OPS_02_FALLBACK        // 终极回退
+  SIGNAL_NONE            // 信号回退（V1）
+  EXPLAIN_GENERIC        // 解释回退（V1）
+  STOPPED                // 已停用，未调用
+```
+
+**回退规则**：
+
+- 回退由统一固定版本产生，不同策略不得获得不同回退优势；
+- `TIMEOUT_FALLBACK` 种子不传策略；
+- 回退不改变后续 `decisionSeed` 序列（按 `DecisionPoint` 派生）；
+- 回退不调用失败策略，不推进其内部状态；
+- 连续失败达阈值停用到盘终（`CFG-12`）；
+- “回退不得改变已发生结果”指不得改变已确认的历史事件和计分。
+
+### 10.5 回退基线 AI 约束（TDD v1.1 P1-5）
+
+本节只约束 `role=FALLBACK_BASELINE` 的回退基线；默认策略（`role=DEFAULT`）是普通可配置策略，不是基线 AI，其停用/失败不享有回退等级，但座位最终仍回退到回退基线。
+
+- 回退基线 AI **始终 `FULL`、无记忆**，不依赖 delta；
+- 回退基线 AI 计算成本**单独记录**，不计入被回退策略的“决策耗时”指标；
+- 回退基线 AI 版本升级时保留旧版本二进制用于历史回放；
+- 回退基线 AI 的 `Observation` 与失败策略相同，不得读取更多；
+- 回退基线 AI 的 `decisionSeed` 用途为 `TIMEOUT_FALLBACK`，不传策略。
+
+---
+
+## 11. 策略记忆与重演
+
+### 11.1 记忆生命周期
+
+| 生命周期 | 是否允许记忆 | 说明 |
+|---|---|---|
+| 单次决策 | 是 | 决策内部临时变量 |
+| 同一副牌 | 是 | 可记录本副公开行为 |
+| 同一局 | 是 | 可记录本局跨副公开信息 |
+| 不同局之间 | 按 `memoryAcrossRounds` | 默认允许，只能基于公开信息 |
+| 不同比赛之间 | 默认禁止 | 新 `match` 调用 `reset` 清空 |
+| 不同座位实例之间 | 禁止 | 每座位独立 WASM Instance/Memory |
+
+### 11.2 delta 与记忆
+
+- 有状态策略必须自行累积 `publicEventsDelta` 才能知道历史；
+- 某次决策被回退（策略未被调用）时，该次事件不丢弃，下次调用合并投递；
+- 策略被停用到盘终后换入的新实例首次调用强制 `FULL`；
+- 策略可在 `initialize` 中声明 `observationPreference: FULL | DELTA`；无状态策略建议 `FULL`。
+
+### 11.3 策略重演（TDD v1.1 第 7.6、18.3 节）
+
+- **MVP 基线**：从比赛开始完整重放该策略历史决策，仅抽检/争议；复杂度 O(决策点数)；
+- 回退/停用事件在重放中注入；回退不调用策略，不推进策略内部状态；重放时跳过该决策点并注入回退动作；
+- delta 边界按 `DecisionRecord.deltaFromSeq`/`deltaToSeq` 重建；
+- 启用 `snapshot/restore` 时，重演可用快照优化；必须带 `stateSchemaVersion` 和迁移策略；
+- 重演失败说明确定性被破坏，记录并告警。
+
+**`DecisionRecord` 结构：**
+
+```text
+DecisionRecord
+  matchId: string
+  pairId?: string
+  decisionPoint: DecisionPoint
+  strategyPackageId: string
+  strategyVersion: string
+  profileRevisionId?: string       // 使用 Profile 时记录，格式 "<profileId>@<revision>"
+  paramsHash: string               // 生效参数+开关的规范化哈希
+  engineKind: DECLARATIVE | WASM
+  interpreterApiVersion?: string   // declarative 解释器 API 主版本，如 "pig.declarative/1"
+  interpreterVersion?: string      // declarative 解释器精确 build，如 "1.0.3"
+  strategyStateHash: string        // 有快照时；无则 EMPTY
+  observationHash: string
+  legalActionsHash: string
+  canonicalActionHash: string
+  decisionSeedId: string
+  deltaFromSeq: int
+  deltaToSeq: int
+  submittedAction: GameAction
+  fallbackStatus: FallbackStatus
+  firedRuleIds?: string[]        // 仅声明式策略审计；字典序、去重，不参与动作哈希
+  runtimeVersion: string
+```
+
+---
+
+## 12. 跨语言协议与策略包
+
+### 12.1 跨语言协议
+
+- 逻辑数据模型用 JSON Schema 定义，由游戏插件提供游戏专用 schema；
+- MVP 编码 JSON（UTF-8）；性能敏感时切二进制，但由同一 schema 生成；
+- `Card` 为整数 `cardId`；`CardSet` 为整数数组；策略 SDK 提供 `decodeCard`；
+- 枚举字符串固定大小写；
+- 错误统一 `StrategyError { code, message, retryable }`；
+- 输入/输出最大字节数由 `CFG-15` 定义；
+- `strategyApiVersion` 语义化版本；不兼容升级提升主版本（PLG-25）。
+
+### 12.2 策略包结构与 manifest
+
+v1.0-r1 起支持两种 `engine.kind`：
+
+```text
+# declarative：纯数据包，由平台可信解释器执行，无需沙箱
+package.gzpkg
+├── manifest.json
+├── policy.json                  # 声明式策略逻辑（JSON AST）
+├── config/params.schema.json
+├── config/default.json
+├── config/presets/*.json        # 可选
+├── metadata/training-history.json
+├── checksum
+└── signature
+
+# wasm：可执行包，沿用 TDD 8.1 结构
+package.gzpkg
+├── manifest.json
+├── strategy.wasm                # engine.kind=wasm 时必需
+├── model/weights.bin            # 可选
+├── config/default.json
+├── metadata/training-history.json
+├── checksum
+└── signature
+```
+
+`engine.kind=declarative` 时 `strategy.wasm`、`stateSchemaVersion` 可省略；策略逻辑、特征与参数格式见《Strategy Package & Profile Specification》。
+
+```json
+{
+  "manifestVersion": "1.1",
+  "packageId": "strategy.alpha",
+  "packageType": "PLAY_POLICY",
+  "version": "1.2.0",
+  "role": "USER",
+  "trust": "USER_SIGNED",
+  "engine": { "kind": "wasm", "wasmFile": "strategy.wasm" },
+  "gameId": "pig",
+  "pluginApiVersionRange": ">=1.0.0 <2.0.0",
+  "gameVersionRange": ">=1.0.0 <2.0.0",
+  "ruleSetId": "pig.standard.v1",
+  "ruleSetVersion": "1.0.0",
+  "strategyApiVersion": "1.0.0",
+  "ruleBaseline": "v1.0",
+  "ruleBaselineHash": "sha256:...",
+  "entry": "alpha.strategy",
+  "parametersSchema": { "...": "..." },
+  "dependencies": [],
+  "parameterMigration": null,
+  "supportedPhases": ["LIGHTING", "PLAYING"],
+  "checksum": "sha256:...",
+  "signature": { "keyId": "dev-key-1", "algorithm": "ed25519", "value": "..." },
+  "license": { "type": "platform", "redistribute": false },
+  "trainingDataPolicy": "allow_platform_training",
+  "stateSchemaVersion": "1.0.0",
+  "maxPackageBytes": 33554432,
+  "maxLoadMillis": 2000
+}
+```
+
+声明式包把 `engine` 改为：
+
+```json
+"engine": { "kind": "declarative", "interpreter": "pig.declarative/1", "policyFile": "policy.json" },
+"featureCatalog": "pig.features/1",
+"parametersSchema": "config/params.schema.json",
+"presets": {
+  "conservative": "config/presets/conservative.json",
+  "aggressive": "config/presets/aggressive.json"
+}
+```
+
+**字段约束**：
+
+| 字段 | 约束 |
+|---|---|
+| `manifestVersion` | `1.0`（旧 wasm）或 `1.1`（支持 `engine`/`role`/`trust`/`presets`） |
+| `packageId` | 全局唯一；`packageId + version` 唯一 |
+| `packageType` | `LIGHT_POLICY`/`PLAY_POLICY`/`SIGNAL_PACK`/`EXPLAIN_POLICY`；MVP 只 `LIGHT_POLICY`/`PLAY_POLICY` |
+| `role` | `DEFAULT` / `USER`；`FALLBACK_BASELINE` 仅平台内置 |
+| `trust` | `PLATFORM_SIGNED` / `USER_SIGNED` / `UNSIGNED_LOCAL`；用途见 4.6 |
+| `engine` | `{kind: declarative\|wasm, interpreter?, policyFile?, wasmFile?}`；缺省按 `wasm` 兼容旧包 |
+| `featureCatalog` | 声明式包依赖的特征目录，如 `pig.features/1` |
+| `presets` | 可选；`{presetName: path}` 映射；presetName 唯一且不含路径分隔符 |
+| `gameId` | 必须与目标游戏插件一致；MVP `pig` |
+| `pluginApiVersionRange` / `gameVersionRange` | 语义化版本范围；运行时兼容性判定 |
+| `ruleSetId` / `ruleSetVersion` | 必须与目标规则集兼容 |
+| `strategyApiVersion` | 必须与 Runtime 兼容 |
+| `ruleBaselineHash` | 审计绑定；精确匹配 |
+| `dependencies` | 含 `packageId`、`versionRange`、`lockHash` |
+| `supportedPhases` | 必须是游戏插件阶段子集；未声明阶段 Runtime 不得调用 |
+| `parametersSchema` | 内联 JSON Schema 对象或包内路径；声明式包推荐 `config/params.schema.json` |
+| `checksum` / `signature` | 完整性/签名；`packageChecksum` 与签名规范见《Strategy Package & Profile Specification》5.3 |
+| `trainingDataPolicy` | 是否允许平台用于其他策略训练 |
+| `stateSchemaVersion` | `wasm` 包若支持 `snapshot/restore` 必须声明；`declarative` 包可省略 |
+
+### 12.3 版本兼容语义（TDD v1.1 P1-8）
+
+- `ruleBaselineHash` 用于**审计绑定**（精确匹配，记录“该包针对哪个规则基线”）；
+- `pluginApiVersionRange`/`gameVersionRange` 用于**运行时兼容性判定**（范围兼容即可加载）；
+- 二者同时满足才可启用：哈希精确匹配 + 版本在范围内；
+- 规则基线微调时，若 `gameVersion`/`pluginApiVersion` 仍在范围内且哈希未变，包仍可用；若哈希变化则需重新验证。
+
+### 12.4 `stateSchemaVersion` 与迁移
+
+- `StrategyState.stateSchemaVersion` 必须与策略 manifest 声明一致；
+- 版本升级必须提供迁移函数；旧快照在新版本加载时按迁移链转换；
+- 迁移失败拒绝恢复并返回 `STATE_SCHEMA_MISMATCH`。
+
+### 12.5 checksum、signature 与密钥
+
+- `checksum` 范围：包内除 `checksum`/`signature` 外全部规范化内容；文件按路径排序；`sha256:` 前缀；
+- `signature` 对象：`checksum` + manifest 规范化摘要；排除 `signature` 自身；含 `keyId`、`algorithm`、`value`；
+- **MVP**：checksum + 本地签名验证；**V1**：密钥管理服务 + CRL 吊销列表；
+- 校验和不匹配拒绝安装/加载；签名失败拒绝启用（PLG-12、PLG-16）。
+
+### 12.6 策略冻结
+
+- 提交排名时生成不可变策略包；排名期间不得自动更新；
+- 新版本重新评估；
+- 回放用历史包版本、参数、`VersionBinding`、运行环境记录；固定项包含 `profileRevisionId`、`paramsHash`、`engineKind`、`interpreterApiVersion`、`interpreterVersion`。
+
+### 12.7 声明式策略包（纯数据）
+
+`engine.kind=declarative` 的包不包含可执行代码，由平台可信解释器执行，用于默认策略和可读、可调的用户策略。其规范性定义（`policy.json` 的 JSON AST、特征目录、参数 schema、求值语义、静态校验）见《Strategy Package & Profile Specification》。
+
+对 Runtime 的要求：
+
+1. `decide` 输入仍为 `Observation` + `LegalActionSet` + `DecisionContext`，输出仍为 `GameAction`，ABI 与 wasm 包一致；
+2. 解释器只能使用 `Observation` 和特征目录计算，不得读取隐藏信息；
+3. 求值仅用整数；随机仅在 `tie=seeded` 时使用 `DECIDE` 子种子；
+4. 输出恒属于 `legalActions.options`，构造上不可能越界；
+5. 安装期执行静态校验：未知 `feat`/`op`/`param`、超深度/超节点、区间溢出、`id` 重复均拒绝；
+6. 配置只能通过 `StrategyProfile` 改参数与规则开关，不得新增逻辑；改逻辑须发布新包版本；
+7. 声明式 `FULL` 使用紧凑 `publicState` 快照，`LIGHTING` 的 `emptyFirst` 与安全条件按《Strategy Package & Profile Specification》6.5 执行。
+
+---
+
+## 13. 验收测试
+
+### 13.1 规格级验收
+
+| 编号 | 验收内容 | 对应 TDD v1.1 |
+|---|---|---|
+| SIS-01 | manifest 必填字段完整、JSON Schema 通过 | PLAT-30 |
+| SIS-02 | `strategyApiVersion`/`gameId`/`ruleSetId`/`ruleBaselineHash` 兼容 | PLAT-30 |
+| SIS-03 | checksum/signature 正确 | PLAT-20 |
+| SIS-04 | 生命周期状态转换合法 | PLAT-30 |
+| SIS-05 | `initialize` 返回 `supportedPhases` 与 manifest 一致 | PLAT-12 |
+| SIS-06 | `decide` 返回动作 `canonicalize(action) ∈ legalActions` | PLAT-01/PLAT-11 |
+| SIS-07 | 亮牌返回完整组合 `∈ lightingOptions` | PLAT-11 |
+| SIS-08 | `reset` 清空跨比赛记忆；`memoryAcrossRounds` 生效 | PLAT-12 |
+| SIS-09 | `healthCheck`/`snapshot` 输出不超过 `CFG-32` | PLAT-07 |
+| SIS-10 | `snapshot/restore` 一致性（可选） | PLAT-12/PLAT-28 |
+| SIS-11 | delta 投递语义：自上次成功调用以来全部事件；新实例 FULL | PLAT-13/PLAT-28 |
+| SIS-12 | `DecisionRecord.deltaFromSeq/deltaToSeq` 可重建边界 | PLAT-28 |
+| SIS-13 | 确定性：同输入同输出；跨平台一致 | PLAT-08/PLAT-25 |
+| SIS-14 | 信息隔离：不含隐藏信息；`TIMEOUT_FALLBACK` 种子不传 | PLAT-02/PLAT-17 |
+| SIS-15 | 回退链：亮牌空集/最小合法项→回退基线 AI→OPS-02；`FallbackStatus` 正确 | PLAT-10/PLAT-18 |
+| SIS-16 | 回退基线 AI 始终 FULL/无记忆/成本单独记录 | PLAT-10/PLAT-18 |
+| SIS-17 | `requestId` 由 Runtime 分配并幂等；`actionHash` 审计 | PLAT-27 |
+| SIS-18 | 策略侧错误脱敏：不返回状态细节 | PLAT-01/PLAT-26 |
+| SIS-19 | 沙箱隔离：文件/网络/进程/系统时钟禁止 | PLAT-07 |
+| SIS-20 | 资源限制：输入/输出/预算/内存 | PLAT-08 |
+| SIS-21 | 跨语言 `canonicalize` 共享测试向量一致 | PLAT-29 |
+| SIS-22 | 策略包依赖解析、版本锁定哈希 | PLAT-30 |
+| SIS-23 | 策略冻结：排名期间不可变 | PLAT-05 |
+| SIS-24 | 训练/评估/排名数据分离 | PLAT-06 |
+| SIS-25 | 排名防探测（V1） | PLAT-32 |
+| SIS-26 | 策略重演（抽检）一致性 | PLAT-13/PLAT-28 |
+| SIS-27 | `DEFAULT` 与 `FALLBACK_BASELINE` 为独立安装记录；改默认 Profile 不影响回退 | PLAT-18 |
+| SIS-28 | `VersionBinding`/`DecisionRecord` 含 `profileRevisionId`/`paramsHash`；改配置不影响已开赛比赛 | PLAT-05/PLAT-13 |
+| SIS-29 | `disable`/`uninstall`/`purge` 语义正确；被引用时拒绝 purge；回退基线受保护 | — |
+| SIS-30 | `declarative` 包通过静态校验；输出恒属于 `legalActions`；可安装、配置、卸载 | PLAT-01/PLAT-30 |
+
+### 13.2 测试层次
+
+- **单元测试**：`initialize`/`decide`/`reset`/`healthCheck`/`snapshot`/`restore` 的输入/输出/错误/确定性；`Observation` 字段覆盖；`DecisionPoint` 派生；`canonicalize` 一致性；
+- **集成测试**：Strategy Runtime + Judge Engine + 游戏插件完整对局；delta 投递；回退链；事件日志；
+- **对抗测试**：非法动作、畸形 JSON、超预算、异常注入、信息泄漏、跨语言编码差异、重放边界、错误脱敏、侧信道（Fuel/耗时/输出体量）。
+
+### 13.3 跨语言一致性测试
+
+- 提供共享测试向量文件（JSON）：输入 `GameAction` → 期望 `CanonicalAction.canonicalEncoding`/`actionHash`；
+- 不同语言实现的策略 SDK `canonicalize` 必须产生相同输出；
+- 共享测试向量纳入 PLAT-29 和 SIS-21。
+
+---
+
+## 14. 附录
+
+### 14.1 错误码汇总
+
+| 错误码 | 来源 | 含义 |
+|---|---|---|
+| `INIT_FAILED` | 策略 | 初始化失败 |
+| `UNSUPPORTED_API_VERSION` | 策略 | API 版本不兼容 |
+| `INVALID_CONFIG` | 策略 | 参数不符合 schema |
+| `INVALID_ACTION` | 策略/Runtime | 动作不在合法集合或类型不匹配 |
+| `INVALID_CANONICAL_ACTION` | 策略/Runtime | 规范动作编码非法 |
+| `INVALID_OUTPUT_FORMAT` | 策略 | 输出结构不符合 schema |
+| `DETERMINISTIC_TIMEOUT` | 策略/Runtime | 确定性预算耗尽 |
+| `STRATEGY_INTERNAL_ERROR` | 策略 | 策略内部异常 |
+| `RESET_FAILED` | 策略 | 重置失败 |
+| `SNAPSHOT_FAILED` | 策略 | 快照失败 |
+| `RESTORE_FAILED` | 策略 | 恢复失败 |
+| `STATE_SCHEMA_MISMATCH` | 策略 | 快照 schema 版本不兼容 |
+| `RESOURCE_LIMIT_EXCEEDED` | Runtime | 资源超限 |
+| `DUPLICATE_ACTION` | Runtime | `requestId` 重复 |
+| `STALE_STATE_VERSION` | Runtime | `expectedStateVersion` 过期 |
+| `PERMISSION_DENIED` | Runtime | 座位/身份无权限 |
+| `VERSION_MISMATCH` | Runtime | 版本绑定不兼容 |
+| `STRATEGY_STOPPED` | Runtime | 策略已停用 |
+| `STRATEGY_IN_USE` | 管理面 | 被租约、回放或排名引用，阻止操作 |
+| `STRATEGY_PROTECTED` | 管理面 | 对 `FALLBACK_BASELINE` 的受限操作 |
+| `NO_DEFAULT_STRATEGY` | 管理面 | 无可用默认策略 |
+| `PROFILE_INVALID_PARAM` | 管理面 | 参数越界或类型错误 |
+| `PROFILE_UNKNOWN_PARAM` | 管理面 | 未知参数 |
+
+### 14.2 引用项清单
+
+| 引用 | 含义 |
+|---|---|
+| R-49 | 唯一合法牌 |
+| R-110/R-111/R-113 | 信息边界、种子隔离 |
+| PLG-05/07/09/12/16/18/21/22/24/25/27/30/33/36/51/52/55/56 | 插件平台 |
+| OPS-02/05/10/13/16 | 超时、审计、回放、事件、确定性预算 |
+| CFG-12/14/15/16/18/26/27/31/32 | 配置 |
+| AC-21/36/39/42/49/50/56 | 验收 |
+
+### 14.3 示例 DecisionPoint
+
+```json
+{
+  "matchId": "match_001",
+  "roundIndex": 2,
+  "boardIndex": 5,
+  "phase": "PLAYING",
+  "trickIndex": 7,
+  "seat": "NORTH",
+  "purpose": "DECIDE"
+}
+```
+
+### 14.4 示例 delta 投递
+
+```text
+初始：currentSeq=10，策略上次成功调用 lastSuccessfulSeq=4
+  → deltaFromSeq=5, deltaToSeq=10, observationMode=DELTA
+
+某决策点被回退（策略未调用），事件 seq=11 产生
+  → 下次成功调用：deltaFromSeq=5, deltaToSeq=11（seq=11 合并投递）
+
+策略被停用后换入新实例
+  → 首次调用：observationMode=FULL, deltaFromSeq=0, deltaToSeq=currentSeq
+```
+
+### 14.5 示例回退链
+
+```text
+策略 decide 返回非法动作
+  → Runtime 拒绝，FallbackStatus=LIGHTING_NO_LIGHT 或 BASELINE_AI
+  → 记录 STRATEGY_VIOLATION，计入回退率
+  → 连续失败达 CFG-12 → STOPPED
+
+策略 decide 超时（DETERMINISTIC_TIMEOUT）
+  → Runtime 调用基线 AI（FULL/无记忆/独立预算）
+  → 基线 AI 也失败 → OPS-02 最小合法牌（OPS_02_FALLBACK）
+  → 记录故障和资源，计入回退率
+```
+
+### 14.6 示例 snapshot/restore
+
+```text
+snapshot()
+  → StrategyState {
+      stateSchemaVersion: "1.0.0",
+      stateHash: "sha256:...",
+      payload: <serialized>
+    }
+
+restore(state)
+  → 校验 stateSchemaVersion 兼容
+  → 校验 stateHash
+  → 迁移（如有）
+  → RestoreResult { ok: true }
+```
+
+---
+
+**Strategy Interface Specification v1.0 结束。**

@@ -1,0 +1,1046 @@
+# Game Plugin Specification v1.0
+
+> **文档性质**：下游规格文档，依据《拱猪 AI 策略训练与竞技平台技术设计文档 v1.1》（下称“TDD v1.1”）编写，落实 TDD v1.1 第 4、5、6 章及第 9、10 章相关约束。  
+> **权威顺序**：`R-xx` 硬规则 > 合法出牌集合 > 公开硬事实 > 规则基线 `PLG/OPS/CFG/AC` > TDD v1.1 > 本规格。本规格不得与 `R-xx` 冲突；冲突时以规则基线为准；与 TDD v1.1 冲突时以 TDD v1.1 为准。  
+> **适用范围**：游戏规则插件（Game Plugin）的契约、生命周期、接口、数据结构、确定性、错误、资源限制、版本兼容和验收。**不规定具体游戏规则**；拱猪规则映射见第 14 章参考实现要求。  
+> **版本**：v1.0（评审修订版，2026-12-04）。  
+> **适用对象**：规则插件开发者、Judge Engine 实现者、Plugin Registry 实现者、测试与审计人员。
+
+**修订记录**
+
+| 版本 | 主要变更 |
+|---|---|
+| v1.0 | 初版。 |
+| v1.0-r1 | 评审修订：明确亮牌空集“不亮”语义；补充声明式策略特征目录 `pig.features/1`；更新策略包规范引用；明确 `requestId` 由 Runtime 分配。 |
+
+---
+
+## 1. 文档定位
+
+### 1.1 本规格解决什么
+
+本规格定义“游戏规则插件”必须满足的**可执行契约**，使 Judge Engine 能在不修改内核的前提下加载、调用、校验、回放任意符合本规格的游戏插件。它回答：
+
+- 插件如何声明自己（manifest）、如何被注册、校验、启用、停用、退役；
+- 插件必须实现哪些接口，每个接口的输入、输出、前置/后置条件、错误和确定性要求；
+- 插件与内核的职责边界：谁生成合法集合、谁校验、谁改状态、谁过滤信息；
+- 插件如何声明信息可见性（状态字段和事件字段）；
+- 插件如何保证确定性、异常隔离、资源限制；
+- 版本兼容与 `ruleBaselineHash` 语义；
+- 拱猪插件作为第一个参考实现必须满足的规则映射和验收用例。
+
+### 1.2 与 TDD v1.1 的对应
+
+| TDD v1.1 | 本规格 |
+|---|---|
+| 第 4 章 通用对局模型 | 第 6、8 章数据结构 |
+| 第 5 章 Game Plugin 契约 | 第 5、7 章 |
+| 第 6 章 信息可见性 | 第 9 章 |
+| 第 9 章 裁判引擎 | 第 7、10 章（调用语义） |
+| 第 10 章 策略运行环境 | 第 7.9、7.10（canonicalize/validateAction 边界） |
+| 第 14 章 拱猪插件映射 | 第 14 章 |
+| 第 22 章 PLAT-25/26/29/30 | 第 15 章 |
+
+### 1.3 不在本规格范围
+
+- 具体游戏规则（拱猪规则见规则基线；桥牌/升级 V2/V3）；
+- 策略包规范（见《Strategy Package & Profile Specification》）；
+- 策略接口 ABI（见《Strategy Interface Specification》）；
+- 训练/评估规范（见《Training & Evaluation Specification》）；
+- 动态插件加载、独立服务部署（TDD v1.1 第 5.7 节：MVP 编译期注册）。
+
+---
+
+## 2. 术语与引用
+
+| 术语 | 定义 |
+|---|---|
+| 游戏插件 / Game Plugin | 实现本规格接口、由平台审核并可信执行的规则模块 |
+| 策略包 / Strategy Package | 第三方提交、不可信、由 Runtime 隔离执行的 AI 策略资产；可为 `wasm` 可执行包或 `declarative` 纯数据包；**不是**游戏插件 |
+| Judge Engine | 裁判引擎，插件唯一调用方和状态唯一变更者（R-116） |
+| Plugin Registry | 插件注册、校验、版本管理、兼容性检查模块 |
+| `GameState` | 插件定义的完整对局状态，仅裁判和插件可见 |
+| `Observation` | 某座位允许看到的视图，由插件生成、内核过滤 |
+| `LegalActionSet` | 当前合法动作集合，由插件生成 |
+| `CanonicalAction` | 规范化动作编码，由插件无状态 `canonicalize` 生成 |
+| `TransitionResult` | 插件 `applyAction` 返回的状态转换结果 |
+| `GameEvent` | 裁判确认后的状态变化事件，插件定义类型 |
+| `FieldVisibility` / `EventFieldVisibility` | 状态字段/事件字段的可见性声明 |
+| `ruleBaselineHash` | 规则基线正文+契约+schema 的规范化哈希 |
+
+**引用规则基线**：`R-xx`、`PLG-xx`、`OPS-xx`、`CFG-xx`、`AC-xx` 均指《拱猪单机版规则基线文档 v1.0》对应条款。
+
+---
+
+## 3. 插件类型与信任模型
+
+### 3.1 两类插件严格区分
+
+| 维度 | 游戏规则插件 | AI 策略包 |
+|---|---|---|
+| 信任模型 | **可信**，平台审核发布 | **不可信**，第三方提交 |
+| 运行位置 | 服务端受控环境，编译期注册 | 沙箱（进程隔离 / WASI） |
+| 可访问状态 | 完整 `GameState` | 仅 `Observation` |
+| 能否改状态 | 通过 Judge Engine 间接改 | 不能，只输出 `GameAction` |
+| 版本管理 | `pluginApiVersion` / `gameVersion` / `ruleSetVersion` | `strategyApiVersion` / 包版本 |
+| 生命周期 | 安装→校验→启用→停用→退役 | 同左，但受沙箱和资源限制 |
+| 本规格适用 | **是** | 否，见《Strategy Package & Profile Specification》 |
+
+**禁止**：游戏规则插件不得实现策略决策；策略包不得实现规则裁决。两者不得共享进程、内存或文件。
+
+`engine.kind=declarative` 的纯数据策略包不含可执行代码，由平台可信解释器执行；它仍按“不可信内容”处理，其安全边界见《Strategy Interface Specification》12.7。
+
+### 3.2 插件能力声明
+
+插件通过 `GameManifest.supportedModes` 声明支持的比赛模式：
+
+- `TEAM_MATCH`：南北=A 实例×2 或真人+AI，东西=B 实例×2；
+- `INDIVIDUAL_MATCH`：四座位各独立；
+- `SELF_PLAY_MATCH`：同一包两实例自对弈。
+
+拱猪 MVP 必须支持 `TEAM_MATCH` 和 `SELF_PLAY_MATCH`；`INDIVIDUAL_MATCH` 由平台 V1 启用，插件可声明支持。
+
+---
+
+## 4. 插件生命周期
+
+### 4.1 状态机
+
+```text
+INSTALLED → VALIDATED → ENABLED → DISABLED → RETIRED
+                │            │
+                └────────────┴──→ VALIDATION_FAILED（终止）
+```
+
+| 状态 | 含义 | 允许转换 |
+|---|---|---|
+| `INSTALLED` | 已进入注册表，未校验 | `VALIDATED` / `VALIDATION_FAILED` |
+| `VALIDATED` | manifest、校验和、兼容性、冒烟、确定性、合法输出均通过 | `ENABLED` / `RETIRED` |
+| `ENABLED` | 可用于新比赛 | `DISABLED` / `RETIRED` |
+| `DISABLED` | 暂停使用，保留回放 | `ENABLED` / `RETIRED` |
+| `RETIRED` | 退役，不得用于新比赛，保留历史回放 | 无 |
+| `VALIDATION_FAILED` | 校验失败，不得启用 | 重新安装新版本 |
+
+### 4.2 启用前校验清单
+
+Plugin Registry 在 `VALIDATED → ENABLED` 前必须逐项校验并记录：
+
+1. `manifest.json` 必填字段完整、JSON Schema 校验通过；
+2. `pluginApiVersion` 与内核兼容（见 12.1）；
+3. `ruleBaselineHash` 与当前规则基线哈希匹配（见 12.2）；
+4. `checksum` 计算范围正确、值匹配；
+5. `signature` 验证通过（MVP 本地签名；V1 密钥服务+CRL）；
+6. 依赖解析成功、版本锁定哈希匹配；
+7. 沙箱冒烟测试：`getManifest`、`createInitialState`、`getPhase` 可调用；
+8. 确定性测试：同输入重复调用 `getLegalActions`、`canonicalize`、`applyAction` 输出一致（见 10）；
+9. 合法输出测试：`getLegalActions` 返回的 `CanonicalAction` 可被 `canonicalize` 复现，`applyAction` 不返回非法状态；
+10. 信息可见性测试：`getFieldVisibilities` / `getEventFieldVisibilities` 覆盖所有私密字段，无遗漏（见 9.5）；
+11. 资源限制测试：单次调用不超过 `CFG-16` 预算、输入/输出不超过 `CFG-15`。
+
+### 4.3 一盘内固定
+
+- 一盘（`Match`）开始后，插件 `packageId + version + checksum + ruleBaselineHash` 固定，不得切换；
+- 盘间可切换版本（`DISABLED → ENABLED` 新版本）；
+- 退役插件保留用于历史回放（PLG-36），回放必须使用历史版本、参数、`VersionBinding` 和运行环境记录。
+
+### 4.4 审计记录
+
+每次状态转换记录：操作者、时间、原因、前后版本、校验结果、失败原因。审计日志与对局事件日志分开存储，访问权限仅平台管理员/审计。
+
+---
+
+## 5. GameManifest 规范
+
+### 5.1 必填字段
+
+```json
+{
+  "manifestVersion": "1.0",
+  "packageId": "pig.standard",
+  "packageType": "GAME_PLUGIN",
+  "pluginApiVersion": "1.0.0",
+  "gameVersion": "1.0.0",
+  "gameId": "pig",
+  "displayName": "拱猪标准版",
+  "playerCount": 4,
+  "teamConfig": { "teams": 2, "seatsPerTeam": 2, "partnerships": [["SOUTH","NORTH"],["EAST","WEST"]] },
+  "phases": ["DEALING","LIGHTING","REVEALING","PLAYING","SCORING","ROUND_END","MATCH_END"],
+  "actionTypes": ["LIGHTING","PLAYING"],
+  "scoringProfile": "pig.standard.v1",
+  "matchFormats": ["FIXED_ROUNDS"],
+  "supportedModes": ["TEAM_MATCH","SELF_PLAY_MATCH"],
+  "ruleSetIds": ["pig.standard.v1"],
+  "ruleBaseline": "v1.0",
+  "ruleBaselineHash": "sha256:...",
+  "entry": "pig.plugin",
+  "parametersSchema": { "...": "..." },
+  "dependencies": [],
+  "supportedPhases": ["LIGHTING","PLAYING"],
+  "checksum": "sha256:...",
+  "signature": { "keyId": "dev-key-1", "algorithm": "ed25519", "value": "..." },
+  "license": { "type": "platform", "redistribute": false },
+  "trainingDataPolicy": "not_applicable",
+  "stateSchemaVersion": "1.0.0"
+}
+```
+
+### 5.2 字段约束
+
+| 字段 | 约束 |
+|---|---|
+| `manifestVersion` | 固定 `"1.0"`；manifest 结构升级时提升 |
+| `packageId` | 全局唯一，小写字母/数字/点/短横线；`packageId + version` 唯一 |
+| `packageType` | 固定 `"GAME_PLUGIN"` |
+| `pluginApiVersion` | 语义化版本；内核按 12.1 判定兼容 |
+| `gameVersion` | 语义化版本；游戏行为/规则集版本 |
+| `gameId` | 全局唯一游戏标识；拱猪为 `pig` |
+| `playerCount` | 正整数；拱猪 4 |
+| `teamConfig` | 队伍数、每队座位数、搭档配对；拱猪 2 队、每队 2 座、南北/东西 |
+| `phases` | 非空字符串数组，顺序即合法阶段顺序；阶段名由插件定义 |
+| `actionTypes` | 非空字符串数组；动作类型由插件定义 |
+| `scoringProfile` | 非空字符串；与 `scoringProfileVersion` 对应 |
+| `matchFormats` | 非空数组；MVP 拱猪 `["FIXED_ROUNDS"]` |
+| `supportedModes` | 非空数组，取值 `TEAM_MATCH`/`INDIVIDUAL_MATCH`/`SELF_PLAY_MATCH` |
+| `ruleSetIds` | 非空数组；拱猪 `["pig.standard.v1"]` |
+| `ruleBaseline` | 规则基线版本字符串 |
+| `ruleBaselineHash` | `sha256:` 前缀；范围见 12.2 |
+| `entry` | 非空字符串；编译期注册的入口标识 |
+| `parametersSchema` | JSON Schema；`GameConfig.customRules` 按此校验 |
+| `dependencies` | 数组；每项含 `packageId`、`versionRange`、`lockHash` |
+| `supportedPhases` | 插件实际支持的阶段子集；未声明阶段不得调用 |
+| `checksum` | `sha256:` 前缀；范围见 12.3 |
+| `signature` | 对象；含 `keyId`、`algorithm`、`value` |
+| `license` | 对象；含 `type`、`redistribute` |
+| `trainingDataPolicy` | 字符串；规则插件固定 `"not_applicable"` |
+| `stateSchemaVersion` | 语义化版本；`GameState` 序列化 schema 版本，用于快照/回放迁移 |
+
+### 5.3 校验规则
+
+- 未知顶层字段拒绝（防止隐藏规则）；
+- `phases` 顺序必须与 `createInitialState` 初始阶段、`applyAction` 阶段转换一致；
+- `actionTypes` 必须覆盖插件所有动作类型；
+- `supportedPhases` 必须是 `phases` 子集；
+- `ruleBaselineHash` 必须与当前规则基线匹配（12.2）；
+- `checksum` 必须覆盖 manifest 除 `checksum`/`signature` 外全部内容。
+
+---
+
+## 6. GameConfig 规范
+
+### 6.1 结构
+
+```json
+{
+  "gameId": "pig",
+  "pluginApiVersion": "1.0.0",
+  "gameVersion": "1.0.0",
+  "ruleSetId": "pig.standard.v1",
+  "ruleSetVersion": "1.0.0",
+  "deckConfig": { "decks": 1, "jokers": false, "ranks": ["A","K","Q","J","10","9","8","7","6","5","4","3","2"] },
+  "partnershipConfig": { "fixed": true, "pairs": [["SOUTH","NORTH"],["EAST","WEST"]] },
+  "phaseConfig": { "autoRevealLastCard": true, "maxBoardsPerRound": 20 },
+  "scoringProfile": "pig.standard.v1",
+  "customRules": {}
+}
+```
+
+### 6.2 约束
+
+- `GameConfig` 必须通过插件 `parametersSchema` 校验；未知 `customRules` 字段拒绝；
+- `gameId`/`pluginApiVersion`/`gameVersion`/`ruleSetId`/`ruleSetVersion` 必须与 manifest 兼容；
+- `deckConfig` 必须与插件支持的牌组配置一致；拱猪单副 52 张、无大小王；
+- `partnershipConfig` 必须与 `teamConfig` 一致；拱猪固定南北/东西；
+- `phaseConfig` 中 `autoRevealLastCard` 对应 `CFG-03`，`maxBoardsPerRound` 对应 `CFG-02`；
+- `scoringProfile` 必须与 manifest `scoringProfile` 一致；
+- 配置不可变绑定到每场比赛；比赛开始后不得修改。
+
+---
+
+## 7. 核心接口规范
+
+### 7.0 通用约定
+
+- **调用方**：只有 Judge Engine 可调用插件接口（`createInitialState` 可由 MatchScheduler 在裁判授权下调用）；Plugin Registry 只在校验/冒烟时调用。
+- **输入不可变**：插件不得修改传入的 `GameState`、`GameConfig`、`Seat`、`GameAction` 等对象；内核传入深冻结对象。
+- **输出不可变**：插件返回的 `TransitionResult`、`Observation`、`LegalActionSet`、`GameEvent` 必须是新对象，不得引用内部可变状态。
+- **纯函数式**：同输入同输出；不得读系统时钟、外部随机、文件、网络、进程环境（见 10）。
+- **异常**：插件内部异常必须捕获并返回 `PLUGIN_INTERNAL_ERROR`；不得让异常穿透到内核（见 11）。
+- **资源**：单次调用受 `CFG-16` 确定性预算和 `CFG-15` 输入/输出大小限制（见 11）。
+
+### 7.1 `getManifest() -> GameManifest`
+
+- **用途**：返回插件元数据。
+- **前置**：无。
+- **后置**：返回对象满足第 5 章约束；不得依赖 `GameState`/`GameConfig`。
+- **错误**：不得抛出；若 manifest 非法，Plugin Registry 在校验阶段拒绝。
+- **确定性**：同插件版本必须返回相同 manifest（`checksum`/`signature` 除外，它们在安装时固定）。
+- **测试**：PLAT-30（版本兼容）、PLAT-20（包签名）。
+
+### 7.2 `createInitialState(board: Board, config: GameConfig) -> GameState`
+
+- **用途**：根据一副牌和配置创建初始 `GameState`。
+- **前置**：`board` 含本副发牌结果（四家手牌，由裁判按 R-12 确定性洗牌生成）；`config` 已校验。
+- **后置**：
+  - 返回完整初始状态，含手牌、阶段（拱猪为 `DEALING` 或直接 `LIGHTING`，由插件定义）、`firstLedSuitStatus`、`redDoubled=false`、分数初始值、局/副/墩索引；
+  - 状态满足 `validateState`；
+  - 不得修改 `board`/`config`。
+- **错误**：`INVALID_STATE`（配置与牌组不兼容）、`PLUGIN_INTERNAL_ERROR`。
+- **确定性**：同 `board` + `config` 必须返回相同初始状态。
+- **测试**：PLAT-25（插件确定性）、规则基线 AC-03/AC-04（领出者）。
+
+### 7.3 `getPhase(state: GameState) -> GamePhase`
+
+- **用途**：返回当前阶段。
+- **前置**：`state` 满足 `validateState`。
+- **后置**：返回值必须是 `manifest.phases` 之一。
+- **错误**：`INVALID_STATE`。
+- **确定性**：同 `state` 同阶段。
+- **测试**：AC-54（状态转换合法性）。
+
+### 7.4 `getFieldVisibilities() -> FieldVisibility[]`
+
+- **用途**：声明 `GameState` 和 `Observation` 中所有字段的可见性。
+- **前置**：无。
+- **后置**：返回数组覆盖所有非 `PUBLIC` 字段；每个 `FieldVisibility` 满足第 9 章约束；不得遗漏私密字段（遗漏视为默认 `REFEREE_ONLY`，但 Plugin Registry 会警告）。
+- **错误**：不得抛出；非法声明在启用校验时拒绝。
+- **确定性**：同插件版本返回相同声明。
+- **测试**：PLAT-23（字段级信息授权）、PLAT-17（信息隔离）。
+
+### 7.5 `getEventFieldVisibilities() -> EventFieldVisibility[]`
+
+- **用途**：声明所有 `GameEvent` 类型的字段可见性。
+- **前置**：无。
+- **后置**：覆盖所有事件类型的所有私密字段；未声明字段默认 `REFEREE_ONLY`。
+- **错误**：不得抛出。
+- **确定性**：同插件版本相同。
+- **测试**：PLAT-23 事件路径泄漏测试。
+
+### 7.6 `getObservation(state: GameState, seat: Seat, visibility: VisibilityContext) -> Observation`
+
+- **用途**：为指定座位生成候选观察视图。
+- **前置**：`state` 满足 `validateState`；`seat` 合法；`visibility` 含 `mode`（`FULL`/`DELTA`）、`deltaFromSeq`、`deltaToSeq`。
+- **后置**：
+  - 返回 `Observation`，含 `publicState`、`publicEventsDelta`、`deltaFromSeq`、`deltaToSeq`、`observationMode`；
+  - 不得含他人 `OWNER_ONLY`/`REFEREE_ONLY` 字段；
+  - 不得含 `dealSeed`、牌堆顺序、未揭晓亮牌具体牌种（除本人 `myPendingLighting`）；
+  - 返回对象深冻结。
+- **错误**：`INVALID_STATE`、`PERMISSION_DENIED`（seat 无权）、`PLUGIN_INTERNAL_ERROR`。
+- **确定性**：同 `state` + `seat` + `visibility` 返回相同 `Observation`。
+- **测试**：PLAT-02（授权快照）、PLAT-17、PLAT-23。
+
+**`VisibilityContext` 结构：**
+
+```text
+VisibilityContext
+  viewerType: PLAYER | AI_STRATEGY | SPECTATOR | TRAINING | REFEREE
+  mode: FULL | DELTA
+  deltaFromSeq: int
+  deltaToSeq: int
+  trainingAuthorized: bool
+```
+
+### 7.7 `getPublicEventView(event: GameEvent, viewer: ViewerContext) -> PublicEventView`
+
+- **用途**：为指定观察者生成事件公开视图。
+- **前置**：`event` 是裁判确认的事件；`viewer` 含 `viewerType`、`seat?`、`team?`。
+- **后置**：
+  - 返回视图经 `EventFieldVisibility` 过滤；
+  - 不得含未授权字段；
+  - 不得改变事件语义（事件类型、序号、时间戳保持）。
+- **错误**：`PLUGIN_INTERNAL_ERROR`。
+- **确定性**：同 `event` + `viewer` 相同视图。
+- **测试**：PLAT-23 事件路径。
+
+### 7.8 `getLegalActions(state: GameState, seat: Seat) -> LegalActionSet`
+
+- **用途**：生成当前座位合法动作集合。
+- **前置**：`state` 满足 `validateState`；`seat` 是当前行动者。
+- **后置**：
+  - 返回 `LegalActionSet`，含 `phase`、`actionTypes`、`isUnique`、`payload`；
+  - 每个合法动作必须是 `CanonicalAction`（由 `canonicalize` 生成的规范编码）；
+  - 亮牌阶段：`lightingOptions` 是**完整亮牌组合的离散集合**，不是可亮牌张集合；规则允许“不亮”时（R-21、R-24），集合**必须包含空集动作** `{}`，其 `lightingCards` 为空数组；
+  - `lightingOptions` 本身不得为空数组；空集是集合中的一个动作，不是“集合为空”；
+  - 出牌阶段：`playOptions` 是合法出牌集合；
+  - 集合非空（除非插件定义“无合法动作”阶段，如 `MATCH_END`）。
+- **错误**：`INVALID_STATE`、`PERMISSION_DENIED`、`PLUGIN_INTERNAL_ERROR`。
+- **确定性**：同 `state` + `seat` 返回相同集合（顺序也相同，按规范排序）。
+- **测试**：PLAT-11（亮牌 `∈ lightingOptions`）、PLAT-25、AC-06/AC-32/AC-33（首引限制）。
+
+**拱猪 `LegalActionSet.payload` 结构：**
+
+```text
+PigLegalActionSet
+  type: LIGHTING | PLAYING
+  lightingOptions: CanonicalAction[]   // 每个元素是一个完整亮牌组合
+  playOptions: CanonicalAction[]
+```
+
+**亮牌语义**：策略返回的 `lightingCards` 必须**完全等于** `lightingOptions` 中某一个元素，即 `lightingCards ∈ lightingOptions`，不是子集。拱猪规则允许“不亮”（R-21），超时也视为不亮（R-24），因此 `lightingOptions` 必须包含空集动作 `{}`。例：`lightingOptions = [{}, {猪}, {羊}, {猪,羊}]`；返回 `{猪}` 合法，返回 `{}`（不亮）合法，返回 `{变}` 非法。
+
+策略亮牌失败时，Runtime 优先回退到 `lightingOptions` 中的空集；若规则不允许空集，则回退到集合中规范编码最小的元素，不得回退集合外动作（见《Strategy Interface Specification》10.4）。
+
+### 7.9 `canonicalize(action: GameAction) -> CanonicalAction`
+
+- **用途**：将策略/玩家提交的动作转换为规范编码。**无状态纯语法**，不依赖 `GameState`/`Seat`。
+- **前置**：`action` 是结构化动作；字段类型符合插件 schema。
+- **后置**：
+  - 返回 `CanonicalAction`，含 `gameId`、`actionType`、`canonicalEncoding`、`actionHash`；
+  - 牌集合排序（花色序 → 点数序 → `deckInstanceId`）；多副牌去重规则由插件定义；
+  - JSON 键字典序；空值/缺失按 schema 默认值；
+  - `actionHash = SHA-256(canonicalEncoding)`；
+  - 不校验动作是否在当前状态合法（那是 `validateAction`/`applyAction` 的事）。
+- **错误**：`INVALID_CANONICAL_ACTION`（字段类型/范围非法）；不得返回“牌不在手中”等状态相关错误。
+- **确定性**：同 `action` 同 `CanonicalAction`；跨语言实现必须一致（策略 SDK 复用同一函数）。
+- **测试**：PLAT-29（跨语言动作编码一致）、PLAT-11。
+
+**`CanonicalAction` 结构：**
+
+```text
+CanonicalAction
+  gameId: string
+  actionType: string
+  canonicalEncoding: bytes     // UTF-8 JSON 或二进制
+  actionHash: string           // "sha256:..."
+```
+
+### 7.10 `validateAction(state: GameState, seat: Seat, canonical: CanonicalAction) -> ActionValidation`
+
+- **用途**：**有状态**校验动作在当前状态下是否合法。用于 debug/测试构建和内核二次校验；生产路径内核已通过 `getLegalActions` 精确匹配，可不调用。
+- **前置**：`canonical` 是 `canonicalize` 输出；`state` 满足 `validateState`。
+- **后置**：
+  - 返回 `ActionValidation { valid: bool, error?: PluginError }`；
+  - 若 `valid=false`，`error` 必须是 `INVALID_STATE`/`INVALID_TRANSITION` 之一，不含状态细节（策略侧脱敏）。
+- **错误**：`PLUGIN_INTERNAL_ERROR`。
+- **确定性**：同输入同输出。
+- **测试**：PLAT-25、PLAT-26（异常隔离，覆盖“内核绕过后误调”）。
+
+### 7.11 `applyAction(state: GameState, seat: Seat, canonical: CanonicalAction) -> TransitionResult`
+
+- **用途**：执行动作，返回状态转换结果。**唯一改变 `GameState` 的入口**。
+- **前置**：
+  - `canonical` 已通过内核合法集合匹配（生产路径）；
+  - `state` 满足 `validateState`；
+  - `seat` 是当前行动者。
+- **后置**：
+  - 返回 `TransitionResult { accepted, nextState?, events[], nextPhase?, error? }`；
+  - `accepted=true` 时必须提供 `nextState`，且 `nextState` 通过 `validateState`；
+  - `accepted=false` 时提供 `error`，不得提供 `nextState`；
+  - **不得原地修改 `state`**；必须返回新对象；
+  - `events` 是本动作产生的游戏事件，不可变记录；
+  - `nextPhase` 可选；内核以 `getPhase(nextState)` 为准，`nextPhase` 仅作冗余提示。
+- **错误**：`INVALID_STATE`、`INVALID_TRANSITION`、`STATE_VALIDATION_FAILED`、`SCORE_FAILED`、`PLUGIN_INTERNAL_ERROR`。
+- **确定性**：同 `state` + `seat` + `canonical` 返回相同 `TransitionResult`。
+- **测试**：PLAT-25、PLAT-26、AC-05/AC-06/AC-08~AC-12（出牌/计分）。
+
+**`TransitionResult` 结构：**
+
+```text
+TransitionResult
+  accepted: bool
+  nextState: GameState?
+  events: GameEvent[]
+  nextPhase: GamePhase?
+  error: PluginError?
+```
+
+**职责边界**：`applyAction` 不重复“动作是否在合法集合”校验（内核保证不会调到非法动作）；若违反游戏专用约束（如手牌不含该牌），返回 `INVALID_STATE`。debug/测试构建中，插件可断言动作合法，但不得依赖调用方约束作为唯一防线。
+
+### 7.12 `isFinished(state: GameState) -> bool`
+
+- **用途**：判断当前 `Match` 是否结束。
+- **前置**：`state` 满足 `validateState`。
+- **后置**：返回 `true` 当且仅当 `Match` 达到终局条件（拱猪：5 局打满，R-90/R-93）。
+- **错误**：`INVALID_STATE`。
+- **确定性**：同 `state` 同结果。
+- **测试**：AC-15（固定 5 局）。
+
+### 7.13 `calculateScore(state: GameState) -> Score`
+
+- **用途**：计算当前局/副/比赛成绩。
+- **前置**：`state` 处于 `SCORING` 或 `ROUND_END`/`MATCH_END` 阶段；`validateState` 通过。
+- **后置**：
+  - 返回 `Score`，含个人分、团队分（评估层）、局分、盘终裁决依据；
+  - 拱猪必须按 R-50 固定顺序：统计收牌 → 判满贯 → 亮牌修正 → 全红 → 窝猪 → 变压器 → 个人正式分 → 团队小分；
+  - 满贯模拟展示分标记 `isOfficial=false`，不进入正式分和团队小分（R-60.5、R-64）；
+  - 计分不变式成立（R-68、R-69）。
+- **错误**：`SCORE_FAILED`、`INVALID_STATE`。
+- **确定性**：同 `state` 同 `Score`。
+- **测试**：AC-08~AC-12、AC-34、AC-48（计分测试覆盖）。
+
+**`Score` 结构：**
+
+```text
+Score
+  isOfficial: bool
+  players: { seat, baseScore, lightAdjustment, fullRedAdjustment, pigAdjustment, transformerAdjustment, finalScore }[]
+  teamScores: { team, score }[]
+  roundResult?: { roundWinner, roundLoser, roundResult }
+  matchResult?: { matchWinner, matchLoser, basis, reason }
+  pigHeads: { team, added }[]
+```
+
+### 7.14 `validateState(state: GameState) -> ValidationResult`
+
+- **用途**：校验 `GameState` 结构完整性和规则一致性。
+- **前置**：无。
+- **后置**：
+  - 返回 `ValidationResult { valid: bool, errors[] }`；
+  - 校验：字段完整、牌总数 52、无重复牌、手牌+已出+已收=52、阶段与索引一致、分数与收牌一致、`firstLedSuitStatus` 与出牌历史一致、`redDoubled` 与亮牌一致；
+  - 不得修改 `state`。
+- **错误**：不得抛出；校验失败返回 `valid=false` 和错误列表。
+- **确定性**：同 `state` 同结果。
+- **测试**：PLAT-25、AC-54、AC-55（幂等）。
+
+**`ValidationResult` 结构：**
+
+```text
+ValidationResult
+  valid: bool
+  errors: { code: string, fieldPath?: string, message: string }[]
+```
+
+---
+
+## 8. 数据结构规范
+
+### 8.1 GameState 通用要求
+
+- 必须可序列化（JSON/二进制），用于快照和回放；
+- 必须含 `gameId`、`gameVersion`、`ruleSetId`、`ruleSetVersion`、`stateSchemaVersion`、`phase`、`roundIndex`、`boardIndex`、`trickIndex`、`seatToAct`、`scores`；
+- 必须含完整隐藏信息（四家手牌、牌堆、未揭晓亮牌），仅裁判/插件可见；
+- 不得含 `dealSeed`、发牌 RNG 内部状态（这些由裁判持有）。
+
+### 8.2 Observation 通用要求
+
+- 必须含 `gameId`、`pluginApiVersion`、`gameVersion`、`ruleSetId`、`ruleSetVersion`、`seat`、`team`、`mode`、`phase`、`publicState`、`publicEventsDelta`、`deltaFromSeq`、`deltaToSeq`、`observationMode`、`config`；
+- 不得含他人 `OWNER_ONLY`/`REFEREE_ONLY` 字段；
+- 不得含 `dealSeed`、牌堆顺序、未揭晓亮牌具体牌种（除本人 `myPendingLighting`）；
+- 深冻结。
+
+### 8.3 LegalActionSet
+
+见 7.8；`lightingOptions` 是完整组合集合，规则允许不亮时必须包含空集动作；`playOptions` 是合法出牌集合；元素为 `CanonicalAction`。
+
+### 8.4 GameAction / CanonicalAction
+
+**GameAction** 是插件定义的结构化动作（tagged union）：
+
+```text
+GameAction
+  gameId: string
+  actionType: string
+  payload: GameSpecificAction
+```
+
+**CanonicalAction** 见 7.9；`canonicalEncoding` 和 `actionHash` 由 `canonicalize` 生成。
+
+`requestId` **不属于 `GameAction`/`CanonicalAction`**，由 Runtime/Action Gateway 在接收动作后分配，用于幂等；策略不生成 `requestId`（见《Strategy Interface Specification》8.4）。
+
+### 8.5 GameEvent
+
+```text
+GameEvent
+  eventId: string
+  eventType: string
+  matchId: string
+  roundIndex: int
+  boardIndex: int
+  trickIndex?: int
+  actorSeat?: Seat
+  visibility: PUBLIC | OWNER_ONLY | REFEREE_ONLY
+  publicPayload: JsonValue?
+  privatePayload: JsonValue?
+  timestamp: int64          // 逻辑时间，非墙钟
+  previousEventHash: string
+  eventHash: string
+```
+
+**约束**：
+
+- `eventType` 由插件定义，必须在 `getEventFieldVisibilities` 中声明字段可见性；
+- `privatePayload` 仅裁判/审计可见；
+- `publicPayload` 经 `getPublicEventView` 和 `EventFieldVisibility` 过滤；
+- `eventHash = SHA-256(canonicalEncoding(event))`；`previousEventHash` 形成哈希链（OPS-13）；
+- 不得含 `dealSeed`。
+
+### 8.6 FieldVisibility / EventFieldVisibility
+
+```text
+FieldVisibility
+  fieldPath: string          // 受限 JSON Pointer（RFC6901），数组用 /* 通配
+  visibilityClass: PUBLIC | OWNER_ONLY | TEAM_ONLY | SEAT_PRIVATE | REFEREE_ONLY | AUDIT_ONLY
+  ownerSeat?: Seat
+  team?: Team
+  revealPhase?: GamePhase
+  spectatorAllowed: bool
+  trainingAllowed: bool
+
+EventFieldVisibility
+  eventType: string
+  fieldPath: string
+  visibilityClass
+  ownerSeat?: Seat
+  revealPhase?: GamePhase
+```
+
+**MVP 约束**：`TEAM_ONLY`/`SEAT_PRIVATE`/`AUDIT_ONLY` 在拱猪 MVP **拒绝非空**；V1 启用。
+
+### 8.7 PluginError
+
+```text
+PluginError
+  code: PluginErrorCode
+  message: string            // 面向审计，不得回传策略细节
+  retryable: bool
+```
+
+**插件错误码**：`INVALID_STATE`、`INVALID_TRANSITION`、`STATE_VALIDATION_FAILED`、`SCORE_FAILED`、`PLUGIN_INTERNAL_ERROR`、`DETERMINISTIC_TIMEOUT`、`UNSUPPORTED_OPERATION`。
+
+**内核错误码**（由 Judge Engine 产生，不由插件返回）：`INVALID_ACTION`、`INVALID_CANONICAL_ACTION`、`VERSION_MISMATCH`、`PERMISSION_DENIED`、`DUPLICATE_ACTION`、`STALE_STATE_VERSION`、`UNKNOWN_GAME`。其中 `DUPLICATE_ACTION` 的 `requestId` 由 Runtime/Action Gateway 分配，不由策略生成。
+
+---
+
+## 9. 信息可见性规范
+
+### 9.1 原则
+
+- 完整 `GameState` 只由裁判和插件持有；
+- 每座位只拿自己 `Observation`；
+- 服务端生成过滤；字段级允许列表；内核执行授权。
+
+### 9.2 三级可见性（MVP）
+
+| 级别 | 含义 | 拱猪使用 |
+|---|---|---|
+| `PUBLIC` | 所有玩家、观战者可见 | 已出牌、已收牌、已亮牌、公开分数、手牌张数、暗亮“已提交数量/牌背”（R-22） |
+| `OWNER_ONLY` | 仅归属者本人可见 | 自己手牌、`myPendingLighting` |
+| `REFEREE_ONLY` | 仅裁判/审计可见 | 他人手牌、牌堆、`dealSeed`、完整 `GameState` |
+
+`TEAM_ONLY`/`SEAT_PRIVATE`/`AUDIT_ONLY` 在 MVP 拒绝非空。
+
+### 9.3 字段覆盖要求
+
+- 插件 `getFieldVisibilities` 必须覆盖所有非 `PUBLIC` 字段；
+- 未声明字段默认 `REFEREE_ONLY`，Plugin Registry 在启用校验时警告并要求补全；
+- `getEventFieldVisibilities` 必须覆盖所有事件类型的所有私密字段。
+
+### 9.4 统一过滤管道
+
+```text
+buildPublicView(state, viewer):
+  1. 插件 getObservation / getPublicEventView 生成候选
+  2. 按 FieldVisibility / EventFieldVisibility 允许列表过滤
+  3. 校验不得含未授权字段
+  4. 校验不得含他人 OWNER_ONLY/REFEREE_ONLY
+  5. 返回深冻结视图
+```
+
+`Observation.publicEventsDelta`、`publicState`、事件日志公开视图、观战视图、训练授权视图均走此管道，不得绕过。
+
+### 9.5 自动化安全测试
+
+- 每座位 `Observation` 检查他人私密信息；
+- 公开/审计事件泄漏测试；
+- 暗亮揭晓前边界测试（R-22：他人只见“已提交数量/牌背”）；
+- 观战者/玩家/训练系统权限差异；
+- 验收 PLAT-23。
+
+---
+
+## 10. 确定性契约
+
+### 10.1 要求
+
+1. 同 `GameState` + `GameConfig` → 同 `LegalActionSet`（含顺序）；
+2. 同 `GameAction` → 同 `CanonicalAction`（含 `canonicalEncoding`/`actionHash`）；
+3. 同 `GameState` + `Seat` + `CanonicalAction` → 同 `TransitionResult`；
+4. 同 `GameState` → 同 `Observation`、同 `Score`、同 `ValidationResult`；
+5. 插件不得读取系统时钟、外部随机源、文件、网络、进程环境、环境变量；
+6. 插件不得依赖未声明输入（如全局变量、单例状态）；
+7. 插件必须通过 PLAT-25 验收：属性测试 + 随机状态生成 + 跨平台二进制比对。
+
+### 10.2 时间与随机
+
+- 插件若需逻辑时间，只能使用 `GameEvent.timestamp` 传入的逻辑序号，不得用墙钟；
+- 插件不得使用随机；若规则需要随机（如洗牌），由裁判在 `Board` 中提供确定性结果，插件只消费；
+- `decisionSeed` 由裁判派生，不传入规则插件。
+
+### 10.3 跨平台一致
+
+- 同插件版本、同输入，在不同 OS/CPU/运行时上必须输出相同 `canonicalEncoding` 和 `eventHash`；
+- 浮点数禁止用于计分和哈希；所有计分用整数（R-59）；
+- JSON 序列化必须规范化（键排序、数字格式固定、无 NaN/Infinity）。
+
+---
+
+## 11. 错误处理、异常隔离与资源限制
+
+### 11.1 错误处理
+
+- 插件必须捕获内部异常并返回 `PLUGIN_INTERNAL_ERROR`，不得让异常穿透；
+- 错误消息不得含隐藏状态细节（如“该牌不在东家手中”），只写审计日志；
+- 策略侧错误统一 `INVALID_ACTION`/`INVALID_CANONICAL_ACTION`，由内核脱敏。
+
+### 11.2 异常隔离
+
+- Judge Engine 调用插件时必须设置超时/预算保护；
+- 插件异常、预算耗尽、返回非法 `TransitionResult` 时，裁判拒绝该动作并记录；比赛可中止或按平台策略重赛；
+- 插件异常不得破坏裁判状态；`currentState` 保持不变；
+- 验收 PLAT-26：插件异常隔离，覆盖“内核绕过后误调 `applyAction`”的情况。
+
+### 11.3 资源限制
+
+| 限制 | 配置 | 说明 |
+|---|---|---|
+| 输入大小 | `CFG-15` | 单次调用输入字节上限 |
+| 输出大小 | `CFG-15` | 单次调用输出字节上限 |
+| 确定性预算 | `CFG-16` | 指令步数/内存/调用次数/递归深度 |
+| 内存 | `CFG-18`（策略）；插件由平台配置 | 插件内存上限 |
+| 调用次数 | `CFG-16` | 单决策点最大调用次数 |
+| 递归深度 | `CFG-16` | 若运行时允许递归 |
+
+超限返回 `DETERMINISTIC_TIMEOUT`，裁判记录并拒绝；不得用墙钟作为跨平台确定性判据。
+
+---
+
+## 12. 版本兼容与哈希
+
+### 12.1 `pluginApiVersion` 兼容
+
+- 内核声明支持的 `pluginApiVersion` 范围（如 `>=1.0.0 <2.0.0`）；
+- 插件 manifest `pluginApiVersion` 必须落在范围内；
+- 不兼容升级提升主版本；旧插件在兼容层验证通过前不得加载（PLG-25）。
+
+### 12.2 `ruleBaselineHash` 语义
+
+- **审计绑定**：哈希精确匹配，记录“该插件针对哪个规则基线”；
+- 计算范围：规则基线正文 + 插件契约（PLG/POL/SIG/OPS/CFG）+ 配置 schema 的规范化内容；排除 manifest 自身、`ruleBaselineHash` 字段、签名、校验和；
+- 规则基线微调时，若 `pluginApiVersion`/`gameVersion` 仍在兼容范围且哈希未变，插件仍可用；若哈希变化，需重新验证；
+- 验收 PLAT-30。
+
+### 12.3 `checksum` / `signature`
+
+- `checksum` 范围：包内除 `checksum`/`signature` 外全部规范化内容；文件按路径排序；`sha256:` 前缀；
+- `signature` 对象：`checksum` + manifest 规范化摘要；排除 `signature` 自身；含 `keyId`、`algorithm`、`value`；
+- MVP：checksum + 本地签名验证；V1：密钥管理服务 + CRL 吊销列表；
+- 校验和不匹配拒绝安装/加载；签名失败拒绝启用（PLG-12、PLG-16）。
+
+### 12.4 `stateSchemaVersion`
+
+- `GameState` 序列化 schema 版本；快照/回放迁移依据；
+- 版本升级必须提供迁移函数；旧快照在新版本加载时按迁移链转换；
+- 迁移失败拒绝加载，记录错误。
+
+---
+
+## 13. 插件注册与调用流程
+
+### 13.1 编译期注册（MVP）
+
+```text
+PluginRegistry.register(pluginFactory)
+  → 创建插件实例
+  → 调用 getManifest()
+  → 校验 manifest、checksum、signature、ruleBaselineHash、依赖
+  → 调用 getFieldVisibilities()/getEventFieldVisibilities()
+  → 冒烟测试：createInitialState、getPhase、getLegalActions
+  → 确定性测试、合法输出测试、信息可见性测试
+  → 状态 VALIDATED
+  → 平台管理员 ENABLE → ENABLED
+```
+
+### 13.2 比赛内调用流程
+
+```text
+MatchScheduler 创建 Match
+  → JudgeEngine 调用 plugin.createInitialState(board, config)
+  → plugin.validateState(initialState)
+  → 循环：
+       → plugin.getPhase(state)
+       → plugin.getLegalActions(state, seat)
+       → 策略/玩家提交 GameAction
+       → plugin.canonicalize(action) → CanonicalAction
+       → 内核精确匹配 canonical ∈ legalActions
+       → plugin.applyAction(state, seat, canonical) → TransitionResult
+       → plugin.validateState(nextState)
+       → 内核写事件、更新 stateVersion
+       → 若 isFinished(state) → 结束
+```
+
+### 13.3 回放与重演
+
+- 事件回放：按事件日志重建游戏，不调用插件决策；可调用 `validateState` 校验重建状态；
+- 策略重演：只重跑策略，不重跑插件规则；插件版本、`VersionBinding`、`ruleBaselineHash` 必须与原始记录一致；
+- 回放以原始记录为准，不得用墙钟重判。
+
+---
+
+## 14. 拱猪插件参考实现要求
+
+> 本章规定拱猪插件作为第一个参考实现必须满足的规则映射和最低验收；具体规则以规则基线为准。
+
+### 14.1 阶段映射
+
+| 规则基线 | 插件阶段 | 说明 |
+|---|---|---|
+| R-12 发牌 | `DEALING` | 裁判生成 `Board`，插件创建初始状态 |
+| R-20~R-27 亮牌 | `LIGHTING` | 暗亮提交；`LightingAction` |
+| R-23 统一揭晓、R-25 自动亮 | `REVEALING` | 揭晓、自动亮判定 |
+| R-40~R-49 出牌 | `PLAYING` | 13 墩；`PlayAction` |
+| R-50~R-69 计分 | `SCORING` | `calculateScore` 按 R-50 |
+| R-70~R-105 画猪头、5 局制 | `ROUND_END` / `MATCH_END` | 画头、局结束、盘终 |
+
+### 14.2 动作类型
+
+| 动作 | 阶段 | 结构 | 合法集合 |
+|---|---|---|---|
+| `LightingAction` | `LIGHTING` | `lightingCards: CardSet` | `lightingOptions` 完整组合集合；空集表示“不亮” |
+| `PlayAction` | `PLAYING` | `card: Card` | `playOptions` 合法出牌集合 |
+
+### 14.3 关键规则映射
+
+| 规则 | 插件职责 |
+|---|---|
+| R-13 首副 ♠3 领出 | `createInitialState` 确定首引者 |
+| R-14 后续副收猪者领出 | `applyAction` 副结束时更新下一副领出者 |
+| R-15 满贯结束本局 | `applyAction` 满贯触发时转 `ROUND_END` |
+| R-20~R-27 亮牌 | `getLegalActions` 生成完整 `lightingOptions`；允许不亮时包含空集 `{}`；`applyAction` 处理提交、揭晓与自动亮 |
+| R-28~R-34 首引限制 | 维护 `firstLedSuitStatus`；`getLegalActions` 过滤受限制亮牌；R-31/R-32 兜底 |
+| R-41 强制跟牌 | `getLegalActions` 构造跟牌集合 |
+| R-42 垫牌视为最小 | `applyAction` 赢墩判定 |
+| R-47 合法集合构造 | `getLegalActions` 按 R-47.1/47.2/47.3 |
+| R-49 唯一合法牌 | `LegalActionSet.isUnique=true`；可直接执行 |
+| R-50 计分顺序 | `calculateScore` 固定顺序 |
+| R-60 满贯 | `applyAction`/`calculateScore` 判定；满贯模拟分 `isOfficial=false` |
+| R-65 窝猪 | `calculateScore` 替换亮猪修正 |
+| R-67 全红 | `calculateScore` 反转红桃 |
+| R-61 变压器 | `calculateScore` 独拿/非独拿 |
+| R-70~R-77 画猪头 | `applyAction` 每副结算后检查阈值 |
+| R-78 阈值检查优先级 | 先普通阈值，再副数上限 |
+| R-83/R-84 副数上限 | 20 副兜底 |
+| R-90~R-105 5 局制、盘终 | `isFinished`、`calculateScore` 盘终裁决 |
+
+### 14.4 拱猪 Observation 扩展
+
+```text
+PigObservation extends Observation
+  hand: Card[]
+  originalHand: Card[]?          // 由配置决定；排名赛默认关闭
+  publicPlays: PlayRecord[]
+  collected: CollectedRecord[]
+  revealedLitCards: LitRecord[]
+  myPendingLighting: CardSet?    // 仅本人可见
+  lightingRevealStatus: NOT_REVEALED|REVEALED
+  redDoubled: bool
+  firstLedSuitStatus: SuitStatus
+  publicScores: PublicScores
+  roundIndex: int
+  boardIndex: int
+  trickIndex: int
+```
+
+### 14.5 拱猪事件类型
+
+| 事件 | 可见性 | 说明 |
+|---|---|---|
+| `CardsDealt` | `REFEREE_ONLY`（手牌）/ `PUBLIC`（张数） | 发牌 |
+| `LightingDeclared` | `OWNER_ONLY`（具体牌）/ `PUBLIC`（已提交数量/牌背，R-22） | 暗亮提交 |
+| `LightingRevealed` | `PUBLIC` | 统一揭晓、自动亮 |
+| `CardPlayed` | `PUBLIC` | 出牌 |
+| `TrickCompleted` | `PUBLIC` | 墩结算 |
+| `RoundCompleted` | `PUBLIC` | 局结束 |
+| `PigHeadDrawn` | `PUBLIC` | 画猪头 |
+
+### 14.6 拱猪最低验收
+
+| 编号 | 验收 | 期望 |
+|---|---|---|
+| PIG-01 | 首副领出 | 持 ♠3 者领出（R-13） |
+| PIG-02 | 后续副领出 | 收猪者领出；满贯结束本局（R-14/R-15） |
+| PIG-03 | 强制跟牌 | 有领出花色必须跟（R-41） |
+| PIG-04 | 首引限制 | 亮牌首次领出墩不能领出/跟牌；R-31/R-32 兜底（R-28~R-34） |
+| PIG-05 | 亮牌语义 | `lightingCards ∈ lightingOptions`；不亮为空集动作且必须在集合中（R-21/R-24） |
+| PIG-06 | 自动亮 | 3 张后第 4 张揭晓时自动亮（R-25） |
+| PIG-07 | 计分顺序 | R-50 固定顺序；计分不变式（R-68/R-69） |
+| PIG-08 | 窝猪 | 亮猪者自收 −400；单张例外 −200；满贯不触发（R-65） |
+| PIG-09 | 全红 | −200→+200；亮红 −400→+400；与窝猪叠加（R-67） |
+| PIG-10 | 变压器 | 独拿 +50/+100；非独拿 ×2/×4；零分仍零（R-61） |
+| PIG-11 | 满贯 | 单人集齐；本队赢局；非全亮 1 头、全亮 2 头（R-60） |
+| PIG-12 | 画猪头 | R-70~R-77 全组合；同头按小分裁决（R-80） |
+| PIG-13 | 副数上限 | 20 副兜底；普通阈值优先（R-78/R-83） |
+| PIG-14 | 5 局制 | 必须打满 5 局（R-90） |
+| PIG-15 | 盘终裁决 | R-94~R-97 顺序 |
+| PIG-16 | 信息隔离 | 暗亮前他人只见“已提交数量/牌背”（R-22） |
+| PIG-17 | 确定性 | 同输入同输出；跨平台一致 |
+| PIG-18 | 回放 | 事件回放重建状态一致 |
+| PIG-19 | 特征目录 | `pig.features/1` 特征测试向量一致；未知特征安装期拒绝 |
+
+### 14.7 声明式策略特征目录（`pig.features/1`）
+
+拱猪插件必须发布随 `pluginApiVersion` 版本化的特征目录 `pig.features/1`，供 `engine.kind=declarative` 的策略包在 `policy.json` 中引用。特征只能由 `Observation` 与当前候选动作计算，不得读取隐藏信息（R-110/R-111）。
+
+| 特征 | 作用域 | 值域 | 说明 |
+|---|---|---|---|
+| `card.suit` | 单张候选 | 0..3 | 候选牌花色 |
+| `card.rank` | 单张候选 | 2..14 | 候选牌点数；2..10、J=11、Q=12、K=13、A=14 |
+| `card.isLeadSuit` | 单张候选 | 0/1 | 候选牌是否属于本墩领出花色 |
+| `card.isKeyCard` | 单张候选 | 0/1 | 是否猪/羊/变/红四张关键牌之一 |
+| `card.basePenaltyValue` | 单张候选 | -100..100 | 按 R-50 基础计分表的值，不含亮牌/翻倍/变压器修正 |
+| `card.penaltyValue` | 单张候选 | -800..400 | 当前公开状态下，若当前行动者收下该牌，对其团队小分的边际贡献；供垫牌/避牌偏好使用 |
+| `option.isEmpty` | 亮牌组合 | 0/1 | 空集即“不亮” |
+| `option.size` | 亮牌组合 | 0..4 | 组合张数 |
+| `option.containsKeyCard(type)` | 亮牌组合 | 0/1 | type：0=猪♠Q，1=羊♦J，2=变♣10，3=红♥A |
+| `option.containsCard(cardId)` | 亮牌组合 | 0/1 | 组合是否含指定牌 |
+| `option.penaltyValue` | 亮牌组合 | -800..400 | 亮出该组合按 R-53/R-37 产生的公开计分修正；正数有利 |
+| `hand.countInSuit(suit)` | 全局 | 0..13 | 本人该花色张数 |
+| `hand.isVoidInSuit(suit)` | 全局 | 0/1 | 本人该花色为空 |
+| `hand.isVoidInLeadSuit` | 全局 | 0/1 | 本人无领出花色 |
+| `hand.count` | 全局 | 0..13 | 本人剩余手牌数 |
+| `hand.penaltyCount` | 全局 | 0..13 | 本人手牌中计分牌张数 |
+| `trick.isLeading` | 全局 | 0/1 | 本人领出 |
+| `trick.position` | 全局 | 1..4 | 本墩出牌顺位 |
+| `trick.leadSuit` | 全局 | -1..3 | 本墩领出花色；未领出为 -1 |
+| `trick.hasPenaltyOnTable` | 全局 | 0/1 | 本墩已出牌含计分牌 |
+| `trick.penaltyValueOnTable` | 全局 | -800..400 | 本墩已出计分牌按当前状态的价值合计 |
+| `trick.currentWinningRank` | 全局 | 0..14 | 本墩当前最大点数；无出牌为 0 |
+| `trick.currentWinningSeat` | 全局 | -1..3 | 当前赢墩座位；无出牌为 -1 |
+| `trick.currentWinningTeam` | 全局 | -1..1 | 当前赢墩队伍；无出牌为 -1 |
+| `trick.isPartnerWinning` | 全局 | 0/1 | 当前赢墩者是否为搭档；无赢家为 0 |
+| `public.playedCountInSuit(suit)` | 全局 | 0..13 | 已公开出现该花色张数 |
+| `public.unplayedCountInSuit(suit)` | 全局 | 0..13 | 本人视角下尚未公开出现的张数（含他人手牌） |
+| `public.isCardPlayed(cardId)` | 全局 | 0/1 | 指定牌是否已公开打出 |
+| `public.redDoubled` | 全局 | 0/1 | 红桃是否已翻倍（R-37） |
+| `public.firstLedSuitStatus(suit)` | 全局 | 0..2 | 0=NOT_LED，1=LED_NO_RESTRICTION，2=LED_WITH_RESTRICTION（R-28） |
+| `public.revealedLitCount` | 全局 | 0..4 | 已揭晓亮牌张数 |
+| `public.collectedPenaltyValue` | 全局 | -2000..2000 | 本队已收计分牌按当前公开状态的合计 |
+| `score.myTeam` / `score.oppTeam` | 全局 | int32 | 当前局团队小分（R-50 个人正式分汇总），可为负；不含猪头数 |
+| `round.index` | 全局 | 1..5 | 局序号 |
+| `board.index` | 全局 | 1..20 | 副序号 |
+| `trick.index` | 全局 | 1..13 | 墩序号 |
+
+**约束**：
+
+1. 特征目录随插件版本发布；已有特征语义不得在同一主版本内改变，语义变更须升主版本。
+2. 每个特征必须附测试向量（`Observation` + 候选 → 期望值），纳入跨语言一致性测试。
+3. 特征值仅用整数；不得暴露 `dealSeed`、他人手牌、未揭晓亮牌等隐藏信息。
+4. 策略包只能引用特征目录中已声明的特征；未知特征在安装期拒绝（见《Strategy Package & Profile Specification》6.7）。
+5. `card.penaltyValue` 与 `option.penaltyValue` 必须由插件按规则基线计算，策略包不得自行推导；测试向量至少覆盖：猪未亮/亮/窝猪、羊未亮/亮、红未翻倍/翻倍、变压器独拿/非独拿。
+
+---
+
+## 15. 验收测试
+
+### 15.1 规格级验收
+
+| 编号 | 验收内容 | 对应 TDD v1.1 |
+|---|---|---|
+| GPS-01 | manifest 必填字段完整、JSON Schema 通过 | PLAT-30 |
+| GPS-02 | `pluginApiVersion`/`ruleBaselineHash` 兼容 | PLAT-30 |
+| GPS-03 | checksum/signature 正确 | PLAT-20 |
+| GPS-04 | 生命周期状态转换合法 | PLAT-30 |
+| GPS-05 | `createInitialState` 返回合法初始状态 | PLAT-25 |
+| GPS-06 | `getLegalActions` 返回完整合法集合；亮牌 `∈`；允许不亮时集合含空集 | PLAT-11/PLAT-25 |
+| GPS-07 | `canonicalize` 无状态、跨语言一致 | PLAT-29 |
+| GPS-08 | `validateAction` 有状态校验正确 | PLAT-25 |
+| GPS-09 | `applyAction` 不原地修改状态；返回 `TransitionResult` | PLAT-25/PLAT-26 |
+| GPS-10 | `validateState` 覆盖状态一致性 | PLAT-25 |
+| GPS-11 | `calculateScore` 确定性、计分不变式 | AC-34/AC-48 |
+| GPS-12 | `getFieldVisibilities`/`getEventFieldVisibilities` 覆盖私密字段 | PLAT-23 |
+| GPS-13 | 统一过滤管道不泄漏 | PLAT-02/PLAT-17/PLAT-23 |
+| GPS-14 | 插件异常隔离 | PLAT-26 |
+| GPS-15 | 确定性：属性测试 + 随机状态 | PLAT-25 |
+| GPS-16 | 资源限制：输入/输出/预算 | PLAT-08 |
+| GPS-17 | 拱猪最低验收 PIG-01~PIG-19 | AC-03~AC-19 |
+
+### 15.2 测试层次
+
+- **单元测试**：每个接口的输入/输出/错误/确定性；manifest 校验；`canonicalize` 规范化；`validateState` 不变式；
+- **集成测试**：Judge Engine + 插件完整对局；事件日志哈希链；回放重建；
+- **对抗测试**：非法动作、畸形 JSON、超预算、异常注入、信息泄漏、跨语言编码差异、并发调用（插件应为单线程调用，但需测试重入保护）。
+
+### 15.3 跨语言一致性测试
+
+- 提供共享测试向量文件（JSON）：输入 `GameAction` → 期望 `CanonicalAction.canonicalEncoding`/`actionHash`；
+- 不同语言实现的 `canonicalize` 必须产生相同输出；
+- 特征目录 `pig.features/1` 必须提供输入 `Observation` + 候选 → 期望特征值的共享测试向量；
+- 共享测试向量纳入 PLAT-29。
+
+---
+
+## 16. 附录
+
+### 16.1 错误码汇总
+
+| 错误码 | 来源 | 含义 |
+|---|---|---|
+| `INVALID_STATE` | 插件 | 当前状态不满足动作前提 |
+| `INVALID_TRANSITION` | 插件 | 状态转换不被规则允许 |
+| `STATE_VALIDATION_FAILED` | 插件 | 转换后状态未通过 `validateState` |
+| `SCORE_FAILED` | 插件 | 计分失败 |
+| `PLUGIN_INTERNAL_ERROR` | 插件 | 插件内部异常 |
+| `DETERMINISTIC_TIMEOUT` | 插件/内核 | 确定性预算耗尽 |
+| `UNSUPPORTED_OPERATION` | 插件 | 插件不支持该操作 |
+| `INVALID_ACTION` | 内核 | 动作不在合法集合或类型不匹配 |
+| `INVALID_CANONICAL_ACTION` | 内核 | 规范动作编码非法 |
+| `VERSION_MISMATCH` | 内核 | 版本绑定不兼容 |
+| `PERMISSION_DENIED` | 内核 | 座位/身份无权限 |
+| `DUPLICATE_ACTION` | 内核 | `requestId` 重复（`requestId` 由 Runtime 分配） |
+| `STALE_STATE_VERSION` | 内核 | `expectedStateVersion` 过期 |
+| `UNKNOWN_GAME` | 内核 | 未注册游戏 |
+
+### 16.2 引用项清单
+
+| 引用 | 含义 |
+|---|---|
+| R-12 | 确定性洗牌 |
+| R-13/R-14/R-15 | 领出者、满贯结束 |
+| R-20~R-37.1 | 亮牌、首引限制、高 |
+| R-40~R-49 | 出牌、合法集合 |
+| R-50~R-69 | 计分 |
+| R-60/R-61/R-65/R-67 | 满贯、变压器、窝猪、全红 |
+| R-70~R-105 | 画猪头、5 局制、盘终 |
+| R-110~R-116 | 信息边界、唯一裁决 |
+| PLG-12/16/25/30/36 | 插件平台 |
+| OPS-13 | 事件日志哈希链 |
+| CFG-02/03/15/16/18 | 配置 |
+| AC-03~AC-19/AC-34/AC-48/AC-54/AC-55 | 验收 |
+
+### 16.3 示例 manifest（拱猪）
+
+见 5.1；实际交付时 `checksum`/`signature`/`ruleBaselineHash` 由构建工具生成。
+
+### 16.4 示例状态转换（出牌）
+
+```text
+输入：
+  state: PLAYING, trickIndex=5, seatToAct=NORTH, firstLedSuitStatus={♠:LED,♥:NOT_LED,♦:NOT_LED,♣:NOT_LED}
+  seat: NORTH
+  canonical: { actionType: "PLAYING", card: 12 }  // 假设合法
+
+输出：
+  TransitionResult
+    accepted: true
+    nextState: PLAYING, trickIndex=5, seatToAct=WEST, publicPlays+1
+    events: [CardPlayed { seat: NORTH, card: 12, visibility: PUBLIC }]
+    nextPhase: PLAYING
+```
+
+### 16.5 示例状态转换（墩结算）
+
+```text
+输入：
+  state: PLAYING, 四家已出牌，待结算
+  seat: WEST（最后一家）
+  canonical: { actionType: "PLAYING", card: 30 }
+
+输出：
+  TransitionResult
+    accepted: true
+    nextState: PLAYING, trickIndex=6, 赢墩者领出, collected 更新
+    events: [CardPlayed, TrickCompleted]
+    nextPhase: PLAYING
+```
+
+---
+
+**Game Plugin Specification v1.0 结束。**

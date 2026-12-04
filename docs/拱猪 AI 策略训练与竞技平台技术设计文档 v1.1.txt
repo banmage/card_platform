@@ -1,0 +1,1095 @@
+# 拱猪 AI 策略训练与竞技平台技术设计文档 v1.1（单机版 MVP 聚焦拱猪）
+
+> **文档性质**：技术设计文档，依据《拱猪单机版规则基线文档 v1.0》《策略设计草案 v0.3 补充参考文件》编写，吸收 v0.1~v1.0 评审意见。  
+> **权威顺序**：`R-xx` 硬规则 > 合法出牌集合 > 公开硬事实 > 规则基线 `PLG/OPS/CFG/AC` > 本文 > 策略文档。本文不得与 `R-xx` 冲突；冲突时以规则基线为准。  
+> **产品定位**：**在线娱乐竞技平台 + AI 策略开发训练平台两个独立业务子系统**；MVP 交付形态为“拱猪单机版 MVP”，只实现固定 5 局制拱猪。桥牌、升级、真人联网、策略市场只预留接口。  
+> **版本**：v1.1（2026-12-04 评审修订；修复 seedSet 按局分配、无状态 canonicalize、decisionPoint 格式、delta 投递语义、交叉引用与 MVP 减负；评审修订内容见修订记录）。
+
+**修订记录**
+
+| 版本 | 主要变更 |
+|---|---|
+| v0.1~v0.3 | 六子系统、裁判/策略分离、Game Kernel + Game Plugin、通用对局模型、InformationPolicy、多版本体系 |
+| v0.3.1 | 双业务体系、完整插件契约、字段级信息授权、编译期注册、策略重演基线、WASI 具体化、部署拓扑、监控、PLAT-23~33 |
+| v1.0 | 修复交叉引用、matchPair 可变副数（全局 seedSet）、canonicalizeAction、统一过滤管道、requestId/actionHash、decisionSeed 仅 DECIDE 传策略、回退链、VersionBinding、验收分级、沙箱分阶段 |
+| **v1.1** | ① **seedSet 按局分配**（Round k 从 `seedSet[k][0]` 起），解决局边界错位；② `canonicalize` 拆为无状态纯语法 + 插件 `validateAction`，策略侧错误脱敏；③ `decisionPoint` 格式定义、含 `matchId`、`secretDecisionKey` 每场独立；④ delta 投递语义、`deltaFromSeq/deltaToSeq`、新实例强制 FULL；⑤ 暗亮“已提交数量”引 R-22、`TEAM_ONLY` MVP 拒绝、`fallbackStatus` 枚举；⑥ 交叉引用修正；⑦ MVP 减负：CRL/密钥管理移 V1、加“MVP 简化判据”列、SLO 标暂定；⑧ 快照加密与计时恢复；⑨ 基线 AI 始终 FULL/成本单独/版本保留；⑩ 事件字段可见性、版本范围语义、术语区分“搭档/团队” |
+| **v1.1-r1（评审修订）** | ① 拆分 `FALLBACK_BASELINE` 与 `DEFAULT` 两种角色；② `VersionBinding`/`DecisionRecord` 增加 `profileRevisionId`、`paramsHash`、`engineKind`、`interpreterApiVersion`、`interpreterVersion`；③ 补充 `disable`/`uninstall`/`purge` 卸载语义与引用计数；④ 引入 `declarative` 纯数据策略包，`strategy.wasm` 不再强制；⑤ `requestId` 改由 Runtime/Action Gateway 分配；⑥ 亮牌回退优先空集，否则规范最小合法项；⑦ 修正 `roundIndex` 与 `seedSet[k]` 下标映射；⑧ 训练/评估请求使用 `StrategyRef`，支持同包不同 Profile 对比 |
+
+---
+
+## 1. 文档定位与范围
+
+### 1.1 本文解决什么
+
+本文定义“拱猪 AI 策略训练与竞技平台”的技术架构。MVP 只实现固定 5 局制拱猪；多牌类、真人联网、云端训练、策略市场只预留接口。重点回答：双业务拆分与共享、Game Kernel 与插件分工、裁判/策略/玩家/训练/评估协作、策略接口与包、matchPair 公平评估、信息隔离、确定性发牌、MVP 范围与验收。
+
+### 1.2 与规则基线的关系
+
+| 规则基线 | 本文 |
+|---|---|
+| R-01~R-17 座位、发牌、领出 | 拱猪插件实现；内核提供抽象 |
+| R-20~R-37.1 亮牌、首引限制、高 | 拱猪插件实现；内核提供阶段/动作/信息过滤 |
+| R-40~R-49 出牌、合法集合 | 拱猪插件实现 |
+| R-50~R-69 计分 | 拱猪插件实现 |
+| R-70~R-105 画猪头、5 局制、盘终 | 拱猪插件实现 |
+| R-110~R-116 信息边界、唯一裁决 | 第 7、17 章 |
+| OPS-05~OPS-16 | 第 10、17、18、19 章 |
+| PLG-00~PLG-56 | 第 6、8、9、11、12、16 章 |
+| POL/SIG 契约 | 第 8 章 |
+| CFG-01~CFG-14 | 第 22 章 |
+| AC-01~AC-60 | 第 23 章 |
+
+### 1.3 术语与层级
+
+| 术语 | 规则含义 | 本文对象 | 规则基线 |
+|---|---|---|---|
+| 盘 | 一整场固定 5 局 | `Match` | R-90 |
+| 局 | 画猪头段，可含多副 | `Round` | R-70~R-87 |
+| 副 | 一次发牌→亮牌→出牌→结算 | `Board`（MVP 合并 `Deal`） | R-16 |
+| 墩 | 四家各出一张 | `Trick`（插件内部） | R-43~R-45 |
+| 搭档 | 规则层固定搭档：南+北、东+西 | `Partnership` | R-02 |
+| 团队 | 评估层概念：A 队 = 南+北；B 队 = 东+西 | `Team` | 平台评估，非计分依据 |
+| 比赛对 | 同牌例序列、换位重赛的两场 | `MatchPair` | 平台评估 |
+
+**注意**：拱猪规则层按**个人**计分（R-46、R-58）；`Team` 仅用于平台评估（如 `TEAM_MATCH` 的团队得分汇总），**不是插件计分依据**。插件 `teamConfig` 只表达搭档关系，不改变个人计分。
+
+### 1.4 不在本文范围
+
+桥牌/升级具体规则、真人联网细节、具体 AI 算法、商业模式、策略市场/画像/生态（V2 以后）。
+
+### 1.5 阶段边界（统一，21 章引用本表）
+
+| 能力 | MVP | V1 | V2 | V3 |
+|---|---|---|---|---|
+| AI vs AI 拱猪对局 | 是 | — | — | — |
+| 单机人机（南真人，北/东/西 AI） | 可选：命令行/简易 UI（PLAT-33） | 正式单机 UI | — | — |
+| 真人联网房间/WebSocket/重连/托管 | 否 | 是 | 扩展匹配/赛事/观战 | — |
+| 策略 SDK / 本地训练 | 是 | — | — | — |
+| 云端训练任务 / 策略发布 | 否 | 是 | 策略市场/生态 | — |
+| 密钥管理/CRL | 否 | 是 | — | — |
+| 桥牌插件 | 否 | 否 | 是 | — |
+| 升级插件 | 否 | 否 | 否 | 是 |
+
+---
+
+## 2. 设计原则（十条）
+
+1. **双业务独立**：在线娱乐与 AI 训练两个子系统；用户体验、资源、部署可独立演进。
+2. **规则插件化**：游戏规则、阶段、动作、计分由插件实现；内核不写死拱猪规则。
+3. **裁判内核统一**：AI 和真人动作由同一权威裁判处理；裁判唯一状态变更者（R-116）。
+4. **策略与玩家分离**：AI 策略是可替换执行单元；真人另一种输入来源；不共享运行时。
+5. **信息隔离统一**：只能拿授权 `Observation`；字段级允许列表，不只黑名单。
+6. **计算资源隔离**：训练计算不共享无约束资源池；训练不影响在线。
+7. **规则版本固定**：比赛/训练/评估绑定 `VersionBinding`。
+8. **比赛模型支持团队**：个人/搭档/团队/AI 自对弈/人机混合；身份四元组分离。
+9. **计分方式插件化**：拱猪计分由插件实现；赛制与计分分别定义。
+10. **事件与回放统一**：可审计、复盘、重演；事件类型插件定义，内核规范化/排序/持久化/重放。
+
+**补充**：MVP 模块化单体；不为了通用过度抽象；MVP 不为多游戏和联网提前消耗资源。
+
+---
+
+## 3. 双业务体系与计算资源隔离
+
+### 3.1 两个独立业务子系统
+
+| 子系统 | 面向 | 核心能力 | 计算特征 |
+|---|---|---|---|
+| A. 在线娱乐竞技平台 | 普通玩家 | 房间、匹配、对局、AI 陪玩、观战、赛事 | 稳定、低延迟、可预测 |
+| B. AI 策略开发训练平台 | 开发者/训练者 | SDK/API、自对弈、批量训练、评估、排名、策略发布 | 高吞吐、可突发 |
+
+### 3.2 用户体验独立
+
+娱乐用户浏览器/移动端即可玩，无需安装开发客户端；训练用户 Web 管理 + 可选本地 SDK/CLI；云端开发为进阶选项。
+
+### 3.3 计算资源隔离
+
+| 资源 | 在线娱乐 | 策略训练 |
+|---|---|---|
+| CPU | 独立资源池/硬配额 | 独立资源池/硬配额 |
+| 内存 | 严格限制 | 按任务配置 |
+| GPU | 通常不需要 | 按算法需要 |
+| 网络 | 低延迟优先 | 高吞吐、任务型 |
+| 数据库 | 独立实例/隔离 schema | 独立实例/隔离 schema |
+| 任务调度 | 对局优先 | 训练队列、配额 |
+| 故障影响 | 不受训练影响 | 训练失败不影响在线 |
+
+**硬规则**：训练任务永远不能直接占用在线比赛执行资源配额；即使同机也必须容器/进程/CPU/内存隔离。
+
+### 3.4 基础设施适度共享
+
+共享：规则插件、策略接口标准、动作规范、账号身份、权限、策略资产、版本信息、日志监控审计、消息队列、任务调度、数据库/对象存储（逻辑隔离）。
+
+不共享：运行进程、在线裁判实例、训练裁判实例、资源配额、数据权限。
+
+### 3.5 策略资产互通
+
+训练→评估→打包签名→策略仓库→在线平台按需加载→经授权数据反馈。**训练发布策略不自动获得在线资格**；真人对局数据不默认用于训练。
+
+### 3.6 部署独立性
+
+两个子系统可分别部署/升级/扩容；MVP 同仓库共享组件但逻辑独立、进程独立、数据隔离、策略包格式统一。
+
+---
+
+## 4. 通用对局模型
+
+### 4.1 对象表
+
+| 对象 | 作用 | 归属 |
+|---|---|---|
+| `GameDefinition` / `GameManifest` / `GameConfig` | 游戏定义/元数据/配置 | 插件 |
+| `Match`（盘） / `Round`（局） / `Board`（副，MVP 合并 `Deal`） | 比赛层级 | 裁判 |
+| `MatchFormat` | 赛制，如 `FIXED_ROUNDS(5)` | 插件声明 + 赛事绑定 |
+| `Seat` / `Partnership` / `Team` | 座位/搭档（规则）/团队（评估） | 内核 |
+| `GamePhase` / `GameState` | 阶段/完整状态 | 插件/裁判 |
+| `Observation` / `LegalActionSet` / `GameAction` / `CanonicalAction` | 观察/合法集/动作/规范动作 | 内核+插件 |
+| `GameEvent` / `Score` / `CardInstance` | 事件/成绩/牌实例 | 插件/内核 |
+| `StrategyPackage` / `StrategyProfile` / `StrategyBinding` | 策略包/用户配置/比赛冻结绑定 | 策略资产中心+裁判 |
+| `InstallRecord` / `ContentRecord` / `Lease` | 安装记录（角色、状态、来源）/内容级引用计数/比赛租约 | Strategy Repository |
+
+### 4.2 座位、队伍与身份模型
+
+**四个身份分离**：`strategyPackageId`（包）、`strategyInstanceId`（实例）、`playerId`（玩家）、`seat`（座位）。
+
+- 一个玩家/AI 可控制一个座位；团队策略可控制两个座位；支持真人+AI 混合。
+- 同一策略控制多个座位时，**每座位独立 WASM Instance/Memory**，只能拿各自 `Observation`。
+- **TEAM_MATCH 协作**：默认无私有通信通道；只经公开信息协作；跨座位记忆共享需裁判授权和审计（MVP 不支持）；`VisibilityClass.TEAM_ONLY` 在拱猪 MVP **拒绝非空**，未来使用需显式授权。
+
+### 4.3 阶段可扩展
+
+阶段由插件定义，状态转换由裁判执行验证。拱猪：`DEALING → LIGHTING → REVEALING → PLAYING → SCORING → ROUND_END → MATCH_END`；桥牌/升级阶段由各自插件定义。
+
+### 4.4 比赛格式与计分分离
+
+`MatchFormat`（赛制）与 `ScoringProfile`（计分）分别版本化，不合并。
+
+### 4.5 版本体系与 VersionBinding
+
+| 版本 | 含义 | 归属 |
+|---|---|---|
+| `pluginApiVersion` | 插件接口版本（内核兼容） | 插件 manifest |
+| `gameVersion` | 游戏行为/规则集版本 | 插件 manifest |
+| `ruleSetId` / `ruleSetVersion` | 规则集 | 插件 manifest + 比赛绑定 |
+| `strategyApiVersion` | 策略接口版本 | 策略包 manifest |
+| `runtimeVersion` | 运行环境版本 | 运行时记录 |
+| `scoringProfileVersion` | 计分配置版本 | 插件 manifest + 比赛绑定 |
+
+```text
+VersionBinding
+  gameId / pluginApiVersion / gameVersion
+  ruleSetId / ruleSetVersion
+  strategyApiVersion / runtimeVersion / scoringProfileVersion
+  ruleBaselineHash
+  strategyBindings: { seat -> StrategyBinding }
+```
+
+```text
+StrategyBinding
+  packageId / version / checksum
+  profileRevisionId?            // 使用 Profile 时，格式 "<profileId>@<revision>"
+  paramsHash                    // 生效参数+规则开关的规范化哈希
+  engineKind                    // DECLARATIVE | WASM
+  interpreterApiVersion?        // declarative 解释器 API 主版本，如 "pig.declarative/1"
+  interpreterVersion?           // declarative 解释器精确 build，如 "1.0.3"
+```
+
+比赛/训练/评估记录必须保存完整 `VersionBinding`，且重演时校验 `paramsHash` 与记录一致。
+
+### 4.6 层级关系与可变副数（P0-1 修复）
+
+```text
+Tournament
+  └── MatchPair(pairId, seedSetId)
+        ├── Match A
+        │     ├── Round 1（从 seedSet[0] 起）
+        │     ├── Round 2（从 seedSet[1] 起）
+        │     └── ...
+        └── Match B
+              ├── Round 1（从 seedSet[0] 起，复用）
+              ├── Round 2（从 seedSet[1] 起，复用）
+              └── ...
+```
+
+**按局分配独立 seedSet 段**：
+
+- `seedSet` 按局分段：`seedSet[k][j]` 表示第 `k+1` 局第 `j+1` 副的 `dealSeed`；每段最多 20 副（`CFG-02`）。注意 `roundIndex` 从 1 起、`seedSet` 下标从 0 起，映射为 `seedSet[k]` 对应第 `k+1` 局。
+- **第 `k+1` 局（`roundIndex=k+1`）在两场 Match 中都从 `seedSet[k][0]` 起**，按实际需要顺序消耗。
+- 这样即使 Round 1 在 A 场消耗 7 副、B 场消耗 9 副，**Round 2 从同一起点对齐**，消除局边界错位。
+- 局内前缀公平：`prefixLength_k = min(lenA_k, lenB_k)`；配对差值由《评估规范》按局对齐处理，非配对尾部记录并注明噪声。
+- `seedSetId` 由裁判生成并持有；`MatchScheduler` 只持有 `seedSetId` **不透明引用**，不接触 `dealSeed`。
+- `dealSeedSetHash` = 完整 `seedSet` 哈希；`actualDealSequenceHash` = 各局实际消耗前缀的哈希集合。
+- **对策略作者可见性**：只可见 `pairId`、`seedSetId`；`actualDealSequenceHash`/`prefixLength_k` 仅在评估报告内部使用，不回报给提交者（防弱信息泄漏）。
+- `seedSet[k][j] = HMAC-SHA256(seedSetMasterKey, "deal" || seedSetId || k || j)`，`seedSetMasterKey` 每 `seedSet` 独立生成；禁止两场使用不同 `seedSet` 或不同前缀。
+
+### 4.7 通用牌对象
+
+```text
+CardInstance
+  deckInstanceId: int    // 单副牌固定 0；多副牌从 0 开始
+  suit / rank
+  cardId: int            // MVP：cardId = deckInstanceId * 52 + baseCode，全局唯一
+```
+
+`cardId` 编码进 `deckInstanceId` 后，策略 SDK 必须提供 `decodeCard(cardId) -> {deckInstanceId, suit, rank}`；`Observation` 中同时提供结构化字段供策略直接读取，不要求策略自行解码。
+
+---
+
+## 5. Game Plugin 契约
+
+### 5.1 完整接口
+
+```text
+CardGamePlugin
+  getManifest() -> GameManifest
+  createInitialState(board, config) -> GameState
+  getPhase(state) -> GamePhase
+  getFieldVisibilities() -> FieldVisibility[]
+  getEventFieldVisibilities() -> EventFieldVisibility[]    // 事件字段级可见性（P1-7）
+  getObservation(state, seat, visibility) -> Observation
+  getPublicEventView(event, viewer) -> PublicEventView
+  getLegalActions(state, seat) -> LegalActionSet
+  canonicalize(action: GameAction) -> CanonicalAction       // 无状态纯语法（P0-2）
+  validateAction(state, seat, canonical: CanonicalAction) -> ActionValidation
+  applyAction(state, seat, canonical: CanonicalAction) -> TransitionResult
+  isFinished(state) -> bool
+  calculateScore(state) -> Score
+  validateState(state) -> ValidationResult
+```
+
+### 5.2 GameManifest
+
+| 字段 | 说明 |
+|---|---|
+| `gameId` / `pluginApiVersion` / `gameVersion` | 标识与版本 |
+| `playerCount` / `teamConfig` | 拱猪 4 人、2v2 搭档 |
+| `phases` / `actionTypes` / `scoringProfile` / `matchFormats` | 规则结构 |
+| `supportedModes` | 三种比赛模式 |
+| `ruleSetIds` | 支持的规则集 |
+| `checksum` / `signature` | 完整性 |
+
+### 5.3 GameConfig
+
+```text
+GameConfig
+  gameId / pluginApiVersion / gameVersion
+  ruleSetId / ruleSetVersion
+  deckConfig / partnershipConfig / phaseConfig / scoringProfile
+  customRules: map<string, JsonValue>   // 插件 schema 校验；未知字段拒绝
+```
+
+规则配置不可变绑定每场比赛。
+
+### 5.4 TransitionResult
+
+```text
+TransitionResult
+  accepted: bool
+  nextState: GameState?          // accepted=true 时必须提供；不得原地修改 currentState
+  events: GameEvent[]
+  nextPhase: GamePhase?
+  error: PluginError?
+```
+
+内核应用前调用 `validateState(nextState)`。
+
+### 5.5 插件错误码与确定性契约
+
+**插件错误码**：`INVALID_STATE`、`INVALID_TRANSITION`、`STATE_VALIDATION_FAILED`、`SCORE_FAILED`、`PLUGIN_INTERNAL_ERROR`、`DETERMINISTIC_TIMEOUT`、`UNSUPPORTED_OPERATION`。
+
+**内核错误码**：`INVALID_ACTION`、`VERSION_MISMATCH`、`PERMISSION_DENIED`、`DUPLICATE_ACTION`、`STALE_STATE_VERSION`、`UNKNOWN_GAME`、`INVALID_CANONICAL_ACTION`。
+
+**确定性契约**：相同状态+配置→相同 `LegalActionSet`；相同状态+规范动作→相同 `TransitionResult`；插件不读系统时钟/外部随机/文件/网络/进程环境；所有转换经 `validateState`；通过 PLAT-25 验收（属性测试 + 随机状态生成 + 跨平台二进制比对）。
+
+### 5.6 内核与插件职责边界（P0-2 修复）
+
+| 职责 | 插件 | 内核 |
+|---|---|---|
+| 生成完整 `LegalActionSet` | 是 | 否 |
+| **无状态 `canonicalize(action)`** | 提供 | 调用 |
+| **有状态 `validateAction(state, seat, canonical)`** | 提供 | 调用（debug/测试构建） |
+| 动作类型/阶段/行动者/状态版本/幂等/权限 | 否 | 是 |
+| 规范编码精确匹配 | 否 | 是 |
+| 游戏专用约束/状态转换 | 是（`applyAction`） | 否 |
+| 调用 `validateState` | 实现 | 执行 |
+| 信息可见性声明 | 是（状态+事件） | 执行授权过滤 |
+| 事件公开视图 | 是（`getPublicEventView`） | 统一管道 |
+| 事件记录/排序/哈希/持久化 | 定义类型 | 是 |
+| 计分 | 是（`calculateScore`） | 汇总/展示 |
+
+**校验顺序**（10.3）：内核先通用校验 → `canonicalize` 无状态规范化 → 与 `LegalActionSet` 精确匹配 → `validateAction`（debug）→ `applyAction` → `validateState`。`applyAction` 不重复“是否在合法集合”；若违反游戏专用约束返回 `INVALID_STATE`/`INVALID_TRANSITION`。
+
+**策略侧错误脱敏（P0-2）**：策略提交非法/畸形动作时，返回统一 `INVALID_ACTION` 或 `INVALID_CANONICAL_ACTION`，不返回“该牌不在你手中”等细节；内部审计记录完整原因。
+
+### 5.7 插件部署模型
+
+**MVP：编译期注册**；拱猪插件作为后端模块编译进程序，与内核同一可信进程。**V2 桥牌仍编译期注册**。动态插件/独立服务只在确有独立开发/发布/扩容需求后考虑。规则插件可信、服务端运行；策略包不可信、沙箱运行。
+
+### 5.8 拱猪插件映射（示例）
+
+R-20~R-27 亮牌 → `LIGHTING`/`LightingAction`/`lightingOptions`；R-28~R-34 首引限制 → 维护 `firstLedSuitStatus`；R-40~R-49 出牌 → `PLAYING`/`PlayAction`/`playOptions`；R-50~R-69 计分 → `calculateScore` 按 R-50；R-70~R-105 → `MatchFormat = FIXED_ROUNDS(5)`。
+
+---
+
+## 6. 信息可见性（字段级 InformationPolicy）
+
+### 6.1 原则
+
+完整 `GameState` 只由裁判和规则插件持有；每座位只拿自己 `Observation`；观战者拿允许公开视图；服务端生成过滤；字段级允许列表；内核执行授权。
+
+### 6.2 可见性分级（MVP 三级）
+
+| 级别 | MVP | 说明 |
+|---|---|---|
+| `PUBLIC` | 是 | 所有玩家、观战者可见 |
+| `OWNER_ONLY` | 是 | 仅归属者本人可见 |
+| `REFEREE_ONLY` | 是 | 仅裁判/审计可见 |
+| `TEAM_ONLY` | V1 预留 | MVP **拒绝非空**；拱猪不使用 |
+| `SEAT_PRIVATE` | V1 预留 | 仅指定座位 |
+| `AUDIT_ONLY` | V1 预留 | 仅审计/回放 |
+
+### 6.3 FieldVisibility 与路径语法
+
+```text
+FieldVisibility
+  fieldPath: string          // 受限 JSON Pointer（RFC6901），数组用 /* 通配
+  visibilityClass: VisibilityClass
+  ownerSeat? / team? / revealPhase?
+  spectatorAllowed / trainingAllowed
+```
+
+示例：`/publicPlays/*/card`。MVP 校验：若 `visibilityClass = TEAM_ONLY` 且 `team` 非空 → 拒绝加载。
+
+### 6.4 统一过滤管道
+
+所有对外信息走同一管道：插件生成候选 → 按允许列表过滤 → 校验不得含未授权字段 → 校验不得含他人 `OWNER_ONLY`/`REFEREE_ONLY` → 返回深冻结视图。`Observation.publicEventsDelta`、`publicState`、事件日志公开视图、观战视图、训练授权视图均走此管道。
+
+### 6.5 事件字段可见性（P1-7）
+
+```text
+EventFieldVisibility
+  eventType: string
+  fieldPath: string
+  visibilityClass
+  ownerSeat? / revealPhase?
+```
+
+`getPublicEventView(event, viewer)` 生成的视图必须经 `EventFieldVisibility` 允许列表过滤；PLAT-23 覆盖事件路径。
+
+### 6.6 `decisionSeed` 可见性
+
+`DecisionContext.decisionSeed` **只在 `purpose = DECIDE` 时传入策略**；`TIMEOUT_FALLBACK`/`TIE_BREAK` 种子不传，避免预测裁判回退。
+
+### 6.7 衍生信息与暗亮提交（P0-5 核对）
+
+| 信息 | 可见性 | 依据 |
+|---|---|---|
+| 自己手牌具体牌 | OWNER_ONLY | R-110 |
+| 他人手牌具体牌 | REFEREE_ONLY | R-111 |
+| 他人手牌张数 | PUBLIC | 公开可数 |
+| 已出牌、已收牌、已亮牌 | PUBLIC | R-35~R-37 |
+| 暗亮阶段“已提交数量/牌背” | PUBLIC | **R-22 明确**：“其他玩家只能看到已提交数量/牌背” |
+| 暗亮具体牌种 | OWNER_ONLY（提交者） | R-22 |
+| `dealSeed`、牌堆顺序 | REFEREE_ONLY | R-111 |
+
+### 6.8 `originalHand`、训练数据与 `litCards` 拆分
+
+`originalHand` 由配置决定；排名赛默认关闭；训练/复盘可开启；真人对局数据训练需授权。`litCards` 拆为 `revealedLitCards` / `myPendingLighting` / `lightingRevealStatus`。
+
+### 6.9 自动化安全测试
+
+每座位 `Observation` 检查他人私密信息；公开/审计事件泄漏测试；暗亮/叫牌/埋底阶段边界测试；观战者/玩家/训练系统权限差异；验收 PLAT-23。
+
+---
+
+## 7. 策略接口规范
+
+### 7.1 两层接口
+
+```text
+StrategyRuntimeABI
+  initialize(config) -> InitResult
+  decide(observation, legalActions, context) -> GameAction
+  reset(matchContext) -> void
+  healthCheck() -> HealthStatus
+  snapshot() -> StrategyState?
+  restore(state) -> RestoreResult?
+```
+
+**游戏专用适配**：策略包声明 `gameId`/`ruleSetId`/`strategyApiVersion`；schema 由插件提供；策略包只实现自己游戏。
+
+**包管理控制接口**（不在执行 ABI）：`validate/install/enable/disable/uninstall/purge/default/profile/export/import`。`default` 指向 `role=DEFAULT` 的普通策略，`uninstall/purge` 语义见第 8.2 节。
+
+### 7.2 MVP 支持范围
+
+亮牌策略、出牌策略为 MVP；信号包、解释包 V1。
+
+### 7.3 Observation、DecisionContext 与 delta 投递语义（P0-4 修复）
+
+```text
+Observation
+  gameId / pluginApiVersion / gameVersion / ruleSetId / ruleSetVersion
+  seat / team / mode / phase
+  publicState: PublicStateView
+  publicEventsDelta: PublicEventView[]
+  deltaFromSeq: int          // 本 delta 起始事件序号（含）
+  deltaToSeq: int            // 本 delta 结束事件序号（含）
+  observationMode: FULL | DELTA
+  config: PublicConfig
+
+DecisionContext
+  matchId / pairId
+  decisionPoint: DecisionPoint
+  purpose: DECIDE | TIMEOUT_FALLBACK | TIE_BREAK
+  decisionSeed: SeedDerived?   // 仅 DECIDE
+  memoryAcrossRounds: bool
+  timeoutBudget: DeterministicBudget
+
+PigObservation extends Observation
+  hand / originalHand? / publicPlays / collected
+  revealedLitCards / myPendingLighting / lightingRevealStatus
+  redDoubled / firstLedSuitStatus / publicScores
+  roundIndex / boardIndex / trickIndex
+```
+
+**delta 投递语义**：
+
+1. `publicEventsDelta` 包含自**上次成功调用**（`lastSuccessfulSeq + 1`）以来至本决策点前的全部事件；
+2. 若策略在某决策点被回退（策略未被调用），该次事件**不丢弃**，下次调用时合并投递；
+3. `deltaFromSeq`/`deltaToSeq` 写入 `DecisionRecord`，重演据此精确重建边界；
+4. **新实例首次调用强制 `FULL`**（`deltaFromSeq = 0`, `deltaToSeq = currentSeq`）；策略被停用到盘终后换入的新实例同样强制 `FULL`；
+5. 无状态策略可请求 `FULL`；有状态策略用 `DELTA`；
+6. 输入上限按增量计算，避免长局触顶。
+
+**DecisionPoint 格式（P0-3 修复）**：
+
+```text
+DecisionPoint
+  matchId: string            // 必含，pair 内两场必不同
+  roundIndex: int            // 1~5
+  boardIndex: int            // 局内副号 1~20
+  phase: GamePhase           // LIGHTING / PLAYING
+  trickIndex?: int           // PLAYING 时含；LIGHTING 时为空
+  seat: Seat
+  purpose: DECIDE | TIMEOUT_FALLBACK | TIE_BREAK
+```
+
+派生输入：`HMAC-SHA256(secretDecisionKey, domain || matchId || roundIndex || boardIndex || phase || trickIndex || seat || purpose)`。`matchId` 参与派生，保证 pair 内两场同位置种子不同；`roundIndex`/`boardIndex` 按局对齐，保证 matchPair 按局比较时种子语义一致。
+
+### 7.4 LegalActionSet
+
+```text
+LegalActionSet
+  gameId / phase / actionTypes / isUnique
+  payload: GameSpecificLegalActionSet
+
+PigLegalActionSet
+  type: LIGHTING | PLAYING
+  lightingOptions: CanonicalAction[]
+  playOptions: CanonicalAction[]
+```
+
+亮牌语义：`lightingCards ∈ lightingOptions`（完全相等其中一个元素，非子集）。
+
+### 7.5 GameAction、CanonicalAction 与 requestId/actionHash
+
+```text
+GameAction
+  gameId / actionType
+  payload: GameSpecificAction
+
+LightingAction { actionType: LIGHTING; lightingCards: CardSet }
+PlayAction     { actionType: PLAYING; card: Card }
+```
+
+**CanonicalAction 规范化**（无状态纯语法，P0-2）：
+
+1. 插件 `canonicalize(action)` 按 schema 校验字段/类型/范围；
+2. 牌集合排序（花色→点数→`deckInstanceId`）；多副牌去重由插件定义；
+3. JSON 键字典序；空值/缺失按 schema 默认；
+4. 唯一规范编码（UTF-8 JSON 或二进制）；
+5. `actionHash = SHA-256(canonicalEncoding)`；
+6. 内核用规范编码与 `LegalActionSet` 精确匹配；
+7. **策略 SDK 内置同一 `canonicalize` 函数**，`LegalActionSet` 中的 `CanonicalAction` 与策略输出用同一函数生成（PLAT-29 跨语言一致）。
+
+**三个标识**：`requestId`（幂等键，作用域 `matchId + seat`；AI 策略由 Runtime/Action Gateway 分配、策略不生成，真人由客户端生成）、`actionHash`（内容哈希，审计/匹配）、`actionId`（**删除**，不再保留兼容别名，P2-3）。
+
+### 7.6 策略记忆与重演
+
+生命周期：单次决策/同副/同局允许；跨局按 `memoryAcrossRounds`；跨比赛默认禁止。MVP 重演基线 = 从比赛开始完整重放策略历史决策，仅抽检/争议，复杂度 O(决策点数)。**回退不调用策略，不推进策略内部状态**；重放时跳过该决策点并注入回退动作；delta 边界按 `DecisionRecord` 的 `deltaFromSeq/deltaToSeq` 重建。启用 `snapshot/restore` 必须带 `stateSchemaVersion` 和迁移。
+
+### 7.7 跨语言协议
+
+JSON Schema；MVP JSON（UTF-8）；`Card` 为整数 `cardId` + SDK 提供 `decodeCard`；`CardSet` 为整数数组；字段名统一 `actionType`/`card`；枚举固定大小写；错误统一 `ErrorResult`；输入/输出上限 `CFG-15`；`strategyApiVersion` 语义化版本。
+
+### 7.8 接口约束与确定性预算
+
+`decide` 返回动作必须属于 `legalActions`；唯一合法动作可直接执行；策略不得修改 `observation`；不得读文件/网络/进程/系统时钟；随机只用 `DECIDE` 子种子；包只能加载到匹配版本；`healthCheck`/`snapshot` 输出受限防侧信道。
+
+正式决策以确定性预算为主（Fuel/指令步数/内存/调用次数/递归深度），墙钟仅安全保护；同输入/版本/参数/`decisionSeed` 同输出或同确定性超时；墙钟超时记录环境/预算/原因/回退。
+
+---
+
+## 8. 策略包规范
+
+### 8.1 包结构与 manifest
+
+```text
+# engine.kind=wasm（可执行包）
+strategy-package/
+├── manifest.json
+├── strategy.wasm
+├── model/weights.bin            // 可选
+├── config/default.json
+├── metadata/training-history.json
+├── signature
+└── checksum
+
+# engine.kind=declarative（纯数据包）
+strategy-package/
+├── manifest.json
+├── policy.json
+├── config/params.schema.json
+├── config/default.json
+├── config/presets/*.json        // 可选
+├── metadata/training-history.json
+├── signature
+└── checksum
+```
+
+manifest 必填：`packageId`/`packageType`/`version`/`gameId`/`pluginApiVersionRange`/`gameVersionRange`/`ruleSetId`/`ruleSetVersion`/`strategyApiVersion`/`ruleBaseline`/`ruleBaselineHash`/`entry`/`parametersSchema`/`dependencies`（含版本锁定哈希）/`parameterMigration`/`supportedPhases`/`checksum`/`signature`/`license`/`trainingDataPolicy`/`maxPackageBytes`/`maxLoadMillis`。v1.1-r1 起增加 `manifestVersion`/`engine`/`role`/`trust`；声明式包另需 `featureCatalog`，可省略 `entry`、`stateSchemaVersion`，`strategy.wasm` 不再强制。`checksum` 必须覆盖 `policy.json`、`config/*`。
+
+**版本范围语义（P1-8）**：`ruleBaselineHash` 用于**审计绑定**（精确匹配，记录“该包针对哪个规则基线”）；`pluginApiVersionRange`/`gameVersionRange` 用于**运行时兼容性判定**（范围兼容即可加载）。二者同时满足才可启用：哈希精确匹配 + 版本在范围内。规则基线微调时，若 `gameVersion`/`pluginApiVersion` 仍在范围内且哈希未变（哈希只覆盖规则正文+契约+schema），包仍可用；若哈希变化则需重新验证。
+
+### 8.2 生命周期、checksum、signature
+
+`INSTALLED → VALIDATED → ENABLED ⇄ DISABLED → RETIRED → PURGED`；启用前校验 manifest/版本/校验和/签名/依赖/沙箱冒烟或声明式静态校验/确定性/合法输出；一盘内固定包版本与 Profile 绑定；盘间可切换；退役保留回放。
+
+**角色与卸载**：
+
+- `FALLBACK_BASELINE`：回退基线，版本哈希钉死，不可配置、不可停用、不可卸载、不可 purge；
+- `DEFAULT`：出厂默认策略，可配置、可替换、可停用/卸载，可 `factory-reset` 恢复；
+- `USER`：用户导入或训练产出，可安装、配置、停用、卸载、purge。
+
+`disable` 从可选列表移除但保留内容；`uninstall` 进入 `RETIRED`（用户界面显示“已卸载”）；`purge` 仅在引用计数为 0 时物理删除。`FALLBACK_BASELINE` 与 `DEFAULT` 内容可以相同，但必须是两条独立安装记录。
+
+- `checksum`：包内除 `checksum`/`signature` 外全部规范化内容；文件按路径排序；
+- `signature`：`checksum` + manifest 规范化摘要；排除 `signature`；
+- **MVP**：只做 checksum + 本地签名验证；**V1**：密钥管理服务 + CRL 吊销列表（P1-3）。
+
+### 8.3 策略冻结
+
+提交排名时生成不可变包；排名期间不得自动更新；新版本重新评估；回放用历史包版本/参数/`VersionBinding`/运行环境记录。开赛即冻结 `profileRevisionId` 与 `paramsHash`，用户改配置只产生新 revision，不影响进行中的比赛或回放。
+
+---
+
+## 9. 裁判引擎
+
+### 9.1 职责
+
+持有 `dealSeed`/`seedSetMasterKey`；维护 Match/Round/Board 生命周期；调用插件构造 `LegalActionSet`；校验 `GameAction`；记录 `GameEvent`；提供回放/重演；唯一状态变更者。
+
+### 9.2 MatchSession、提交一致性与恢复（P1-4）
+
+```text
+MatchSession
+  matchId / stateVersion / eventSequence
+  actionQueue / currentState / currentTurn
+  pendingRequests / timerState / lastSnapshotId
+```
+
+- 同一 `matchId` 动作有序队列，单一逻辑执行者串行处理；
+- `requestId` 幂等；`expectedStateVersion` 乐观并发；
+- **提交一致性**：同步写事件日志成功后 ack；状态版本递增与事件序号写入在**单事务**中完成（PostgreSQL 事务或 WAL 追加）；崩溃恢复以事件日志为准；
+- **快照**：每副结束或每 N 个事件（默认 N=100）保存完整状态快照；快照含完整 `GameState`（含全部手牌），属高敏感数据，**存储于对象存储并服务端加密，访问权限仅裁判/审计**；
+- **计时恢复**：确定性预算不受墙钟影响；恢复后未完成决策**重新发起调用并重置墙钟保护**；若确定性预算已耗尽，直接进入回退链；不因墙钟已过而判超时；
+- MVP 单进程；V1 按 `matchId` 分片路由；不引入复杂分布式一致性。
+
+### 9.3 动作校验
+
+```text
+submitAction(matchId, seat, request):
+  1. 校验 requestId 幂等（matchId+seat）
+  2. 校验当前行动者、expectedStateVersion、权限
+  3. 调用 plugin.getLegalActions(state, seat)
+  4. 调用 plugin.canonicalize(action) 得到 CanonicalAction
+  5. 校验 canonicalAction ∈ legalActions（规范编码精确匹配）
+  6. debug/测试构建调用 plugin.validateAction(state, seat, canonical)
+  7. 调用 plugin.applyAction(state, seat, canonical)
+  8. 调用 plugin.validateState(nextState)
+  9. 生成 GameEvent，同步写事件日志，更新 stateVersion
+ 10. 驱动下一决策点或阶段转换
+```
+
+### 9.4 状态机
+
+通用 `IDLE → INITIALIZED → RUNNING → FINISHED`；拱猪阶段 `DEALING → LIGHTING → REVEALING → PLAYING → SCORING → ROUND_END → MATCH_END`；未定义转换拒绝（AC-54）。
+
+### 9.5 事件日志
+
+每条：序号/类型/可见性/公开载荷/私密载荷/局/副/墩/座位/前一条哈希/本条哈希；规范化序列化；`SHA-256`；公开视图与审计日志分离；恢复逐条校验哈希连续性。
+
+### 9.6 回放与重演
+
+事件回放不重跑策略；策略重演用相同包/环境/参数/输入/完整历史决策重放，检查 `CanonicalAction` 一致；重演前校验 `StrategyBinding.paramsHash` 与 `DecisionRecord.paramsHash` 一致，使用冻结的 effective 配置，不读取最新 Profile；回放以原始记录为准，不用墙钟重判。
+
+---
+
+## 10. 策略运行环境
+
+### 10.1 职责
+
+加载策略包并校验；请求授权 `Observation`；调用 `decide`，初筛后提交；资源限制；记录审计；管理实例生命周期；**每座位独立 WASM Instance/Memory（declarative 为独立解释器上下文）**。
+
+### 10.2 沙箱分阶段
+
+| 阶段 | 策略运行形态 |
+|---|---|
+| MVP-1/2 | 进程隔离 + 语言原生接口；记录来源；`wasm` 仅可信本地策略；`declarative` 包可由平台解释器安全加载 |
+| MVP-3 | 引入 WASI；第三方策略必须沙箱 |
+| V1 | 正式竞技沙箱；WASI 固定版本 |
+
+`declarative` 纯数据策略包由平台可信解释器执行，不进入 WASM 沙箱；其安全性由“只能从 `LegalActionSet` 选择 + 安装期静态校验 + 仅整数求值”保证。WASI 规定仅适用于 `wasm` 包。
+
+**WASI 规定（MVP-3 起）**：固定 `wasi_snapshot_preview1`/`wasm32-wasi`；固定 Runtime 版本；Fuel 或等价预算；内存/栈/调用深度/输出上限；宿主提供 `DECIDE` 子种子；禁止系统时钟/文件/网络/进程；记录 OS/Runtime/编译配置/能力白名单版本。正式评估以确定性预算为主，墙钟仅保护。
+
+### 10.3 失败、回退与终极回退
+
+| 类型 | 处理 | 排名影响 |
+|---|---|---|
+| 策略违规 | 拒绝，记录，统一回退 | 计入回退率，可能取消资格 |
+| 策略故障 | 记录故障和资源，统一回退 | 计入回退率 |
+| 平台故障 | 中止或重赛 | 不计入策略成绩 |
+
+**回退链**：
+
+1. 亮牌失败：优先回退 `lightingOptions` 中的空集（“不亮”）；若规则不允许空集，回退规范编码最小项，不得回退集合外动作；
+2. 出牌失败：回退固定版本回退基线 AI（`role=FALLBACK_BASELINE`，`baselineAiVersion` 记录哈希）；基线 AI 独立沙箱/进程，受同样预算约束；
+3. 基线 AI 失败/超时：终极回退 OPS-02 最小合法牌；
+4. 信号/解释（V1）：回退“无信号解释”/通用解释。
+
+**回退基线 AI 约束（P1-5）**：
+
+本节只约束 `FALLBACK_BASELINE`。默认策略（`role=DEFAULT`）是普通可配置策略，可停用/替换；其失败不享有基线 AI 的回退等级，但座位最终仍回退到回退基线。
+
+- 回退基线 AI **始终 `FULL`、无记忆**，不依赖 delta；
+- 基线 AI 计算成本**单独记录**，不计入被回退策略的“决策耗时”指标；
+- 基线 AI 版本升级时保留旧版本二进制用于历史回放；
+- `TIMEOUT_FALLBACK` 种子不传策略；回退不改变后续 `decisionSeed` 序列（按 `decisionPoint` 派生）；
+- 回退不调用失败策略，不推进其内部状态；
+- 连续失败达阈值停用到盘终（`CFG-12`）；
+- “回退不得改变已发生结果”指不得改变已确认的历史事件和计分。
+
+### 10.4 FallbackStatus 枚举（P0-5）
+
+```text
+FallbackStatus
+  NOT_FALLBACK           // 正常调用
+  LIGHTING_NO_LIGHT      // 亮牌回退“不亮”（空集）或规范编码最小合法组合
+  BASELINE_AI            // 出牌回退基线 AI
+  OPS_02_FALLBACK        // 终极回退
+  SIGNAL_NONE            // 信号回退（V1）
+  EXPLAIN_GENERIC        // 解释回退（V1）
+  STOPPED                // 已停用，未调用
+```
+
+---
+
+## 11. 玩家接入通道
+
+### 11.1 AI 接入
+
+Strategy Runtime 调用策略包；只拿 `Observation`，输出 `GameAction`；与真人共用 Action Gateway。
+
+### 11.2 真人单机接入
+
+MVP 可选（命令行/简易 UI）；V1 正式 UI。南家真人（R-03），北/东/西 AI；本地 UI/CLI 提交；动作走同一 Action Gateway；真人只拿自己 `Observation`；接口按远程玩家设计。
+
+### 11.3 真人联网接入（V1）
+
+V1 交付：账号/认证/座位授权；房间创建/加入/准备/开始；WebSocket；`requestId` 幂等；`expectedStateVersion` 乐观并发；会话恢复/断线重连/心跳；超时托管；观战延迟与视图隔离；服务端按接收者生成 `Observation`。
+
+消息示例：
+
+```json
+{
+  "messageId": "msg_001",
+  "messageType": "ACTION_SUBMIT",
+  "matchId": "match_001",
+  "seat": "NORTH",
+  "requestId": "req_000123",
+  "expectedStateVersion": 25,
+  "action": { "actionType": "PLAYING", "card": 12 }
+}
+```
+
+同一 `requestId` 不重复执行；断线重连先查 `stateVersion` 和确认结果。
+
+### 11.4 统一 Action API
+
+```text
+ActionRequest
+  matchId / seat / requestId / expectedStateVersion / action: GameAction
+```
+
+返回 `ActionAccepted`/`ActionRejected`；AI 和真人不得直接改状态。
+
+---
+
+## 12. 比赛大厅
+
+### 12.1 逻辑拆分
+
+`CompetitionManager`（赛事编排）、`PluginRegistry`（插件注册/兼容）、`StrategyRepository`（策略包资产）、`MatchScheduler`（调度/matchPair，只持 `seedSetId` 不透明引用）、`RankingService`（排名）、`ReplayService`（回放）。MVP 可同进程但接口与数据归属分开。
+
+### 12.2 比赛模式与 TEAM_MATCH 协作
+
+| 模式 | 座位绑定 | MVP |
+|---|---|---|
+| `TEAM_MATCH` | 南北 = A 包实例 ×2 或真人+AI；东西 = B 包实例 ×2 | 是 |
+| `INDIVIDUAL_MATCH` | 四座位各绑独立包/玩家 | V1 |
+| `SELF_PLAY_MATCH` | 南北/东西 = 同一包实例 ×2 | 是 |
+
+模式写入 `matchConfig.mode`；同队两实例共享包 ID/版本/`profileRevisionId`/`paramsHash`，但各自状态独立；默认无私有通信通道；跨座位记忆共享需裁判授权（MVP 不支持）；身份四元组分离。
+
+### 12.3 同牌换位与 matchPair
+
+```text
+MatchPair(pairId, seedSetId)
+  ├── Match A
+  │     ├── Round 1: seedSet[0][0..]（按需）
+  │     ├── Round 2: seedSet[1][0..]（按需）
+  └── Match B
+        ├── Round 1: seedSet[0][0..]（复用）
+        ├── Round 2: seedSet[1][0..]（复用）
+```
+
+- **按局分配独立 seedSet 段**；第 `k+1` 局（`roundIndex=k+1`）两场都从 `seedSet[k][0]` 起；
+- 每场开赛前把座位 `StrategyRef` 解析为 `StrategyBinding` 并冻结（含 `paramsHash`）；
+- 局内 `prefixLength_k = min(lenA_k, lenB_k)`；非配对尾部记录并在《评估规范》按局对齐处理；
+- `seedSet[k][j] = HMAC(seedSetMasterKey, "deal" || seedSetId || k || j)`；
+- `MatchScheduler` 只持 `seedSetId`，不接触 `dealSeed`；
+- `decisionSeed` 按新 `decisionPoint`（含 `matchId`）重新派生；
+- **对策略作者可见性**：只可见 `pairId`/`seedSetId`；`actualDealSequenceHash`/`prefixLength_k` 仅评估报告内部使用，不回报提交者（防弱信息泄漏）。
+
+### 12.4 赛事类型与排名输入
+
+训练赛/评估赛/排名赛。排名输入：配对差值、平均得分、方差、座位表现、对手类型胜负、样本量、置信区间、合法动作率、回退率、超时率、平均决策耗时。
+
+---
+
+## 13. 训练引擎
+
+### 13.1 职责与权限
+
+只能申请牌例（裁判生成并持有 `dealSeed`）；调度自对弈/多策略；收集轨迹；训练模型、产出包草稿；不负责规则裁决。
+
+### 13.2 训练模式与对手池
+
+自对弈、版本池、异质对弈、固定陪练、课程学习。MVP 对手池：`FIXED_OPPONENT`/`VERSION_POOL`/`RANDOM_OPPONENT`。
+
+### 13.3 训练数据
+
+按包 ID 和座位隔离；训练/验证/排名集分开；关键决策点优先采样；轨迹带 `matchId`/`pairId`/`dealSeedHash`（`dealSeed` 熵 ≥128 bit 并加盐）/`decisionPoint`/`observationHash`/`canonicalActionHash`/`deltaFromSeq`/`deltaToSeq`/`result`/`fallbackStatus`。
+
+### 13.4 训练数据授权与隐私
+
+真人对局数据训练需明确授权；匿名化/保留周期/撤回由《数据政策》定义；训练平台只用授权数据；策略作者可选 `trainingDataPolicy`；遵守 GDPR/个保法，数据最小化；**MVP 单机版不收集个人数据入库**。
+
+### 13.5 训练计算与在线服务分离
+
+训练 Worker 独立进程/节点/队列/配额；MVP 可同机但必须进程隔离和资源限制；V1 拆 Scheduler/Workers；训练对局走批量接口。
+
+---
+
+## 14. 评估引擎
+
+### 14.1 职责
+
+固定/随机评估牌例；同牌换位、多座位轮换、交叉对战；统计；报告。
+
+### 14.2 数据体系与防探测
+
+TRAIN（可反复）/VALIDATION（有限，延迟公开）/RANKING（不反复，定期轮换，隐藏）。生命周期字段 `datasetId`/`seasonId`/`status`/`retireAt`/`revealPolicy`。防探测：提交频率限制、延迟/批量公布、异常审计、赛季隔离、旧集退役后才可公开（PLAT-32，V1）。
+
+### 14.3 配对差值与非零和
+
+```text
+Score(A, M) = A 所控制座位累计正式成绩（TEAM：A 队两实例正式个人分之和；INDIVIDUAL：该座位正式个人分）
+ΔA = Score(A, M1) − Score(A, M2)
+```
+
+拱猪非零和（R-68）；不假设两场总分抵消；保留每场原始分数；输出 `ΔA` 分布、均值、方差、**配对 bootstrap 置信区间**、按局对齐的分层结果、`prefixLength_k` 记录、样本数、回退率。`Score` 定义由《评估规范》固定。评估/训练请求使用 `StrategyRef { packageId, version, checksum?, profileRevisionId? }`，支持同一包不同 Profile 的调参对比；报告记录双方完整 `StrategyBinding`。
+
+### 14.4 评估指标与 ScoringProfile
+
+配对差值、平均得分、方差、座位表现、对手类型胜负、合法动作率、回退率、超时率、平均决策耗时；不以单方胜率为唯一指标。`ScoringProfile` 扩展点；MVP 只有 `PigScoringProfile`；V2 桥牌增加 MatchPoints/IMP/CrossTableComparison。
+
+---
+
+## 15. 策略资产中心
+
+### 15.1 职责
+
+包存储、版本、签名、校验和、许可证、导入导出；内容寻址；发布包签名验证；开发包受控记录来源；依赖解析、参数迁移、版本兼容；历史包保留回放；管理策略角色（`FALLBACK_BASELINE`/`DEFAULT`/`USER`）、Profile revision、默认策略指定与卸载/引用计数。
+
+### 15.2 策略元数据
+
+名称/作者/版本；`gameId`/`gameVersion`/`ruleSetId`/`ruleSetVersion`；`strategyApiVersion`/`ruleBaselineHash`；`role`/`trust`/`engine.kind`；算法/模型版本；参数与 `paramsHash`；Profile revision；训练数据来源；训练记录类型（`SELF_REPORTED`/`PLATFORM_VERIFIED`）；签名/校验和/依赖锁定哈希；许可证/再分发；`trainingDataPolicy`。
+
+### 15.3 多游戏维度与在线资格
+
+按 `gameId`/`ruleSetId`/`strategyApiVersion` 管理；拱猪包不得加载到其他游戏；共享包格式/签名/生命周期；训练发布策略不自动获得在线资格，需包校验、沙箱安全、资源限制、版本兼容、竞技评估，由 `CompetitionManager` 授权后加载。
+
+### 15.4 长期扩展
+
+策略画像、策略市场、策略生态 V2 以后；MVP 先证明“策略能通过训练持续提升”。
+
+---
+
+## 16. 信息隔离与安全
+
+### 16.1 信息边界
+
+策略/玩家只读自己 `Observation`；不得读完整 `GameState`/他人手牌/牌堆/未揭晓亮牌/`dealSeed`/RNG 状态（R-110/R-111/PLG-09/AC-36）；`decisionSeed` 不可反推 `dealSeed`；`visualSeed` 不影响决策。
+
+### 16.2 运行隔离
+
+本地开发宽松；官方竞技 WASI/容器沙箱，禁止网络/文件/进程/系统时钟，资源限制；规则插件可信服务端；AI 策略不可信沙箱；公开视图与审计日志分离。
+
+### 16.3 种子派生、可见性与密钥（P0-3）
+
+```text
+dealSeed（熵 ≥128 bit）
+    └── 裁判内部发牌 RNG（独立域）
+
+seedSetMasterKey（每 seedSet 独立）
+    └── HMAC("deal", seedSetId, roundIndex, boardIndex) -> seedSet[k][j]
+
+secretDecisionKey（每 Match 独立生成，仅裁判内存/KMS）
+    └── HMAC-SHA256(domain="decision", matchId, roundIndex, boardIndex, phase, trickIndex?, seat, purpose)
+          ▼
+    decisionSeed
+```
+
+要求：不同用途不同派生域；不同 `decisionPoint` 不重复；不可由公开信息反推；不可反推 `dealSeed`；`secretDecisionKey`/`seedSetMasterKey` 不传策略；生成和使用可审计；`decisionRecord` 记 `decisionSeedId`，不记明文；**只有 `purpose=DECIDE` 传策略**；`secretDecisionKey` 每场独立，泄漏影响限于单场。
+
+### 16.4 反作弊、侧信道与数据授权
+
+裁判校验所有动作；排名赛隐藏集 + 同牌换位 + 定期轮换；策略冻结；回放审计；**侧信道**：Fuel/耗时/`healthCheck`/`snapshot` 输出只回平台审计，不回传策略；输出受限；沙箱降低攻击面；真人对局数据训练需授权/匿名化/可撤回；遵守隐私法规；知识产权技术+法律结合。
+
+---
+
+## 17. 确定性发牌与种子管理
+
+### 17.1 发牌
+
+裁判持有 `dealSeed`，按 R-12 和《技术设计文档》规定 Fisher-Yates 洗牌；记录算法版本/PRNG 版本/`dealSeed`/牌堆哈希/发牌哈希（OPS-05）；跨平台一致；`dealSeed` 熵 ≥128 bit，审计哈希加盐。
+
+### 17.2 种子隔离
+
+| 种子 | 用途 | 可见性 |
+|---|---|---|
+| `dealSeed` / `seedSet[k][j]` | 洗牌发牌 | 仅裁判/审计；不传策略 |
+| `decisionSeed` | AI 决策/平局/回退 | 仅 `DECIDE` 传策略 |
+| `visualSeed` | 展示 | 不影响决策 |
+
+### 17.3 matchPair 种子
+
+按局分配 `seedSet`；`decisionSeed` 按新 `decisionPoint`（含 `matchId`）重新派生；`dealSeedSetHash`/`actualDealSequenceHash` 记录（仅评估内部）。
+
+---
+
+## 18. 事件日志、回放与策略重演
+
+### 18.1 事件日志
+
+每条：序号/类型/可见性/公开载荷/私密载荷/局/副/墩/座位/前一条哈希/本条哈希；规范化序列化；`SHA-256`；公开视图与审计日志分离；恢复逐条校验哈希连续性；事件类型插件定义，内核负责排序/持久化/重放。
+
+### 18.2 事件回放
+
+根据事件日志重建游戏，不重跑策略；用于审计/状态恢复/结果复核；以原始记录为准，不用墙钟重判。
+
+### 18.3 策略重演
+
+MVP 基线：从比赛开始完整重放策略历史决策，仅抽检/争议；回退/停用事件在重放中注入（`fallbackStatus` 依据 10.4）；回退不调用策略，不推进内部状态；delta 边界按 `DecisionRecord.deltaFromSeq/deltaToSeq` 重建。
+
+```text
+DecisionRecord
+  matchId / pairId / decisionPoint
+  strategyPackageId / strategyVersion
+  profileRevisionId? / paramsHash
+  engineKind / interpreterApiVersion? / interpreterVersion?
+  strategyStateHash        // 有快照时；无则 EMPTY
+  observationHash / legalActionsHash / canonicalActionHash
+  decisionSeedId
+  deltaFromSeq / deltaToSeq
+  submittedAction
+  fallbackStatus           // 枚举见 10.4
+  runtimeVersion
+```
+
+启用快照时必须带 `stateSchemaVersion` 和迁移；重演失败记录并告警。
+
+### 18.4 事件类型扩展
+
+内核通用：`MatchCreated`/`MatchStarted`/`MatchCompleted`/`ActionAccepted`/`ActionRejected`/`PhaseChanged`/`ScoreCalculated`；拱猪插件：`CardsDealt`/`LightingDeclared`/`LightingRevealed`/`CardPlayed`/`TrickCompleted`/`RoundCompleted`/`PigHeadDrawn`；未来由各自插件定义。
+
+---
+
+## 19. 部署拓扑与运行监控
+
+### 19.1 MVP 部署拓扑
+
+```text
+MVP Deployment
+├── Platform Backend Process
+│   ├── Game Kernel / Judge Engine / Pig Plugin（编译期注册）
+│   ├── Match Manager（六逻辑模块）
+│   └── Evaluation API
+├── Strategy Runtime Process
+│   ├── MVP-1/2：进程隔离 + 原生接口
+│   └── MVP-3：WASI Sandbox
+├── Training Worker Process
+│   ├── Self-play / Training Tasks
+└── Storage
+    ├── PostgreSQL（业务数据）
+    ├── Redis（按需）
+    └── Object Storage（策略包/归档/训练数据/加密快照）
+```
+
+初期可同机；训练 Worker 必须独立进程 + 资源配额；在线裁判与训练裁判共用代码库但训练走批量接口；后续训练 Worker 移独立节点。
+
+### 19.2 V1/V2 拆分
+
+V1：在线服务与训练 Worker 拆独立节点；真人联网 Gateway 独立。V2：按压力拆 API/Realtime/Room/Match/Tournament/User/Ranking；比赛按 `matchId` 分片。
+
+### 19.3 运行监控与 SLO（暂定，待基准测试校准）
+
+采集：活跃比赛数/每秒动作请求/裁判处理延迟/非法动作比例/回退率/崩溃率/确定性超时率/恢复成功率/AI 决策延迟/Fuel 消耗/内存峰值/训练 Worker 利用率/队列长度/**事件日志写入 P99**/**恢复耗时**/存储增长/配额使用。
+
+**SLO 暂定**：裁判动作处理 P99 ≤ 50 ms（单机）；在线 AI 决策 P99 ≤ 500 ms（不含墙钟保护）；事件日志写入 P99 ≤ 20 ms；恢复耗时 P99 ≤ 2 s（单副）；训练负载不得使在线 P99 恶化超过 20%。验收 PLAT-24。
+
+---
+
+## 20. 分阶段实施
+
+| 阶段 | 核心目标 | 主要工作 | 验收 |
+|---|---|---|---|
+| MVP-1 | 拱猪裁判 + 插件 + 双 AI 本地对局 | 通用模型、Judge Engine、拱猪插件（编译期注册）、策略接口、AI vs AI | 完整对局、合法集合、计分、画头正确 |
+| MVP-2 | 确定性发牌、matchPair、事件日志、事件回放 | 种子 KDF、按局 seedSet、哈希链、回放 | 可重现任意比赛；局对齐 |
+| MVP-3 | 策略沙箱、策略包导入导出、多策略 | WASI、manifest、校验和、本地签名 | 接入第三方策略 |
+| MVP-4 | 训练引擎、自对弈、版本池、版本管理 | 训练调度、轨迹、版本产出、训练 Worker 独立进程 | 训练出更好策略 |
+| MVP-5 | 评估引擎、配对评估、排行榜、策略重演 | `ΔA` 统计、按局对齐、bootstrap、完整历史重演 | 可靠比较策略 |
+| MVP 可选 | 单机人机 | 南家真人接入 | PLAT-33 |
+| V1 | 正式单机 UI + 真人联网 + 云端训练/发布 + 密钥管理/CRL | 房间、WebSocket、重连、托管；训练任务；密钥服务 | PLAT-22 |
+| V2 | 桥牌插件 + 在线多游戏 | 叫牌、定约、明手、计分、重复牌例 | PLAT-21 子项 |
+| V3 | 升级插件 + 多游戏平台 | 叫主、埋底、组合出牌、规则变体 | 复杂动作/规则变体 |
+
+优先级：Game Plugin Specification → Strategy Interface Specification → Training & Evaluation Specification → Strategy Package & Profile Specification → 比赛大厅/真人接入/商业化。**MVP-4 不要拖太晚**。
+
+---
+
+## 21. 配置项
+
+规则基线 `CFG-01~CFG-14` 保持不变（**CFG-11 墙钟保护、CFG-12 连续失败阈值**，本文不重复定义；CFG-17/19 保留但不使用）。本文新增：
+
+| 编号 | 配置 | 默认值 | 说明 |
+|---|---|---|---|
+| `CFG-15` | 策略输入/输出最大字节数 | 1 MiB / 64 KiB | 增量按增量计 |
+| `CFG-16` | 策略确定性预算 | 《运行配置》 | Fuel/指令步数/内存/调用次数 |
+| `CFG-18` | 策略实例内存配额 | 256 MiB | 沙箱限制 |
+| `CFG-20` | 比赛模式 | `TEAM_MATCH` | 三种模式 |
+| `CFG-21` | 跨局记忆 | 允许 | `memoryAcrossRounds` |
+| `CFG-22` | 排名集轮换周期 | 《评估规范》 | 技术只给字段 |
+| `CFG-23` | 默认游戏 | `pig` | MVP 唯一 |
+| `CFG-24` | 默认规则集 | `pig.standard.v1` | 5 局制基线 |
+| `CFG-25` | 策略包允许游戏列表 | `["pig"]` | MVP 白名单 |
+| `CFG-26` | 回退基线 AI 版本（`FALLBACK_BASELINE`） | 固定版本哈希 | 回退统一版本；与默认策略分离 |
+| `CFG-27` | WASI Runtime 版本 | 固定版本 | MVP-3 起 |
+| `CFG-28` | 训练 Worker 资源配额 | 独立 CPU/内存上限 | 与在线隔离 |
+| `CFG-29` | 在线服务资源配额 | 独立 CPU/内存下限 | 保证低延迟 |
+| `CFG-30` | 监控指标采集间隔 | 10 s | 运行监控 |
+| `CFG-31` | 包体积/加载时间上限 | 32 MiB / 2 s | 策略包 |
+| `CFG-32` | `healthCheck`/`snapshot` 输出上限 | 64 KiB | 防隐蔽信道 |
+| `CFG-33` | 每局 seedSet 段长度 | 20 | 对齐 `CFG-02` |
+| `CFG-34` | 快照间隔事件数 N | 100 | 每副结束也快照 |
+| `CFG-35` | 出厂默认策略包 | `builtin.pig.commonsense@1.0.0` | `role=DEFAULT`，可配置、可替换、可恢复出厂 |
+| `CFG-36` | 默认策略 Profile | 出厂默认参数 | 可修改并产生新 revision，不影响回退基线 |
+
+---
+
+## 22. 验收建议（分 MVP/V1/V2，加 MVP 简化判据）
+
+| 编号 | 验收内容 | MVP | MVP 简化判据 | V1 | V2 |
+|---|---|---|---|---|---|
+| PLAT-01 | 策略接口只返回合法集合内动作 | 是 | — | — | — |
+| PLAT-02 | 授权快照不含隐藏信息 | 是 | — | — | — |
+| PLAT-03 | matchPair 按局 seedSet 对齐、prefixLength | 是 | — | — | — |
+| PLAT-04 | 事件回放一致 | 是 | — | — | — |
+| PLAT-05 | 策略冻结 | 是 | — | — | — |
+| PLAT-06 | 训练/评估/排名分离 | 是 | — | — | — |
+| PLAT-07 | 沙箱隔离 | MVP-3 起 | 进程隔离即可 | 是 | — |
+| PLAT-08 | 确定性预算 | 是 | 原生接口预算计量 | — | — |
+| PLAT-09 | 包完整性/签名 | 是 | 只 checksum + 本地签名 | 密钥服务+CRL | — |
+| PLAT-10 | 回退记录 | 是 | — | — | — |
+| PLAT-11 | 亮牌 `∈ lightingOptions` | 是 | — | — | — |
+| PLAT-12 | 策略实例生命周期 | 是 | — | — | — |
+| PLAT-13 | 策略重演（抽检） | 是 | — | — | — |
+| PLAT-14 | 比赛模式调度 | 是 | — | — | — |
+| PLAT-15 | 配对评估 `ΔA` | 是 | — | — | — |
+| PLAT-16 | 种子安全 | 是 | HMAC 域分离 | — | — |
+| PLAT-17 | 信息隔离 | 是 | — | — | — |
+| PLAT-18 | 回退公平/三类故障 | 是 | 单进程简化 | — | — |
+| PLAT-19 | 跨语言协议 | 是 | 共享测试向量文件 | — | — |
+| PLAT-20 | 包签名 | 是 | 本地签名验证 | 密钥+CRL | — |
+| PLAT-21 | 多游戏插件隔离 | 否 | — | 否 | 是 |
+| PLAT-22 | AI/真人统一裁判 | 否 | — | 是 | — |
+| PLAT-23 | 字段级信息授权 | **简化版**：状态字段 PUBLIC/OWNER_ONLY/REFEREE_ONLY + 事件字段级 | — | 完整六级 | — |
+| PLAT-24 | 监控与资源隔离 | 基础 | 采集关键指标，SLO 暂定 | 完整 | — |
+| PLAT-25 | 插件确定性 | 是 | 属性测试+随机状态 | — | — |
+| PLAT-26 | 插件异常隔离 | 是 | 单进程异常捕获 | — | — |
+| PLAT-27 | 同场动作并发/幂等 | 是 | 单进程队列 | — | — |
+| PLAT-28 | 策略状态重演 | 是 | 完整历史重放 | — | — |
+| PLAT-29 | 规范化动作编码 | 是 | 共享测试向量 | — | — |
+| PLAT-30 | 版本兼容 | 是 | 哈希精确+范围判定 | — | — |
+| PLAT-31 | 多副牌数据模型 | 否 | — | 否 | 是 |
+| PLAT-32 | 排名防探测 | 否 | — | 是 | — |
+| PLAT-33 | MVP 可选单机人机 | 可选 | 命令行即可 | — | — |
+| PLAT-34 | 默认策略与回退基线分离、Profile 冻结、卸载/引用计数 | 是 | 声明式默认包 + SQLite 注册表 | — | — |
+| PLAT-35 | 声明式策略包可安装、配置、PK | 是 | MVP-1 起 | — | — |
+
+**测试层次**：单元（接口/状态机/合法集合/计分）、集成（裁判/运行时/训练协同）、对抗（隐藏信息/恶意插件/超时/非法输出/种子攻击/并发重试/排名探测）。
+
+---
+
+## 23. 结论
+
+v1.1 在 v1.0 基础上修复 P0/P1 关键项：
+
+1. **seedSet 按局分配**：第 `k+1` 局（`seedSet[k]`）从 `seedSet[k][0]` 起，解决局边界错位；`MatchScheduler` 只持 `seedSetId`；策略作者只见 `pairId`/`seedSetId`，`actualDealSequenceHash`/`prefixLength_k` 不回报。
+2. **canonicalize 拆分**：无状态纯语法 `canonicalize(action)` + 插件 `validateAction`；策略 SDK 复用；策略侧错误脱敏。
+3. **decisionPoint 格式**：含 `matchId`/`roundIndex`/`boardIndex`/`phase`/`trickIndex?`/`seat`/`purpose`；`secretDecisionKey` 每场独立。
+4. **delta 投递语义**：自上次成功调用以来全部事件；`deltaFromSeq`/`deltaToSeq` 写入 `DecisionRecord`；新实例首次 `FULL`。
+5. **P0-5 核对**：暗亮“已提交数量/牌背”PUBLIC 引 R-22；`TEAM_ONLY` MVP 拒绝非空；`fallbackStatus` 枚举。
+6. **交叉引用修正**：补第 8、12 章；14.5→14.4；恢复位置列。
+7. **MVP 减负**：CRL/密钥管理移 V1；MVP 只 checksum + 本地签名；加 MVP 简化判据列；SLO 标暂定。
+8. **快照加密与计时恢复**：快照服务端加密、仅裁判/审计访问；恢复后重新发起调用并重置墙钟保护，确定性预算不受影响。
+9. **基线 AI 约束**：始终 FULL/无记忆；成本单独记录；版本保留回放。
+10. **事件字段可见性、版本范围语义、搭档/团队区分、删除 actionId、seedSet HMAC 派生、Card decode、PLAT-23 简化定义、PLAT-29 测试向量、隐私 MVP 不收集个人数据**。
+
+v1.1-r1 评审修订补充：
+
+1. **默认策略与回退基线分离**：`FALLBACK_BASELINE` 只负责兜底且不可配置/卸载；`DEFAULT` 是普通可替换策略，可使用声明式包。
+2. **配置与包分层**：`StrategyPackage` 不可变、`StrategyProfile` 追加式 revision、`StrategyBinding` 开赛冻结；`paramsHash` 进入 `VersionBinding`、`DecisionRecord` 与重演校验。
+3. **卸载语义**：`disable`/`uninstall`/`purge` 分级；`RETIRED` 保留回放，`PURGED` 仅在引用计数为 0 时物理删除。
+4. **纯数据策略包**：`engine.kind=declarative`，`strategy.wasm` 不再强制；默认策略由平台可信解释器执行。
+5. **requestId 分配**：由 Runtime/Action Gateway 生成，策略不生成，避免不确定性。
+6. **亮牌回退**：优先空集“不亮”，否则规范编码最小合法项。
+7. **评估引用**：训练/评估请求使用 `StrategyRef`，支持同包不同 Profile 的调参对比。
+
+**下一步**：以本文件为基线，维护《Game Plugin Specification》《Strategy Interface Specification》《Training & Evaluation Specification》与《Strategy Package & Profile Specification》；**在冻结 Training & Evaluation Specification 前，先用伪代码 + 3 局 × 可变副数示例验证 seedSet 按局对齐与 delta 重演一致性**。
+
+---
+
+**技术设计文档 v1.1 结束。**
