@@ -33,7 +33,7 @@ import {
   type StrategySession,
 } from './strategy';
 
-export type ControlMode = 'HUMAN_SOUTH' | 'FOUR_AI';
+export type ControlMode = 'HUMAN_SOUTH' | 'FOUR_AI' | 'MULTI_SEAT';
 export type GamePhase = 'LIGHTING' | 'PLAYING' | 'MATCH_END';
 
 export interface DealRecord {
@@ -102,6 +102,10 @@ export interface NewMatchOptions {
   readonly seed?: string;
   readonly dealLimit?: number;
   readonly strategy?: StrategySession;
+  /** Required for MULTI_SEAT; 1-4 unique human seats. */
+  readonly humanSeats?: readonly Seat[];
+  /** Optional per-seat strategy override. Missing seats use `strategy` or fallback. */
+  readonly strategies?: Readonly<Partial<Record<Seat, StrategySession>>>;
 }
 
 const EMPTY_TEAM_VALUES = (): TeamValues => ({ A: 0, B: 0 });
@@ -114,6 +118,34 @@ function createRandomSeed(): string {
   const bytes = new Uint8Array(32);
   globalThis.crypto.getRandomValues(bytes);
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+function resolveHumanSeats(options: NewMatchOptions): ReadonlySet<Seat> {
+  if (options.mode === 'HUMAN_SOUTH') return new Set<Seat>(['S']);
+  if (options.mode === 'FOUR_AI') return new Set<Seat>();
+  const seats = options.humanSeats ?? [];
+  if (seats.length === 0) {
+    throw new TypeError('MULTI_SEAT requires at least one human seat');
+  }
+  if (new Set(seats).size !== seats.length) {
+    throw new TypeError('humanSeats must not contain duplicates');
+  }
+  return new Set(seats);
+}
+
+function resolveStrategies(
+  options: NewMatchOptions,
+): Readonly<Record<Seat, StrategySession>> {
+  if (options.mode !== 'MULTI_SEAT') {
+    const shared = options.strategy ?? createFallbackStrategySession();
+    return { S: shared, E: shared, N: shared, W: shared };
+  }
+  return Object.fromEntries(
+    SEATS.map((seat) => [
+      seat,
+      options.strategies?.[seat] ?? options.strategy ?? createFallbackStrategySession(),
+    ]),
+  ) as Record<Seat, StrategySession>;
 }
 
 /**
@@ -162,16 +194,21 @@ function serializeRound(
 
 export class MatchController {
   private currentState: InternalGameState;
-  private readonly strategy: StrategySession;
+  private readonly strategies: Readonly<Record<Seat, StrategySession>>;
+  private readonly humanSeats: ReadonlySet<Seat>;
+  private readonly primaryStrategy: StrategySession;
   private lightingState: LightingState;
 
   private constructor(
     state: InternalGameState,
-    strategy: StrategySession,
+    strategies: Readonly<Record<Seat, StrategySession>>,
+    humanSeats: ReadonlySet<Seat>,
     lightingState: LightingState,
   ) {
     this.currentState = state;
-    this.strategy = strategy;
+    this.strategies = strategies;
+    this.humanSeats = humanSeats;
+    this.primaryStrategy = strategies.S;
     this.lightingState = lightingState;
   }
 
@@ -182,20 +219,21 @@ export class MatchController {
     }
     const seed = options.seed ?? createRandomSeed();
     if (!isValidSeed(seed)) throw new TypeError('Match seed must contain 64 hexadecimal characters');
-    const strategy = options.strategy ?? createFallbackStrategySession();
+    const humanSeats = resolveHumanSeats(options);
+    const strategies = resolveStrategies(options);
     const { state, lightingState } = await MatchController.createDealState({
       mode: options.mode,
       dealLimit,
       roundNumber: 1,
       dealNumber: 1,
       seed,
-      strategy,
+      primaryStrategy: strategies.S,
       totalPigHeads: EMPTY_TEAM_VALUES(),
       rounds: [],
       deals: [],
       dealSeeds: [],
     });
-    const controller = new MatchController(state, strategy, lightingState);
+    const controller = new MatchController(state, strategies, humanSeats, lightingState);
     controller.submitAiLighting();
     controller.maybeRevealLighting();
     return controller;
@@ -210,7 +248,7 @@ export class MatchController {
     } = this.currentState;
     return {
       ...publicState,
-      hand: this.currentState.mode === 'HUMAN_SOUTH' ? hands.S : [],
+      hand: this.humanSeats.has('S') ? hands.S : [],
       handCounts: Object.fromEntries(
         SEATS.map((seat) => [
           seat,
@@ -221,52 +259,92 @@ export class MatchController {
   }
 
   get activeStrategy(): StrategySession {
-    return this.strategy;
+    return this.primaryStrategy;
+  }
+
+  get humanSeatList(): readonly Seat[] {
+    return SEATS.filter((seat) => this.humanSeats.has(seat));
+  }
+
+  /**
+   * Server-only snapshot of every seat's hand. Never serialize this directly;
+   * project it through the receiver-specific view builder first.
+   */
+  authoritativeHands(): Readonly<Record<Seat, readonly CardCode[]>> {
+    return {
+      S: [...this.currentState.hands.S],
+      E: [...this.currentState.hands.E],
+      N: [...this.currentState.hands.N],
+      W: [...this.currentState.hands.W],
+    };
+  }
+
+  handFor(seat: Seat): readonly CardCode[] {
+    return [...this.currentState.hands[seat]];
+  }
+
+  strategyFor(seat: Seat): StrategySession {
+    return this.strategies[seat];
   }
 
   submitHumanLighting(cards: readonly CardCode[]): MatchGameState {
+    return this.submitLighting('S', cards);
+  }
+
+  submitLighting(seat: Seat, cards: readonly CardCode[]): MatchGameState {
     this.assertPhase('LIGHTING');
-    if (this.currentState.mode !== 'HUMAN_SOUTH') {
-      throw new Error('Human lighting is unavailable in four-AI mode');
+    if (!this.humanSeats.has(seat)) {
+      throw new Error(`Seat ${seat} is not controlled by a human`);
     }
-    if (this.currentState.lightingStatus.find(({ seat }) => seat === 'S')?.submitted) {
-      throw new Error('South has already submitted lighting');
+    if (this.currentState.lightingStatus.find((entry) => entry.seat === seat)?.submitted) {
+      throw new Error(`Seat ${seat} has already submitted lighting`);
     }
-    this.commitLighting('S', cards);
+    this.commitLighting(seat, cards);
     this.maybeRevealLighting();
     return this.state;
   }
 
   async playHumanCard(card: CardCode): Promise<MatchGameState> {
+    return this.playCard('S', card);
+  }
+
+  async playCard(seat: Seat, card: CardCode): Promise<MatchGameState> {
     this.assertPhase('PLAYING');
-    if (this.currentState.mode !== 'HUMAN_SOUTH' || this.currentState.turnSeat !== 'S') {
-      throw new Error('It is not the human player turn');
+    if (!this.humanSeats.has(seat)) {
+      throw new Error(`Seat ${seat} is not controlled by a human`);
     }
-    await this.commitPlay('S', card, null);
+    if (this.currentState.turnSeat !== seat) {
+      throw new Error(`It is not seat ${seat}'s turn`);
+    }
+    await this.commitPlay(seat, card, null);
     return this.state;
   }
 
   recommendHumanCard(): CardCode | null {
+    return this.recommendCard('S');
+  }
+
+  recommendCard(seat: Seat): CardCode | null {
     const state = this.currentState;
     if (
       state.phase !== 'PLAYING' ||
-      state.mode !== 'HUMAN_SOUTH' ||
-      state.turnSeat !== 'S' ||
+      !this.humanSeats.has(seat) ||
+      state.turnSeat !== seat ||
       state.currentTrick.length >= 4
     ) {
       return null;
     }
 
     const legalCards = getLegalCards(
-      state.hands.S,
+      state.hands[seat],
       state.currentTrick,
       state.litCards.map(({ card }) => card),
       state.firstLedSuitStatus,
     );
     if (legalCards.length === 0) return null;
-    const decision = this.strategy.choosePlay({
-      seat: 'S',
-      hand: state.hands.S,
+    const decision = this.strategies[seat].choosePlay({
+      seat,
+      hand: state.hands[seat],
       legalCards,
       currentTrick: state.currentTrick,
       capturedCards: state.capturedCards,
@@ -281,7 +359,7 @@ export class MatchController {
     if (
       this.currentState.phase !== 'PLAYING' ||
       this.currentState.currentTrick.length === 4 ||
-      (this.currentState.mode !== 'FOUR_AI' && this.currentState.turnSeat === 'S')
+      this.humanSeats.has(this.currentState.turnSeat)
     ) {
       return this.state;
     }
@@ -294,7 +372,7 @@ export class MatchController {
       state.litCards.map(({ card }) => card),
       state.firstLedSuitStatus,
     );
-    const decision = this.strategy.choosePlay({
+    const decision = this.strategies[seat].choosePlay({
       seat,
       hand: state.hands[seat],
       legalCards,
@@ -342,7 +420,7 @@ export class MatchController {
   }
 
   async automateMatch(): Promise<MatchGameState> {
-    if (this.currentState.mode !== 'FOUR_AI') {
+    if (this.humanSeats.size > 0) {
       throw new Error('Automatic full-match mode is only available when all seats are AI');
     }
     while (this.currentState.phase !== 'MATCH_END') {
@@ -371,7 +449,7 @@ export class MatchController {
     readonly dealNumber: number;
     readonly seed: string;
     readonly leaderSeat?: Seat;
-    readonly strategy: StrategySession;
+    readonly primaryStrategy: StrategySession;
     readonly totalPigHeads: TeamValues;
     readonly rounds: readonly RoundRecord[];
     readonly deals: readonly DealRecord[];
@@ -410,9 +488,9 @@ export class MatchController {
       rounds: [...args.rounds],
       deals: [...args.deals],
       dealSeeds: [...args.dealSeeds, args.seed],
-      strategyId: args.strategy.strategyId,
-      strategyVersion: args.strategy.strategyVersion,
-      strategyConfigurationHash: args.strategy.configurationHash,
+      strategyId: args.primaryStrategy.strategyId,
+      strategyVersion: args.primaryStrategy.strategyVersion,
+      strategyConfigurationHash: args.primaryStrategy.configurationHash,
       lightingStatus: getPublicLightingStatus(lightingState),
       lastDecision: null,
       message: `第 ${args.roundNumber} 局 · 第 ${args.dealNumber} 副：提交亮牌`,
@@ -432,10 +510,10 @@ export class MatchController {
   }
 
   private submitAiLighting(): void {
-    const seats = this.currentState.mode === 'FOUR_AI' ? SEATS : SEATS.filter((seat) => seat !== 'S');
+    const seats = SEATS.filter((seat) => !this.humanSeats.has(seat));
     for (const seat of seats) {
       if (this.lightingState.submissions[seat]) continue;
-      const decision = this.strategy.chooseLighting(this.currentState.hands[seat]);
+      const decision = this.strategies[seat].chooseLighting(this.currentState.hands[seat]);
       this.lightingState = submitLighting(this.lightingState, seat, decision.cards);
     }
     const state = this.currentState;
@@ -523,7 +601,7 @@ export class MatchController {
         dealNumber: state.dealNumber + 1,
         seed: await deriveDealSeed(state.dealSeeds[0] as string, state.roundNumber, state.dealNumber + 1),
         leaderSeat: pigOwner,
-        strategy: this.strategy,
+        primaryStrategy: this.primaryStrategy,
         totalPigHeads: state.totalPigHeads,
         rounds: state.rounds,
         deals,
@@ -579,7 +657,7 @@ export class MatchController {
         roundNumber: state.roundNumber + 1,
         dealNumber: 1,
         seed: nextSeed,
-        strategy: this.strategy,
+        primaryStrategy: this.primaryStrategy,
         totalPigHeads,
         rounds,
         deals,
