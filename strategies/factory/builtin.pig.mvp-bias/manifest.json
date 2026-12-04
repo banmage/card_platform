@@ -1,0 +1,37 @@
+{
+  "manifestVersion": "1.1",
+  "packageId": "builtin.pig.mvp-bias",
+  "version": "1.0.0",
+  "packageType": "PLAY_POLICY",
+  "role": "DEFAULT",
+  "trust": "PLATFORM_SIGNED",
+  "engine": {
+    "kind": "declarative",
+    "interpreter": "pig.declarative/1",
+    "policyFile": "policy.json"
+  },
+  "featureCatalog": "pig.features/1",
+  "observationPreference": "FULL",
+  "gameId": "pig",
+  "ruleSetId": "pig.standard.v1",
+  "ruleSetVersion": "1.0.0",
+  "pluginApiVersionRange": ">=1.0.0 <2.0.0",
+  "gameVersionRange": ">=1.0.0 <2.0.0",
+  "strategyApiVersion": "1.0.0",
+  "ruleBaseline": "v1.0",
+  "parametersSchema": "config/params.schema.json",
+  "presets": {
+    "cautious": "config/presets/cautious.json"
+  },
+  "supportedPhases": [
+    "LIGHTING",
+    "PLAYING"
+  ],
+  "dependencies": [],
+  "license": {
+    "type": "platform",
+    "redistribute": false
+  },
+  "trainingDataPolicy": "allow_platform_training",
+  "checksum": "sha256:3dd4bfd4cad7691112b886684fa6a3db906674085dcce9bee2824e7e745e92a2"
+}

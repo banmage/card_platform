@@ -1,0 +1,77 @@
+import { cardRank, cardSuit, type CardCode, type Seat, type Suit } from './cards';
+
+export type FirstLedStatus = Record<Suit, 'NOT_LED' | 'LED'>;
+
+export interface TrickPlay {
+  seat: Seat;
+  card: CardCode;
+}
+
+export function getLegalCards(
+  hand: readonly CardCode[],
+  currentTrick: readonly TrickPlay[],
+  litCards: readonly CardCode[],
+  firstLedSuitStatus: FirstLedStatus,
+): CardCode[] {
+  if (hand.length === 0) {
+    throw new Error('Cannot get legal actions for an empty hand');
+  }
+  if (currentTrick.length > 3) {
+    throw new Error('A trick cannot contain more than three cards before this turn');
+  }
+  if (new Set(hand).size !== hand.length) {
+    throw new Error('Hand contains duplicate cards');
+  }
+
+  for (const card of hand) cardSuit(card);
+  const lit = new Set(litCards);
+
+  if (currentTrick.length === 0) {
+    const unrestricted = hand.filter((card) => {
+      const suit = cardSuit(card);
+      return firstLedSuitStatus[suit] === 'LED' || !lit.has(card);
+    });
+    return unrestricted.length > 0
+      ? unrestricted
+      : hand.filter((card) => lit.has(card));
+  }
+
+  const leadSuit = cardSuit(currentTrick[0].card);
+  const followingSuit = hand.filter((card) => cardSuit(card) === leadSuit);
+  if (followingSuit.length === 0) return [...hand];
+
+  if (firstLedSuitStatus[leadSuit] === 'LED') return followingSuit;
+  const unrestricted = followingSuit.filter((card) => !lit.has(card));
+  return unrestricted.length > 0 ? unrestricted : followingSuit;
+}
+
+export function resolveTrickWinner(trick: readonly TrickPlay[]): Seat {
+  if (trick.length !== 4) {
+    throw new Error(`A complete trick must contain four cards; received ${trick.length}`);
+  }
+  if (new Set(trick.map(({ seat }) => seat)).size !== 4) {
+    throw new Error('A trick must contain exactly one card from each seat');
+  }
+  if (new Set(trick.map(({ card }) => card)).size !== 4) {
+    throw new Error('A trick cannot contain duplicate cards');
+  }
+
+  const leadSuit = cardSuit(trick[0].card);
+  let winner = trick[0];
+  for (const play of trick.slice(1)) {
+    if (
+      cardSuit(play.card) === leadSuit &&
+      cardRank(play.card) > cardRank(winner.card)
+    ) {
+      winner = play;
+    }
+  }
+  return winner.seat;
+}
+
+export const EMPTY_FIRST_LED_STATUS: FirstLedStatus = {
+  '♠': 'NOT_LED',
+  '♥': 'NOT_LED',
+  '♦': 'NOT_LED',
+  '♣': 'NOT_LED',
+};

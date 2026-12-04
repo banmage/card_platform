@@ -1,0 +1,96 @@
+import { describe, expect, it } from 'vitest';
+import { encodeCard, type CardCode, type Seat } from '../src/cards';
+import {
+  EMPTY_FIRST_LED_STATUS,
+  getLegalCards,
+  resolveTrickWinner,
+  type FirstLedStatus,
+  type TrickPlay,
+} from '../src/legality';
+
+const card = (suit: '♠' | '♥' | '♦' | '♣', rank: number) => encodeCard(suit, rank);
+
+describe('getLegalCards', () => {
+  it('filters a lit card from the first lead of its suit', () => {
+    const hand = [card('♠', 12), card('♠', 3), card('♥', 2)];
+    expect(getLegalCards(hand, [], [card('♠', 12)], EMPTY_FIRST_LED_STATUS)).toEqual([
+      card('♠', 3),
+      card('♥', 2),
+    ]);
+  });
+
+  it('allows a lit card as a lead after that suit has already been led', () => {
+    const status: FirstLedStatus = { ...EMPTY_FIRST_LED_STATUS, '♠': 'LED' };
+    const pig = card('♠', 12);
+    expect(getLegalCards([pig], [], [pig], status)).toEqual([pig]);
+  });
+
+  it('uses the lead-suit fallback when every held card of that suit is lit', () => {
+    const pig = card('♠', 12);
+    const trick: TrickPlay[] = [{ seat: 'S', card: card('♠', 2) }];
+    expect(getLegalCards([pig, card('♥', 2)], trick, [pig], EMPTY_FIRST_LED_STATUS)).toEqual([
+      pig,
+    ]);
+  });
+
+  it('requires following suit when possible and permits discards when void', () => {
+    const trick: TrickPlay[] = [{ seat: 'S', card: card('♦', 2) }];
+    expect(
+      getLegalCards(
+        [card('♦', 3), card('♠', 2)],
+        trick,
+        [],
+        EMPTY_FIRST_LED_STATUS,
+      ),
+    ).toEqual([card('♦', 3)]);
+    expect(
+      getLegalCards([card('♠', 2), card('♥', 2)], trick, [], EMPTY_FIRST_LED_STATUS),
+    ).toEqual([card('♠', 2), card('♥', 2)]);
+  });
+
+  it('does not consume first-lead restrictions when a lit card is discarded off-suit', () => {
+    const pig = card('♠', 12);
+    const trick: TrickPlay[] = [{ seat: 'S', card: card('♥', 2) }];
+    expect(getLegalCards([pig], trick, [pig], EMPTY_FIRST_LED_STATUS)).toEqual([pig]);
+  });
+
+  it('rejects malformed hands and impossible trick sizes', () => {
+    expect(() => getLegalCards([], [], [], EMPTY_FIRST_LED_STATUS)).toThrow('empty hand');
+    expect(() =>
+      getLegalCards([card('♠', 2), card('♠', 2)], [], [], EMPTY_FIRST_LED_STATUS),
+    ).toThrow('duplicate');
+    const overfullTrick: TrickPlay[] = [
+      { seat: 'S', card: card('♠', 2) },
+      { seat: 'E', card: card('♠', 3) },
+      { seat: 'N', card: card('♠', 4) },
+      { seat: 'W', card: card('♠', 5) },
+    ];
+    expect(() => getLegalCards([card('♠', 6)], overfullTrick, [], EMPTY_FIRST_LED_STATUS)).toThrow(
+      'more than three',
+    );
+  });
+});
+
+describe('resolveTrickWinner', () => {
+  it('returns the highest card of the led suit, regardless of off-suit rank', () => {
+    const trick: TrickPlay[] = [
+      { seat: 'S', card: card('♦', 10) },
+      { seat: 'E', card: card('♠', 14) },
+      { seat: 'N', card: card('♦', 12) },
+      { seat: 'W', card: card('♦', 11) },
+    ];
+    expect(resolveTrickWinner(trick)).toBe('N');
+  });
+
+  it('rejects incomplete or duplicate-seat tricks', () => {
+    const partial: TrickPlay[] = [{ seat: 'S', card: card('♠', 2) }];
+    expect(() => resolveTrickWinner(partial)).toThrow('four cards');
+    const duplicateSeats: TrickPlay[] = [
+      { seat: 'S', card: card('♠', 2) },
+      { seat: 'S', card: card('♠', 3) },
+      { seat: 'N', card: card('♠', 4) },
+      { seat: 'W', card: card('♠', 5) },
+    ];
+    expect(() => resolveTrickWinner(duplicateSeats)).toThrow('one card from each seat');
+  });
+});

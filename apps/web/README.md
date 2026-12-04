@@ -1,0 +1,35 @@
+# `apps/web`：第一阶段牌桌纵向切片
+
+Vue 3 + Vite + TypeScript 的本地牌桌与策略包面板。规则和策略来自平台包，不复制 `gongzhu_mvp` 的 domain/store。
+
+## 命令
+
+```bash
+npm run dev:web        # http://localhost:5173
+npm run typecheck:web
+npm run build:web
+npm run test --workspace @card-platform/web
+npm run test:e2e:web
+npm run test:e2e:web:update   # 仅在确认视觉变更后更新截图基线
+```
+
+端到端测试使用固定 seed，保证发牌、亮牌阶段和截图可复现。调试本地对局时也可以访问
+`http://localhost:5173/?seed=<64 位十六进制>`，同一种子会得到相同的整盘发牌序列。
+
+截图验收需要系统中文字体（例如 Ubuntu 的 `fonts-wqy-zenhei`）；缺少 CJK 字体时中文会渲染为方框，
+截图基线无法稳定复现。
+
+## 当前能力
+
+- 真人南家 + 三家 AI，或四 AI 自动对局；固定五局。
+- 发牌动画、亮牌、出牌、墩结算、每副详情和盘终结果。
+- 浏览器内内存 `StrategyRegistry`：内置包载入、ZIP 导入/导出、校验、启停、卸载/清理。
+- 创建/导入/导出 Profile，绑定 AI 席，开局冻结。
+- 执行模型显示为 `PARAMETER_ADAPTER`；未支持参数的包不能启用。
+- `prefers-reduced-motion` 下跳过发牌动画并缩短墩展示；推荐箭头可关闭。
+
+## 边界
+
+- 刷新页面会恢复内置包，不伪造服务端权威状态。
+- 浏览器不引入 `node:fs`/`node:path`；Node 持久化在 `@card-platform/strategy-runtime/node`。
+- 视觉/资产来源与许可见 [UI-MIGRATION.md](./UI-MIGRATION.md)。

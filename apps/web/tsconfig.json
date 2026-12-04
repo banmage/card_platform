@@ -1,0 +1,14 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "baseUrl": ".",
+    "paths": {
+      "@card-platform/pig-domain": ["../../packages/pig-domain/src/index.ts"],
+      "@card-platform/pig-strategy": ["../../packages/pig-strategy/src/index.ts"],
+      "@card-platform/strategy-runtime": ["../../packages/strategy-runtime/src/index.ts"]
+    },
+    "types": ["vite/client"]
+  },
+  "include": ["src/**/*.ts", "src/**/*.d.ts", "src/**/*.vue", "vite.config.ts"]
+}

@@ -1,0 +1,85 @@
+import type { CardCode, Seat } from './cards';
+import type { TrickPlay } from './legality';
+
+/**
+ * Headless strategy boundary owned by the game domain.
+ *
+ * The MVP implementation lives in @card-platform/pig-strategy. Keeping the
+ * interface here lets the rule/match layer stay independent from a concrete
+ * strategy engine, so later declarative or remote strategies can be injected
+ * without changing the game kernel.
+ */
+export interface LightingDecision {
+  readonly cards: readonly CardCode[];
+  readonly reasons: readonly string[];
+}
+
+export interface PlayDecisionContext {
+  readonly seat: Seat;
+  readonly hand: readonly CardCode[];
+  readonly legalCards: readonly CardCode[];
+  readonly currentTrick: readonly TrickPlay[];
+  readonly capturedCards: Readonly<Record<Seat, readonly CardCode[]>>;
+  readonly litCards: readonly CardCode[];
+  readonly redDoubled: boolean;
+  readonly signals?: readonly StrategyHint[];
+}
+
+export interface StrategyHint {
+  readonly signalId: string;
+  readonly confidence: number;
+  readonly publicBasis: string;
+  readonly cardBias: Readonly<Partial<Record<CardCode, number>>>;
+}
+
+export interface PlayDecision {
+  readonly card: CardCode;
+  readonly reason: string;
+}
+
+export interface StrategySession {
+  readonly strategyId: string;
+  readonly strategyVersion: string;
+  readonly configurationHash: string;
+  chooseLighting(hand: readonly CardCode[]): LightingDecision;
+  choosePlay(context: PlayDecisionContext): PlayDecision;
+}
+
+export class IllegalStrategyDecisionError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'IllegalStrategyDecisionError';
+  }
+}
+
+export function assertDecisionIsLegal(
+  decision: PlayDecision,
+  legalCards: readonly CardCode[],
+): void {
+  if (!legalCards.includes(decision.card)) {
+    throw new IllegalStrategyDecisionError(
+      `Strategy chose card ${decision.card}, which is not in the legal set`,
+    );
+  }
+}
+
+/**
+ * Safe built-in fallback. It never lights cards and always plays the first
+ * legal card. This mirrors the platform requirement that a fallback baseline
+ * is always available and cannot be removed.
+ */
+export function createFallbackStrategySession(): StrategySession {
+  return Object.freeze({
+    strategyId: 'fallback.baseline',
+    strategyVersion: '1',
+    configurationHash: 'fallback',
+    chooseLighting: (): LightingDecision => ({ cards: [], reasons: ['fallback: no lighting'] }),
+    choosePlay: (context: PlayDecisionContext): PlayDecision => {
+      const [card] = context.legalCards;
+      if (card === undefined) {
+        throw new IllegalStrategyDecisionError('Fallback strategy received an empty legal set');
+      }
+      return { card, reason: 'fallback: first legal card' };
+    },
+  });
+}

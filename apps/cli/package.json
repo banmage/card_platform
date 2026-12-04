@@ -1,0 +1,12 @@
+{
+  "name": "@card-platform/cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./src/main.ts",
+  "dependencies": {
+    "@card-platform/pig-domain": "0.1.0",
+    "@card-platform/pig-strategy": "0.1.0",
+    "@card-platform/strategy-runtime": "0.1.0"
+  }
+}

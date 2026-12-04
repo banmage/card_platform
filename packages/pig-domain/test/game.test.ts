@@ -1,0 +1,129 @@
+import { describe, expect, it } from 'vitest';
+import { HEART_A, PIG, SHEEP, TRANSFORMER } from '../src/cards';
+import { MatchController } from '../src/game';
+import { getLegalCards } from '../src/legality';
+
+const SEED = '000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f';
+
+describe('match controller', () => {
+  it('runs a complete five-round four-AI match using the shared rules engine', async () => {
+    const match = await MatchController.create({
+      mode: 'FOUR_AI',
+      seed: SEED,
+      dealLimit: 1,
+    });
+
+    expect(match.state.phase).toBe('PLAYING');
+    const result = await match.automateMatch();
+
+    expect(result.phase).toBe('MATCH_END');
+    expect(result.rounds).toHaveLength(5);
+    expect(result.deals).toHaveLength(5);
+    expect(result.matchResult).not.toBeNull();
+    expect(result.deals.every(({ score }) => score.players !== undefined)).toBe(true);
+    expect(result.hand).toEqual([]);
+    expect('hands' in result).toBe(false);
+    expect('originalHands' in result).toBe(false);
+    expect('dealSeeds' in result).toBe(false);
+  });
+
+  it('keeps completed deal snapshots for the review dialog', async () => {
+    const match = await MatchController.create({
+      mode: 'FOUR_AI',
+      seed: SEED,
+      dealLimit: 1,
+    });
+
+    const result = await match.automateMatch();
+    const deal = result.deals[0];
+
+    expect(deal.originalHands.S).toHaveLength(13);
+    expect(deal.originalHands.E).toHaveLength(13);
+    expect(deal.originalHands.N).toHaveLength(13);
+    expect(deal.originalHands.W).toHaveLength(13);
+    expect(deal.playedCards).toHaveLength(52);
+    expect(
+      deal.capturedCards.S.length +
+        deal.capturedCards.E.length +
+        deal.capturedCards.N.length +
+        deal.capturedCards.W.length,
+    ).toBe(52);
+    expect(deal.litCards.every(({ seat }) => ['S', 'E', 'N', 'W'].includes(seat))).toBe(true);
+  });
+
+  it('requires a valid human lighting submission before play begins', async () => {
+    const match = await MatchController.create({
+      mode: 'HUMAN_SOUTH',
+      seed: SEED,
+      dealLimit: 1,
+    });
+
+    expect(match.state.phase).toBe('LIGHTING');
+    const unheld = [PIG, SHEEP, TRANSFORMER, HEART_A].find((card) => !match.state.hand.includes(card));
+    if (unheld === undefined) throw new Error('Expected an unheld lightable card');
+    expect(() => match.submitHumanLighting([unheld])).toThrow('does not hold');
+    expect(match.submitHumanLighting([]).phase).toBe('PLAYING');
+  });
+
+  it('uses the legality module for human actions and exposes all legal lead cards', async () => {
+    const match = await MatchController.create({
+      mode: 'HUMAN_SOUTH',
+      seed: SEED,
+      dealLimit: 1,
+    });
+    match.submitHumanLighting([]);
+    const state = match.state;
+
+    if (state.turnSeat === 'S') {
+      const legal = getLegalCards(
+        state.hand,
+        state.currentTrick,
+        state.litCards.map(({ card }) => card),
+        state.firstLedSuitStatus,
+      );
+      await match.playHumanCard(legal[0]);
+      expect(match.state.playedCards).toHaveLength(1);
+    } else {
+      await expect(match.playHumanCard(state.hand[0])).rejects.toThrow('not the human player turn');
+    }
+  });
+
+  it('keeps the complete trick visible until explicitly settled', async () => {
+    const match = await MatchController.create({
+      mode: 'FOUR_AI',
+      seed: SEED,
+      dealLimit: 1,
+    });
+
+    for (let index = 0; index < 4; index += 1) {
+      await match.advanceAi();
+      expect(match.state.currentTrick).toHaveLength(index + 1);
+    }
+
+    expect(match.state.trickNumber).toBe(1);
+    await match.settleCurrentTrick();
+    expect(match.state.currentTrick).toHaveLength(0);
+    expect(match.state.trickNumber).toBe(2);
+  });
+
+  it('recommends a legal card only on the human south turn', async () => {
+    const match = await MatchController.create({
+      mode: 'HUMAN_SOUTH',
+      seed: SEED,
+      dealLimit: 1,
+    });
+    match.submitHumanLighting([]);
+
+    while (match.state.turnSeat !== 'S') await match.advanceAi();
+
+    const legalCards = getLegalCards(
+      match.state.hand,
+      match.state.currentTrick,
+      match.state.litCards.map(({ card }) => card),
+      match.state.firstLedSuitStatus,
+    );
+    expect(legalCards).toContain(match.recommendHumanCard());
+    await match.playHumanCard(legalCards[0]);
+    expect(match.recommendHumanCard()).toBeNull();
+  });
+});

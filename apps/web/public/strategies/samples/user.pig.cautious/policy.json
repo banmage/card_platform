@@ -1,0 +1,136 @@
+{
+  "schema": "pig.declarative-policy/1",
+  "featureCatalog": "pig.features/1",
+  "phases": {
+    "LIGHTING": {
+      "scoreTerms": [
+        {
+          "id": "L.empty",
+          "score": {
+            "feat": "option.isEmpty"
+          },
+          "weight": 100
+        },
+        {
+          "id": "L.sheep",
+          "score": {
+            "feat": "option.containsKeyCard",
+            "args": [
+              {
+                "const": 1
+              }
+            ]
+          },
+          "weight": {
+            "param": "light.sheep"
+          }
+        },
+        {
+          "id": "L.pig",
+          "score": {
+            "feat": "option.containsKeyCard",
+            "args": [
+              {
+                "const": 0
+              }
+            ]
+          },
+          "weight": {
+            "param": "light.pig"
+          }
+        },
+        {
+          "id": "L.transformer",
+          "score": {
+            "feat": "option.containsKeyCard",
+            "args": [
+              {
+                "const": 2
+              }
+            ]
+          },
+          "weight": {
+            "param": "light.transformer"
+          }
+        },
+        {
+          "id": "L.heartA",
+          "score": {
+            "feat": "option.containsKeyCard",
+            "args": [
+              {
+                "const": 3
+              }
+            ]
+          },
+          "weight": {
+            "param": "light.heartA"
+          }
+        }
+      ],
+      "select": {
+        "by": "score",
+        "tie": "emptyFirst"
+      }
+    },
+    "PLAYING": {
+      "scoreTerms": [
+        {
+          "id": "P.partner",
+          "when": {
+            "feat": "trick.isPartnerWinning"
+          },
+          "score": {
+            "feat": "card.penaltyValue"
+          },
+          "weight": {
+            "param": "play.preserveKeyCards"
+          }
+        },
+        {
+          "id": "P.dump",
+          "when": {
+            "op": "not",
+            "args": [
+              {
+                "feat": "trick.isPartnerWinning"
+              }
+            ]
+          },
+          "score": {
+            "op": "neg",
+            "args": [
+              {
+                "feat": "card.penaltyValue"
+              }
+            ]
+          },
+          "weight": {
+            "param": "play.dumpPenalty"
+          }
+        },
+        {
+          "id": "P.leadLow",
+          "when": {
+            "feat": "trick.isLeading"
+          },
+          "score": {
+            "op": "neg",
+            "args": [
+              {
+                "feat": "card.rank"
+              }
+            ]
+          },
+          "weight": {
+            "param": "play.preferLowerRank"
+          }
+        }
+      ],
+      "select": {
+        "by": "score",
+        "tie": "seeded"
+      }
+    }
+  }
+}
