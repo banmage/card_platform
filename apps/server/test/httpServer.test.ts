@@ -2,7 +2,13 @@ import { once } from 'node:events';
 import { describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
 import { PROTOCOL_VERSION, RoomService } from '@card-platform/match-engine';
-import { TicketStore, SessionStore, startMatchServer, type RunningMatchServer } from '../src';
+import {
+  TicketStore,
+  SessionStore,
+  TokenBucketRateLimiter,
+  startMatchServer,
+  type RunningMatchServer,
+} from '../src';
 
 async function nextMessage(socket: WebSocket): Promise<string> {
   const [data] = await once(socket, 'message');
@@ -306,6 +312,38 @@ describe('HTTP and WebSocket host', () => {
       });
       expect(allowed.status).toBe(200);
       expect(allowed.headers.get('access-control-allow-origin')).toBe('https://play.example');
+    } finally {
+      await running.close();
+    }
+  });
+
+  it('rate limits HTTP requests per trusted client address', async () => {
+    const service = new RoomService();
+    const running = await startMatchServer({
+      service,
+      tickets: new TicketStore(),
+      httpRateLimiter: new TokenBucketRateLimiter({ capacity: 1, refillPerSecond: 0 }),
+      trustProxy: true,
+      port: 0,
+      host: '127.0.0.1',
+      tickIntervalMs: 0,
+    });
+    try {
+      const first = await fetch(`${running.url}/healthz`, {
+        headers: { 'X-Forwarded-For': '203.0.113.1' },
+      });
+      expect(first.status).toBe(200);
+
+      const otherClient = await fetch(`${running.url}/healthz`, {
+        headers: { 'X-Forwarded-For': '203.0.113.2' },
+      });
+      expect(otherClient.status).toBe(200);
+
+      const limited = await fetch(`${running.url}/healthz`, {
+        headers: { 'X-Forwarded-For': '203.0.113.1' },
+      });
+      expect(limited.status).toBe(429);
+      expect(await limited.json()).toEqual({ error: 'RATE_LIMITED' });
     } finally {
       await running.close();
     }

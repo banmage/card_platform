@@ -9,6 +9,7 @@ import {
   type ServerTransport,
 } from './gameServer';
 import { ServerError } from './errors';
+import type { TokenBucketRateLimiter } from './rateLimit';
 import type { SessionStore } from './sessions';
 
 export interface TicketIdentity {
@@ -28,6 +29,13 @@ export interface MatchServerOptions extends GameServerOptions {
   readonly issueSession?: IdentityIssuer;
   /** Enables bearer-session exchange for tickets and session rotation. */
   readonly sessions?: SessionStore;
+  /**
+   * Optional HTTP request limiter. Keys are derived from the client address
+   * (or `X-Forwarded-For` when `trustProxy` is enabled).
+   */
+  readonly httpRateLimiter?: TokenBucketRateLimiter;
+  /** Trust the first `X-Forwarded-For` hop for HTTP rate-limit keys. */
+  readonly trustProxy?: boolean;
   readonly tickIntervalMs?: number;
 }
 
@@ -176,6 +184,18 @@ async function handleHttpRequest(
     return;
   }
   applyCors(request, response, options.allowedOrigins);
+
+  if (options.httpRateLimiter) {
+    const key = httpRateLimitKey(request, options.trustProxy === true);
+    if (!options.httpRateLimiter.take(key)) {
+      const retryAfterMs = options.httpRateLimiter.retryAfterMs(key);
+      if (Number.isFinite(retryAfterMs)) {
+        response.setHeader('Retry-After', String(Math.max(1, Math.ceil(retryAfterMs / 1_000))));
+      }
+      writeJson(response, 429, { error: 'RATE_LIMITED' });
+      return;
+    }
+  }
 
   if (request.method === 'OPTIONS') {
     response.writeHead(204);
@@ -326,6 +346,15 @@ function applyCors(
     'Access-Control-Allow-Headers',
     'Content-Type, X-Principal-Id, Authorization',
   );
+}
+
+function httpRateLimitKey(request: IncomingMessage, trustProxy: boolean): string {
+  if (trustProxy) {
+    const forwarded = request.headers['x-forwarded-for'];
+    const first = (Array.isArray(forwarded) ? forwarded[0] : forwarded)?.split(',')[0]?.trim();
+    if (first) return first;
+  }
+  return request.socket.remoteAddress ?? 'unknown';
 }
 
 function bearerToken(request: IncomingMessage): string | null {

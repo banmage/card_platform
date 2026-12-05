@@ -60,6 +60,11 @@ const rateLimiter = new TokenBucketRateLimiter({
   capacity: numberEnv('CARD_PLATFORM_RATE_CAPACITY', 30),
   refillPerSecond: numberEnv('CARD_PLATFORM_RATE_REFILL_PER_SECOND', 10),
 });
+const httpRateLimiter = new TokenBucketRateLimiter({
+  capacity: positiveNumberEnv('CARD_PLATFORM_HTTP_RATE_CAPACITY', 60),
+  refillPerSecond: numberEnv('CARD_PLATFORM_HTTP_RATE_REFILL_PER_SECOND', 5),
+});
+const trustProxy = process.env.CARD_PLATFORM_TRUST_PROXY === '1';
 
 const issueIdentity = devTickets
   ? (request: import('node:http').IncomingMessage): TicketIdentity | null => {
@@ -77,6 +82,8 @@ const running = await startMatchServer({
   tickets,
   sessions,
   rateLimiter,
+  httpRateLimiter,
+  trustProxy,
   port,
   host,
   maxMessageBytes,
