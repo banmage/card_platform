@@ -1,6 +1,7 @@
-import type { Seat } from '@card-platform/pig-domain';
+import type { CardCode, Seat } from '@card-platform/pig-domain';
 import type { StrategyRef } from '@card-platform/strategy-runtime';
 import type { RoomConfig, RoomSnapshot } from './room';
+import type { MatchView } from './view';
 
 /** Wire protocol version for phase 1B. Bump on breaking envelope changes. */
 export const PROTOCOL_VERSION = 1 as const;
@@ -114,8 +115,8 @@ export interface StartMatchPayload {
 }
 
 export type MatchAction =
-  | { readonly kind: 'LIGHTING'; readonly cards: readonly string[] }
-  | { readonly kind: 'PLAY_CARD'; readonly card: string };
+  | { readonly kind: 'LIGHTING'; readonly cards: readonly CardCode[] }
+  | { readonly kind: 'PLAY_CARD'; readonly card: CardCode };
 
 export interface ActionRequestPayload {
   readonly roomId: string;
@@ -190,7 +191,7 @@ export interface MatchViewMessage {
   readonly stateVersion: number;
   readonly eventSeq: number;
   readonly matchId: string;
-  readonly view: Readonly<Record<string, unknown>>;
+  readonly view: MatchView;
 }
 
 export interface ActionAcceptedMessage {
@@ -618,13 +619,23 @@ function parseMatchAction(value: unknown): MatchAction {
     }
     return {
       kind: 'LIGHTING',
-      cards: record.cards.map((card, index) => requireString(card, `action.cards[${index}]`, 8)),
+      cards: record.cards.map((card, index) => parseCardCode(card, `action.cards[${index}]`)),
     };
   }
   if (record.kind === 'PLAY_CARD') {
-    return { kind: 'PLAY_CARD', card: requireString(record.card, 'action.card', 8) };
+    return { kind: 'PLAY_CARD', card: parseCardCode(record.card, 'action.card') };
   }
   failProtocol('INVALID_ACTION', 'action.kind must be LIGHTING or PLAY_CARD');
+}
+
+function parseCardCode(value: unknown, label: string): CardCode {
+  if (typeof value !== 'number' || !Number.isInteger(value)) {
+    failProtocol('INVALID_MESSAGE', `${label} must be an integer card code`);
+  }
+  if (value < 0 || value > 51) {
+    failProtocol('INVALID_ACTION', `${label} must be a card code between 0 and 51`);
+  }
+  return value;
 }
 
 // Re-exported for callers that only import the protocol module.

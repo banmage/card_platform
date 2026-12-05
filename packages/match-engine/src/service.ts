@@ -1,14 +1,22 @@
-import type { Seat } from '@card-platform/pig-domain';
-import { ControlTracker } from './control';
+import {
+  createFallbackStrategySession,
+  type Seat,
+  type StrategySession,
+} from '@card-platform/pig-domain';
+import type { StrategyRef } from '@card-platform/strategy-runtime';
+import type { SeatControlState } from './control';
 import {
   RequestLedger,
   assertExpectedStateVersion,
   assertObserverMessage,
   failProtocol,
   type ClientRequest,
+  type MatchViewMessage,
   type ServerMessage,
 } from './protocol';
 import { RoomController, type RoomConfig, type RoomSnapshot } from './room';
+import { MatchRuntime, type RuntimeSeat } from './runtime';
+import type { MatchView } from './view';
 
 export interface RoomServiceOptions {
   readonly now?: () => number;
@@ -18,11 +26,18 @@ export interface RoomServiceOptions {
     readonly takeoverAiDelayMs?: number;
     readonly reconnectWindowMs?: number;
   };
+  /**
+   * Server-side strategy resolver. The transport/server composes this with the
+   * strategy registry; the room service only needs a per-seat session.
+   */
+  readonly resolveStrategy?: (
+    ref: StrategyRef | undefined,
+  ) => StrategySession | undefined | Promise<StrategySession | undefined>;
 }
 
 interface RoomEntry {
   readonly room: RoomController;
-  control: ControlTracker | null;
+  runtime: MatchRuntime | null;
 }
 
 function defaultRoomId(seq: number): string {
@@ -31,6 +46,12 @@ function defaultRoomId(seq: number): string {
 
 function defaultRoomCode(seq: number): string {
   return `R${seq.toString(36).toUpperCase().padStart(5, '0')}`;
+}
+
+function randomSeed(): string {
+  const bytes = new Uint8Array(32);
+  globalThis.crypto.getRandomValues(bytes);
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
 function snapshotMessage(room: RoomSnapshot): ServerMessage {
@@ -47,12 +68,14 @@ function snapshotMessage(room: RoomSnapshot): ServerMessage {
  *
  * The transport layer owns authentication and framing; this service owns
  * authorization, idempotency, room/control composition and snapshot projection.
- * A future match runtime plugs in for `ActionRequest` without changing the room
- * command surface.
+ * `StartMatch` attaches a `MatchRuntime` and `ActionRequest` is routed through
+ * the authoritative per-seat runtime.
  */
 export class RoomService {
-  private readonly options: Required<Pick<RoomServiceOptions, 'now' | 'generateRoomId' | 'generateRoomCode'>> &
-    Pick<RoomServiceOptions, 'controlConfig'>;
+  private readonly options: Required<
+    Pick<RoomServiceOptions, 'now' | 'generateRoomId' | 'generateRoomCode'>
+  > &
+    Pick<RoomServiceOptions, 'controlConfig' | 'resolveStrategy'>;
   private readonly rooms = new Map<string, RoomEntry>();
   private readonly ledger = new RequestLedger<ServerMessage>();
   private seq = 0;
@@ -63,6 +86,7 @@ export class RoomService {
       generateRoomId: options.generateRoomId ?? defaultRoomId,
       generateRoomCode: options.generateRoomCode ?? defaultRoomCode,
       ...(options.controlConfig ? { controlConfig: options.controlConfig } : {}),
+      ...(options.resolveStrategy ? { resolveStrategy: options.resolveStrategy } : {}),
     };
   }
 
@@ -74,20 +98,34 @@ export class RoomService {
     return this.requireEntry(roomId).room.snapshot;
   }
 
-  control(roomId: string): readonly ReturnType<ControlTracker['stateOf']>[] | null {
-    return this.rooms.get(roomId)?.control?.snapshot ?? null;
+  control(roomId: string): readonly SeatControlState[] | null {
+    return this.rooms.get(roomId)?.runtime?.controlSnapshot ?? null;
+  }
+
+  matchRuntime(roomId: string): MatchRuntime | null {
+    return this.rooms.get(roomId)?.runtime ?? null;
+  }
+
+  /**
+   * Project the active match for a room member. A seated principal gets its own
+   * hand; everyone else gets the observer view without hidden information.
+   */
+  matchView(roomId: string, principalId: string): MatchViewMessage {
+    const entry = this.requireEntry(roomId);
+    this.requireMember(entry, principalId);
+    return this.matchViewMessage(entry, principalId);
   }
 
   /**
    * Handle one authenticated command. Repeated `requestId` values in the same
    * scope return the original response and do not re-apply the mutation.
    */
-  handle(principalId: string, request: ClientRequest): ServerMessage {
+  async handle(principalId: string, request: ClientRequest): Promise<ServerMessage> {
     if (!principalId.trim()) failProtocol('FORBIDDEN', 'An authenticated principal is required');
     const scope = this.scopeFor(principalId, request);
     const cached = this.ledger.get(scope, request.requestId);
     if (cached) return cached.result;
-    const result = this.dispatch(principalId, request);
+    const result = await this.dispatch(principalId, request);
     this.ledger.record(scope, request.requestId, result, this.options.now());
     return result;
   }
@@ -100,7 +138,9 @@ export class RoomService {
     const roomId = entry.room.snapshot.roomId;
     const seat = this.seatOf(entry.room.snapshot, principalId);
     entry.room.markDisconnected(principalId, { now });
-    if (entry.control && seat) entry.control.markDisconnected(seat, now);
+    if (entry.runtime && seat && entry.runtime.seatForPrincipal(principalId)) {
+      entry.runtime.markDisconnected(principalId, now);
+    }
     return snapshotMessage(this.rooms.get(roomId)!.room.snapshot);
   }
 
@@ -109,11 +149,11 @@ export class RoomService {
     const entry = this.requireEntry(roomId);
     const now = this.options.now();
     entry.room.tick({ now });
-    if (entry.control) entry.control.tick(now);
+    entry.runtime?.tick(now);
     return snapshotMessage(entry.room.snapshot);
   }
 
-  private dispatch(principalId: string, request: ClientRequest): ServerMessage {
+  private async dispatch(principalId: string, request: ClientRequest): Promise<ServerMessage> {
     if (request.type === 'CreateRoom') {
       return this.createRoom(principalId, request.payload);
     }
@@ -145,57 +185,78 @@ export class RoomService {
       case 'SetReady':
         return snapshotMessage(entry.room.setReady(principalId, request.payload.ready, { now }));
       case 'StartMatch': {
+        const seed = request.payload.seed ?? randomSeed();
         const room = entry.room.startMatch(principalId, {
           ...(request.payload.force !== undefined ? { force: request.payload.force } : {}),
           ...(request.payload.confirmed !== undefined
             ? { confirmed: request.payload.confirmed }
             : {}),
-          ...(request.payload.seed !== undefined ? { seed: request.payload.seed } : {}),
+          seed,
           now,
         });
-        const frozen = room.frozenSeats ?? [];
-        entry.control = ControlTracker.create(
-          frozen.map((seat) => ({
-            seat: seat.seat,
-            kind: seat.kind,
-            principalId: seat.principalId,
-          })),
-          this.options.controlConfig,
-        );
+        entry.runtime = await this.createRuntime(room, seed);
         return snapshotMessage(room);
       }
       case 'LeaveRoom': {
         const seat = this.seatOf(entry.room.snapshot, principalId);
         const room = entry.room.leave(principalId, { now });
-        if (entry.control && seat) entry.control.leave(seat, now);
+        if (entry.runtime && seat) entry.runtime.leave(principalId, now);
         return snapshotMessage(room);
       }
       case 'Reconnect': {
         const room = entry.room.markConnected(principalId, { now });
         const seat = this.seatOf(room, principalId);
-        if (entry.control && seat) entry.control.markConnected(seat, now);
+        if (entry.runtime && seat && entry.runtime.seatForPrincipal(principalId)) {
+          entry.runtime.markConnected(principalId, now);
+        }
         return snapshotMessage(entry.room.snapshot);
       }
       case 'Heartbeat':
         return snapshotMessage(entry.room.snapshot);
       case 'RequestFull':
         return snapshotMessage(entry.room.snapshot);
-      case 'AdvanceMatch':
+      case 'AdvanceMatch': {
         entry.room.snapshot.ownerId === principalId
           ? undefined
           : failProtocol('FORBIDDEN', 'Only the room owner can advance the match');
-        return snapshotMessage(entry.room.snapshot);
+        const advancing = this.requireRunningRuntime(entry);
+        await advancing.advanceToHuman(400, now);
+        return this.matchViewMessage(entry, principalId);
+      }
       case 'FinishMatch':
         return snapshotMessage(
           entry.room.finishMatch(principalId, request.payload.result ?? {}, { now }),
         );
       case 'ReturnToLobby': {
         const room = entry.room.returnToLobby(principalId, { now });
-        entry.control = null;
+        entry.runtime = null;
         return snapshotMessage(room);
       }
-      case 'ActionRequest':
-        failProtocol('INVALID_ACTION', 'No match runtime is attached to this room');
+      case 'ActionRequest': {
+        const runtime = this.requireRunningRuntime(entry);
+        const { matchId, seat, action } = request.payload;
+        if (matchId !== runtime.matchId) {
+          failProtocol('INVALID_ACTION', 'matchId does not match the active match');
+        }
+        const ownedSeat = runtime.seatForPrincipal(principalId);
+        if (!ownedSeat) {
+          failProtocol('FORBIDDEN', 'Principal does not own a seat in this match');
+        }
+        if (ownedSeat !== seat) {
+          failProtocol('FORBIDDEN', 'Action seat does not match the authenticated principal');
+        }
+        if (action.kind === 'LIGHTING') {
+          runtime.submitLighting(principalId, action.cards, now);
+        } else {
+          await runtime.playCard(principalId, action.card, now);
+        }
+        // Drive server-controlled seats until the next connected human decision
+        // point so one client action produces a complete, projectable state.
+        if (entry.room.snapshot.phase === 'PLAYING') {
+          await runtime.advanceToHuman(400, now);
+        }
+        return this.matchViewMessage(entry, principalId);
+      }
     }
   }
 
@@ -219,8 +280,64 @@ export class RoomService {
       } satisfies RoomConfig,
       now: this.options.now(),
     });
-    this.rooms.set(roomId, { room, control: null });
+    this.rooms.set(roomId, { room, runtime: null });
     return snapshotMessage(room.snapshot);
+  }
+
+  private async createRuntime(room: RoomSnapshot, seed: string): Promise<MatchRuntime> {
+    const frozen = room.frozenSeats;
+    if (!frozen) failProtocol('INVALID_ACTION', 'Room did not freeze seats for the match');
+    const seats: RuntimeSeat[] = [];
+    for (const seat of frozen) {
+      const binding = seat.kind === 'HUMAN' ? seat.fallbackAiBinding : seat.aiBinding;
+      seats.push({
+        seat: seat.seat,
+        kind: seat.kind,
+        principalId: seat.principalId,
+        strategy: await this.resolveStrategy(binding),
+      });
+    }
+    return MatchRuntime.create({
+      matchId: room.matchId ?? `match-${room.stateVersion}`,
+      seats,
+      seed,
+      ...(this.options.controlConfig ? { controlConfig: this.options.controlConfig } : {}),
+      now: this.options.now,
+    });
+  }
+
+  private async resolveStrategy(ref: StrategyRef | undefined): Promise<StrategySession> {
+    const resolver = this.options.resolveStrategy;
+    if (resolver) {
+      const resolved = await resolver(ref);
+      if (resolved) return resolved;
+    }
+    return createFallbackStrategySession();
+  }
+
+  private matchViewMessage(entry: RoomEntry, principalId: string): MatchViewMessage {
+    const runtime = entry.runtime;
+    if (!runtime) failProtocol('INVALID_ACTION', 'No match runtime is attached to this room');
+    const seat = runtime.seatForPrincipal(principalId);
+    const view: MatchView = seat ? runtime.viewForSeat(seat) : runtime.viewForObserver();
+    return {
+      type: 'MatchView',
+      stateVersion: entry.room.snapshot.stateVersion,
+      eventSeq: entry.room.snapshot.eventSeq,
+      matchId: runtime.matchId,
+      view,
+    };
+  }
+
+  private requireRunningRuntime(entry: RoomEntry): MatchRuntime {
+    const runtime = entry.runtime;
+    if (!runtime) {
+      failProtocol('INVALID_ACTION', 'No match runtime is attached to this room');
+    }
+    if (entry.room.snapshot.phase !== 'PLAYING') {
+      failProtocol('INVALID_ACTION', 'The match is not running');
+    }
+    return runtime;
   }
 
   private scopeFor(principalId: string, request: ClientRequest): string {
@@ -240,6 +357,13 @@ export class RoomService {
     const entry = this.rooms.get(roomId);
     if (!entry) failProtocol('INVALID_MESSAGE', `Room ${roomId} does not exist`);
     return entry;
+  }
+
+  private requireMember(entry: RoomEntry, principalId: string): void {
+    const member = entry.room.snapshot.members.find(
+      (candidate) => candidate.principalId === principalId,
+    );
+    if (!member) failProtocol('FORBIDDEN', 'Principal is not a member of this room');
   }
 
   private findEntryByMember(principalId: string): RoomEntry | undefined {

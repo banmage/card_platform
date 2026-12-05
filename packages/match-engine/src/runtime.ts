@@ -163,6 +163,11 @@ export class MatchRuntime {
     return this.control.markConnected(seat, now);
   }
 
+  leave(principalId: string, now = this.now()): SeatControlState {
+    const seat = this.requireHumanSeat(principalId);
+    return this.control.leave(seat, now);
+  }
+
   tick(now = this.now()): readonly SeatControlState[] {
     return this.control.tick(now);
   }

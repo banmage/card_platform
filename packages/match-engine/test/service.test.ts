@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { getLegalCards } from '@card-platform/pig-domain';
 import {
   ControlError,
   PROTOCOL_VERSION,
@@ -10,6 +11,8 @@ import {
 } from '../src';
 
 const SEED = '0'.repeat(63) + '1';
+
+type HandleResult = Awaited<ReturnType<RoomService['handle']>>;
 
 function request(
   type: ClientRequest['type'],
@@ -37,34 +40,68 @@ function expectProtocolError(fn: () => unknown, code: ProtocolErrorCode): void {
   throw new Error(`Expected ProtocolError ${code}`);
 }
 
-function snapshotOf(message: ReturnType<RoomService['handle']>) {
+async function expectProtocolErrorAsync(
+  fn: () => Promise<unknown>,
+  code: ProtocolErrorCode,
+): Promise<void> {
+  try {
+    await fn();
+  } catch (error) {
+    expect(error).toBeInstanceOf(ProtocolError);
+    expect((error as ProtocolError).code).toBe(code);
+    return;
+  }
+  throw new Error(`Expected ProtocolError ${code}`);
+}
+
+function snapshotOf(message: HandleResult) {
   if (message.type !== 'RoomSnapshot') throw new Error(`Expected RoomSnapshot, got ${message.type}`);
   return message.room;
 }
 
-function createStartedRoom(service: RoomService) {
+function matchViewOf(message: HandleResult) {
+  if (message.type !== 'MatchView') throw new Error(`Expected MatchView, got ${message.type}`);
+  return message.view;
+}
+
+async function createStartedRoom(service: RoomService) {
   const created = snapshotOf(
-    service.handle('p1', request('CreateRoom', { roomCode: 'ABC123', displayName: 'Owner' }, 'create-1')),
+    await service.handle(
+      'p1',
+      request('CreateRoom', { roomCode: 'ABC123', displayName: 'Owner' }, 'create-1'),
+    ),
   );
   const roomId = created.roomId;
-  service.handle('p2', request('JoinRoom', { roomId, displayName: 'Player 2' }, 'join-p2'));
-  service.handle('p2', request('TakeSeat', { roomId, seat: 'E' }, 'seat-p2'));
-  service.handle('p1', request('SetReady', { roomId, ready: true }, 'ready-p1'));
-  service.handle('p2', request('SetReady', { roomId, ready: true }, 'ready-p2'));
+  await service.handle('p2', request('JoinRoom', { roomId, displayName: 'Player 2' }, 'join-p2'));
+  await service.handle('p2', request('TakeSeat', { roomId, seat: 'E' }, 'seat-p2'));
+  await service.handle('p1', request('SetReady', { roomId, ready: true }, 'ready-p1'));
+  await service.handle('p2', request('SetReady', { roomId, ready: true }, 'ready-p2'));
   const started = snapshotOf(
-    service.handle(
-      'p1',
-      request('StartMatch', { roomId, seed: SEED }, 'start-1'),
-    ),
+    await service.handle('p1', request('StartMatch', { roomId, seed: SEED }, 'start-1')),
   );
   return { roomId, started };
 }
 
+function actionRequest(
+  roomId: string,
+  matchId: string,
+  seat: 'S' | 'E' | 'N' | 'W',
+  decisionPoint: string,
+  action: Record<string, unknown>,
+  requestId: string,
+): ClientRequest {
+  return request(
+    'ActionRequest',
+    { roomId, matchId, seat, decisionPoint, action },
+    requestId,
+  );
+}
+
 describe('RoomService lobby commands', () => {
-  it('runs create, join, seat, ready and start through the protocol surface', () => {
+  it('runs create, join, seat, ready and start through the protocol surface', async () => {
     let clock = 1_000;
     const service = new RoomService({ now: () => clock });
-    const { roomId, started } = createStartedRoom(service);
+    const { roomId, started } = await createStartedRoom(service);
 
     expect(roomId).toBe('room-1');
     expect(started.phase).toBe('PLAYING');
@@ -80,52 +117,107 @@ describe('RoomService lobby commands', () => {
       expect.objectContaining({ seat: 'N', kind: 'AI' }),
       expect.objectContaining({ seat: 'W', kind: 'AI' }),
     ]);
+    expect(service.matchRuntime(roomId)?.matchId).toBe(started.matchId);
   });
 
-  it('returns the cached response for a repeated request id without re-applying it', () => {
+  it('resolves seat strategy bindings through the configured server resolver', async () => {
+    const fallback = { packageId: 'fallback', version: '1.0.0' };
+    const northAi = { packageId: 'north-ai', version: '1.0.0' };
+    const defaultAi = { packageId: 'default-ai', version: '1.0.0' };
+    const seen: unknown[] = [];
+    const service = new RoomService({
+      now: () => 1_000,
+      resolveStrategy: (ref) => {
+        seen.push(ref);
+        return undefined;
+      },
+    });
+
+    const created = snapshotOf(
+      await service.handle(
+        'p1',
+        request(
+          'CreateRoom',
+          { roomCode: 'ABC123', displayName: 'Owner', config: { defaultAiBinding: defaultAi } },
+          'create-resolve',
+        ),
+      ),
+    );
+    const roomId = created.roomId;
+    await service.handle(
+      'p1',
+      request('ConfigureSeat', { roomId, seat: 'S', fallbackAiBinding: fallback }, 'seat-s'),
+    );
+    await service.handle(
+      'p1',
+      request('ConfigureSeat', { roomId, seat: 'N', kind: 'AI', aiBinding: northAi }, 'seat-n'),
+    );
+    await service.handle('p2', request('JoinRoom', { roomId, displayName: 'Player 2' }, 'join-p2'));
+    await service.handle('p2', request('TakeSeat', { roomId, seat: 'E' }, 'take-p2'));
+    await service.handle('p1', request('SetReady', { roomId, ready: true }, 'ready-p1'));
+    await service.handle('p2', request('SetReady', { roomId, ready: true }, 'ready-p2'));
+    const started = snapshotOf(
+      await service.handle('p1', request('StartMatch', { roomId, seed: SEED }, 'start-resolve')),
+    );
+
+    expect(started.phase).toBe('PLAYING');
+    expect(seen).toEqual([fallback, undefined, northAi, defaultAi]);
+    expect(service.matchRuntime(roomId)?.humanSeats).toEqual(['S', 'E']);
+  });
+
+  it('returns the cached response for a repeated request id without re-applying it', async () => {
     let clock = 1_000;
     const service = new RoomService({ now: () => clock });
     const created = snapshotOf(
-      service.handle('p1', request('CreateRoom', { roomCode: 'ABC123', displayName: 'Owner' }, 'create-1')),
+      await service.handle(
+        'p1',
+        request('CreateRoom', { roomCode: 'ABC123', displayName: 'Owner' }, 'create-1'),
+      ),
     );
     const roomId = created.roomId;
-    service.handle('p2', request('JoinRoom', { roomId, displayName: 'Player 2' }, 'join-p2'));
-    service.handle('p2', request('TakeSeat', { roomId, seat: 'E' }, 'seat-p2'));
-    service.handle('p1', request('SetReady', { roomId, ready: true }, 'ready-p1'));
-    service.handle('p2', request('SetReady', { roomId, ready: true }, 'ready-p2'));
+    await service.handle('p2', request('JoinRoom', { roomId, displayName: 'Player 2' }, 'join-p2'));
+    await service.handle('p2', request('TakeSeat', { roomId, seat: 'E' }, 'seat-p2'));
+    await service.handle('p1', request('SetReady', { roomId, ready: true }, 'ready-p1'));
+    await service.handle('p2', request('SetReady', { roomId, ready: true }, 'ready-p2'));
 
     const first = snapshotOf(
-      service.handle('p1', request('StartMatch', { roomId, seed: SEED }, 'start-1')),
+      await service.handle('p1', request('StartMatch', { roomId, seed: SEED }, 'start-1')),
     );
     const eventCount = first.eventSeq;
     const second = snapshotOf(
-      service.handle('p1', request('StartMatch', { roomId, seed: SEED }, 'start-1')),
+      await service.handle('p1', request('StartMatch', { roomId, seed: SEED }, 'start-1')),
     );
     expect(second).toEqual(first);
     expect(service.room(roomId).eventSeq).toBe(eventCount);
   });
 
-  it('scopes idempotency per principal so equal request ids do not collide', () => {
+  it('scopes idempotency per principal so equal request ids do not collide', async () => {
     const service = new RoomService({ now: () => 1_000 });
     const created = snapshotOf(
-      service.handle('p1', request('CreateRoom', { roomCode: 'ABC123', displayName: 'Owner' }, 'create-1')),
+      await service.handle(
+        'p1',
+        request('CreateRoom', { roomCode: 'ABC123', displayName: 'Owner' }, 'create-1'),
+      ),
     );
     const roomId = created.roomId;
-    service.handle('p2', request('JoinRoom', { roomId, displayName: 'Player 2' }, 'join-1'));
-    service.handle('p3', request('JoinRoom', { roomId, displayName: 'Player 3' }, 'join-1'));
+    await service.handle('p2', request('JoinRoom', { roomId, displayName: 'Player 2' }, 'join-1'));
+    await service.handle('p3', request('JoinRoom', { roomId, displayName: 'Player 3' }, 'join-1'));
 
     const members = service.room(roomId).members.map((member) => member.principalId);
     expect(members).toEqual(expect.arrayContaining(['p1', 'p2', 'p3']));
   });
 
-  it('rejects stale expected state versions and non-owner start', () => {
+  it('rejects stale expected state versions and non-owner start', async () => {
     let clock = 1_000;
     const service = new RoomService({ now: () => clock });
     const created = snapshotOf(
-      service.handle('p1', request('CreateRoom', { roomCode: 'ABC123', displayName: 'Owner' }, 'create-1')),
+      await service.handle(
+        'p1',
+        request('CreateRoom', { roomCode: 'ABC123', displayName: 'Owner' }, 'create-1'),
+      ),
     );
     const roomId = created.roomId;
-    expectProtocolError(
+    await expectProtocolErrorAsync(
       () =>
         service.handle(
           'p1',
@@ -133,40 +225,40 @@ describe('RoomService lobby commands', () => {
         ),
       'STALE_STATE',
     );
-    service.handle('p2', request('JoinRoom', { roomId, displayName: 'Player 2' }, 'join-p2'));
-    expect(() =>
+    await service.handle('p2', request('JoinRoom', { roomId, displayName: 'Player 2' }, 'join-p2'));
+    await expect(
       service.handle('p2', request('StartMatch', { roomId }, 'start-p2')),
-    ).toThrow(RoomError);
+    ).rejects.toThrow(RoomError);
   });
 
-  it('rejects observer mutations after the match starts', () => {
+  it('rejects observer mutations after the match starts', async () => {
     let clock = 1_000;
     const service = new RoomService({ now: () => clock });
-    const { roomId } = createStartedRoom(service);
+    const { roomId } = await createStartedRoom(service);
 
-    service.handle('o1', request('JoinRoom', { roomId, displayName: 'Observer' }, 'join-o1'));
+    await service.handle('o1', request('JoinRoom', { roomId, displayName: 'Observer' }, 'join-o1'));
     const observer = service.room(roomId).members.find((member) => member.principalId === 'o1');
     expect(observer?.role).toBe('OBSERVER');
 
-    expectProtocolError(
+    await expectProtocolErrorAsync(
       () => service.handle('o1', request('SetReady', { roomId, ready: true }, 'ready-o1')),
       'SPECTATOR_NOT_ALLOWED',
     );
-    expectProtocolError(
+    await expectProtocolErrorAsync(
       () => service.handle('o1', request('TakeSeat', { roomId, seat: 'N' }, 'seat-o1')),
       'SPECTATOR_NOT_ALLOWED',
     );
-    expect(() =>
+    await expect(
       service.handle('o1', request('Heartbeat', { roomId }, 'heartbeat-o1')),
-    ).not.toThrow();
+    ).resolves.toMatchObject({ type: 'RoomSnapshot' });
   });
 });
 
 describe('RoomService control and lifecycle', () => {
-  it('composes disconnect, AI takeover and reconnect through the service', () => {
+  it('composes disconnect, AI takeover and reconnect through the service', async () => {
     let clock = 1_000;
     const service = new RoomService({ now: () => clock });
-    const { roomId } = createStartedRoom(service);
+    const { roomId } = await createStartedRoom(service);
 
     clock = 5_000;
     service.disconnect('p2');
@@ -183,17 +275,17 @@ describe('RoomService control and lifecycle', () => {
     expect(service.control(roomId)?.find((seat) => seat.seat === 'E')?.kind).toBe('HOSTED_AI');
 
     clock = 9_000;
-    service.handle('p2', request('Reconnect', { roomId }, 'reconnect-p2'));
+    await service.handle('p2', request('Reconnect', { roomId }, 'reconnect-p2'));
     expect(service.control(roomId)?.find((seat) => seat.seat === 'E')).toMatchObject({
       kind: 'HUMAN',
       connected: true,
     });
   });
 
-  it('rejects reconnect after the window expires and keeps the seat on permanent AI', () => {
+  it('rejects reconnect after the window expires and keeps the seat on permanent AI', async () => {
     let clock = 1_000;
     const service = new RoomService({ now: () => clock });
-    const { roomId } = createStartedRoom(service);
+    const { roomId } = await createStartedRoom(service);
 
     clock = 5_000;
     service.disconnect('p2');
@@ -202,7 +294,7 @@ describe('RoomService control and lifecycle', () => {
     expect(service.control(roomId)?.find((seat) => seat.seat === 'E')?.kind).toBe('PERMANENT_AI');
 
     try {
-      service.handle('p2', request('Reconnect', { roomId }, 'reconnect-p2'));
+      await service.handle('p2', request('Reconnect', { roomId }, 'reconnect-p2'));
       throw new Error('Expected reconnect to be rejected');
     } catch (error) {
       expect(error).toBeInstanceOf(ControlError);
@@ -210,47 +302,128 @@ describe('RoomService control and lifecycle', () => {
     }
   });
 
-  it('finishes a match and returns to the lobby with control state cleared', () => {
+  it('finishes a match and returns to the lobby with control state cleared', async () => {
     let clock = 1_000;
     const service = new RoomService({ now: () => clock });
-    const { roomId } = createStartedRoom(service);
+    const { roomId } = await createStartedRoom(service);
 
     const ended = snapshotOf(
-      service.handle('p1', request('FinishMatch', { roomId, result: { winner: 'A' } }, 'finish-1')),
+      await service.handle(
+        'p1',
+        request('FinishMatch', { roomId, result: { winner: 'A' } }, 'finish-1'),
+      ),
     );
     expect(ended.phase).toBe('ENDED');
 
     const lobby = snapshotOf(
-      service.handle('p1', request('ReturnToLobby', { roomId }, 'return-1')),
+      await service.handle('p1', request('ReturnToLobby', { roomId }, 'return-1')),
     );
     expect(lobby.phase).toBe('LOBBY');
     expect(lobby.frozenSeats).toBeNull();
     expect(service.control(roomId)).toBeNull();
+    expect(service.matchRuntime(roomId)).toBeNull();
   });
 
-  it('rejects unsupported match actions until a match runtime is attached', () => {
+  it('attaches a runtime and routes lighting and card actions per seat', async () => {
     let clock = 1_000;
     const service = new RoomService({ now: () => clock });
-    const { roomId } = createStartedRoom(service);
+    const { roomId, started } = await createStartedRoom(service);
+    const matchId = started.matchId;
+    if (matchId === null) throw new Error('Expected a match id');
 
-    expectProtocolError(
+    const south = service.matchView(roomId, 'p1').view;
+    const east = service.matchView(roomId, 'p2').view;
+    expect(south.hand).toHaveLength(13);
+    expect(east.hand).toHaveLength(13);
+    expect(south.hand).not.toEqual(east.hand);
+    expect(service.matchRuntime(roomId)?.humanSeats).toEqual(['S', 'E']);
+
+    const southLighting = matchViewOf(
+      await service.handle(
+        'p1',
+        actionRequest(roomId, matchId, 'S', 'light-s', { kind: 'LIGHTING', cards: [] }, 'light-s'),
+      ),
+    );
+    expect(southLighting.phase).toBe('LIGHTING');
+
+    const eastLighting = matchViewOf(
+      await service.handle(
+        'p2',
+        actionRequest(roomId, matchId, 'E', 'light-e', { kind: 'LIGHTING', cards: [] }, 'light-e'),
+      ),
+    );
+    expect(eastLighting.phase).toBe('PLAYING');
+    expect(['S', 'E']).toContain(eastLighting.turnSeat);
+
+    const turnSeat = eastLighting.turnSeat;
+    const turnPrincipal = turnSeat === 'S' ? 'p1' : 'p2';
+    const turnView = service.matchView(roomId, turnPrincipal).view;
+    if (turnView.hand === null) throw new Error('Seat view must include a hand');
+    const legal = getLegalCards(
+      turnView.hand,
+      turnView.currentTrick,
+      turnView.litCards.map(({ card }) => card),
+      turnView.firstLedSuitStatus,
+    );
+    expect(legal.length).toBeGreaterThan(0);
+
+    const played = matchViewOf(
+      await service.handle(
+        turnPrincipal,
+        actionRequest(
+          roomId,
+          matchId,
+          turnSeat,
+          'play-1',
+          { kind: 'PLAY_CARD', card: legal[0] },
+          'play-1',
+        ),
+      ),
+    );
+    expect(played.phase).toBe('PLAYING');
+    expect(played.playedCards.length).toBeGreaterThanOrEqual(1);
+    expect(played.turnSeat === 'S' || played.turnSeat === 'E').toBe(true);
+  });
+
+  it('rejects wrong-seat and observer actions through the runtime', async () => {
+    let clock = 1_000;
+    const service = new RoomService({ now: () => clock });
+    const { roomId, started } = await createStartedRoom(service);
+    const matchId = started.matchId;
+    if (matchId === null) throw new Error('Expected a match id');
+
+    await expectProtocolErrorAsync(
       () =>
         service.handle(
           'p1',
-          request(
-            'ActionRequest',
-            {
-              roomId,
-              matchId: 'match-1',
-              seat: 'S',
-              decisionPoint: 'd-1',
-              action: { kind: 'PLAY_CARD', card: '♠3' },
-            },
-            'action-1',
-          ),
+          actionRequest(roomId, matchId, 'E', 'wrong-seat', { kind: 'LIGHTING', cards: [] }, 'wrong-seat'),
         ),
-      'INVALID_ACTION',
+      'FORBIDDEN',
     );
+
+    await service.handle('o1', request('JoinRoom', { roomId, displayName: 'Observer' }, 'join-o1'));
+    expect(service.matchView(roomId, 'o1').view.hand).toBeNull();
+    await expectProtocolErrorAsync(
+      () =>
+        service.handle(
+          'o1',
+          actionRequest(roomId, matchId, 'S', 'obs-action', { kind: 'LIGHTING', cards: [] }, 'obs-action'),
+        ),
+      'SPECTATOR_NOT_ALLOWED',
+    );
+  });
+
+  it('advances the match for the owner and rejects non-owner advancement', async () => {
+    let clock = 1_000;
+    const service = new RoomService({ now: () => clock });
+    const { roomId } = await createStartedRoom(service);
+
+    await expectProtocolErrorAsync(
+      () => service.handle('p2', request('AdvanceMatch', { roomId }, 'advance-p2')),
+      'FORBIDDEN',
+    );
+    const advanced = await service.handle('p1', request('AdvanceMatch', { roomId }, 'advance-p1'));
+    expect(advanced.type).toBe('MatchView');
   });
 
   it('rejects disconnect notifications from principals outside any room', () => {

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { encodeCard } from '@card-platform/pig-domain';
 import {
   PROTOCOL_VERSION,
   ProtocolError,
@@ -134,12 +135,15 @@ describe('protocol action payloads', () => {
         matchId: 'match-1',
         seat: 'S',
         decisionPoint: 'd-1',
-        action: { kind: 'LIGHTING', cards: ['♣10'] },
+        action: { kind: 'LIGHTING', cards: [encodeCard('♣', 10)] },
       }),
     );
     expect(lighting.type).toBe('ActionRequest');
     if (lighting.type === 'ActionRequest') {
-      expect(lighting.payload.action).toEqual({ kind: 'LIGHTING', cards: ['♣10'] });
+      expect(lighting.payload.action).toEqual({
+        kind: 'LIGHTING',
+        cards: [encodeCard('♣', 10)],
+      });
     }
 
     const play = parseClientRequest(
@@ -148,12 +152,15 @@ describe('protocol action payloads', () => {
         matchId: 'match-1',
         seat: 'S',
         decisionPoint: 'd-2',
-        action: { kind: 'PLAY_CARD', card: '♠3' },
+        action: { kind: 'PLAY_CARD', card: encodeCard('♠', 3) },
       }),
     );
     expect(play.type).toBe('ActionRequest');
     if (play.type === 'ActionRequest') {
-      expect(play.payload.action).toEqual({ kind: 'PLAY_CARD', card: '♠3' });
+      expect(play.payload.action).toEqual({
+        kind: 'PLAY_CARD',
+        card: encodeCard('♠', 3),
+      });
     }
   });
 
@@ -171,7 +178,7 @@ describe('protocol action payloads', () => {
     expectProtocolError(
       () =>
         parseClientRequest(
-          request('ActionRequest', { ...base, action: { kind: 'LIGHTING', cards: new Array(14).fill('♠3') } }),
+          request('ActionRequest', { ...base, action: { kind: 'LIGHTING', cards: new Array(14).fill(0) } }),
         ),
       'INVALID_ACTION',
     );
