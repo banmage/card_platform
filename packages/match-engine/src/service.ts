@@ -13,6 +13,7 @@ import {
   assertObserverMessage,
   failProtocol,
   type ClientRequest,
+  type LedgerEntry,
   type MatchViewMessage,
   type ServerMessage,
 } from './protocol';
@@ -57,6 +58,8 @@ interface RoomEntry {
   controlEventSeq: number;
   /** Room `stateVersion` already written to the recovery store. */
   persistedVersion: number;
+  /** Ledger scope of the `CreateRoom` request that produced this room. */
+  createScope: string | null;
 }
 
 interface RoomRecoveryContent {
@@ -65,6 +68,10 @@ interface RoomRecoveryContent {
   readonly runtime: MatchRuntimeSnapshot | null;
   /** Runtime control events already mirrored into the room log at export time. */
   readonly controlEventSeq: number;
+  /** Idempotency results scoped to this room, plus its creating request. */
+  readonly requests?: readonly LedgerEntry<ServerMessage>[];
+  /** Scope of the request that created the room, when known. */
+  readonly createScope?: string | null;
 }
 
 /** Tamper-evident recovery envelope for one room and its active match. */
@@ -168,11 +175,19 @@ export class RoomService {
   /** Export a room and its active match for recovery or durable storage. */
   exportRoom(roomId: string): RoomRecoverySnapshot {
     const entry = this.requireEntry(roomId);
+    const roomScope = `room:${roomId}`;
     const content: RoomRecoveryContent = {
       version: 1,
       room: entry.room.snapshotForRecovery(),
       runtime: entry.runtime?.exportSnapshot() ?? null,
       controlEventSeq: entry.controlEventSeq,
+      requests: this.ledger.exportEntries(
+        (candidate) =>
+          candidate.scope === roomScope ||
+          candidate.scope.startsWith(`${roomScope}:`) ||
+          candidate.scope === entry.createScope,
+      ),
+      createScope: entry.createScope,
     };
     return { ...content, hash: recoverySnapshotHash(content) };
   }
@@ -214,11 +229,40 @@ export class RoomService {
     if (content.controlEventSeq > controlEventCount) {
       failProtocol('INVALID_MESSAGE', 'Recovery control event sequence exceeds the runtime log');
     }
+    const createScope = content.createScope ?? null;
+    if (createScope !== null && typeof createScope !== 'string') {
+      failProtocol('INVALID_MESSAGE', 'Recovery create scope must be a string or null');
+    }
+    const requests = content.requests ?? [];
+    if (!Array.isArray(requests)) {
+      failProtocol('INVALID_MESSAGE', 'Recovery request ledger must be an array');
+    }
+    const roomScope = `room:${roomId}`;
+    for (const request of requests) {
+      if (
+        request === null ||
+        typeof request !== 'object' ||
+        typeof request.scope !== 'string'
+      ) {
+        failProtocol('INVALID_MESSAGE', 'Recovery request ledger entry is malformed');
+      }
+      if (
+        request.scope !== roomScope &&
+        !request.scope.startsWith(`${roomScope}:`) &&
+        request.scope !== createScope
+      ) {
+        failProtocol('INVALID_MESSAGE', 'Recovery request ledger contains a foreign scope', {
+          scope: request.scope,
+        });
+      }
+    }
+    this.ledger.importEntries(requests);
     this.rooms.set(roomId, {
       room,
       runtime,
       controlEventSeq: content.controlEventSeq,
       persistedVersion: -1,
+      createScope,
     });
     return room.snapshot;
   }
@@ -291,6 +335,10 @@ export class RoomService {
       this.ledger.record(scope, request.requestId, result, this.options.now());
       const affectedRoomId =
         roomId ?? (result.type === 'RoomSnapshot' ? result.room.roomId : null);
+      if (request.type === 'CreateRoom' && result.type === 'RoomSnapshot') {
+        const created = this.rooms.get(result.room.roomId);
+        if (created && created.createScope === null) created.createScope = scope;
+      }
       if (affectedRoomId) await this.persistRoom(affectedRoomId);
       return result;
     });
@@ -563,7 +611,13 @@ export class RoomService {
       } satisfies RoomConfig,
       now: this.options.now(),
     });
-    this.rooms.set(roomId, { room, runtime: null, controlEventSeq: 0, persistedVersion: -1 });
+    this.rooms.set(roomId, {
+      room,
+      runtime: null,
+      controlEventSeq: 0,
+      persistedVersion: -1,
+      createScope: null,
+    });
     return snapshotMessage(room.snapshot);
   }
 

@@ -556,6 +556,58 @@ export class RequestLedger<T = unknown> {
     return { result, duplicate: false };
   }
 
+  /**
+   * Snapshot entries for durable idempotency. Entries are sorted so the same
+   * ledger always produces the same recovery hash.
+   */
+  exportEntries(filter?: (entry: LedgerEntry<T>) => boolean): LedgerEntry<T>[] {
+    return [...this.entries.values()]
+      .filter((entry) => filter === undefined || filter(entry))
+      .sort((left, right) =>
+        left.scope === right.scope
+          ? left.requestId.localeCompare(right.requestId)
+          : left.scope.localeCompare(right.scope),
+      )
+      .map((entry) => structuredClone(entry));
+  }
+
+  /**
+   * Restore durable entries. Every entry is validated before any is applied so
+   * a malformed or conflicting snapshot cannot leave a partial ledger.
+   */
+  importEntries(entries: readonly LedgerEntry<T>[]): number {
+    const staged: LedgerEntry<T>[] = [];
+    const keys = new Set<string>();
+    for (const entry of entries) {
+      if (
+        entry === null ||
+        typeof entry !== 'object' ||
+        typeof entry.requestId !== 'string' ||
+        entry.requestId.trim() === '' ||
+        typeof entry.scope !== 'string' ||
+        entry.scope.trim() === '' ||
+        typeof entry.recordedAt !== 'number' ||
+        !Number.isInteger(entry.recordedAt) ||
+        entry.recordedAt < 0
+      ) {
+        failProtocol('INVALID_MESSAGE', 'Recovery ledger entry is malformed');
+      }
+      const key = this.key(entry.scope, entry.requestId);
+      if (this.entries.has(key) || keys.has(key)) {
+        failProtocol('DUPLICATE_REQUEST', 'Recovery ledger contains a duplicate request', {
+          scope: entry.scope,
+          requestId: entry.requestId,
+        });
+      }
+      keys.add(key);
+      staged.push(structuredClone(entry));
+    }
+    for (const entry of staged) {
+      this.entries.set(this.key(entry.scope, entry.requestId), entry);
+    }
+    return staged.length;
+  }
+
   get size(): number {
     return this.entries.size;
   }

@@ -820,6 +820,27 @@ describe('RoomService recovery', () => {
       () => new RoomService({ now: () => clock }).restoreRoom(rehash(withoutRuntime)),
       'INVALID_MESSAGE',
     );
+
+    const foreignLedger = structuredClone(exported);
+    (foreignLedger as { requests: unknown }).requests = [
+      {
+        requestId: 'foreign-request',
+        scope: 'room:other-room:p1',
+        result: { type: 'Error', code: 'FORBIDDEN', message: 'foreign' },
+        recordedAt: clock,
+      },
+    ];
+    await expectProtocolErrorAsync(
+      () => new RoomService({ now: () => clock }).restoreRoom(rehash(foreignLedger)),
+      'INVALID_MESSAGE',
+    );
+
+    const legacy = structuredClone(exported);
+    delete (legacy as { requests?: unknown }).requests;
+    delete (legacy as { createScope?: unknown }).createScope;
+    await expect(
+      new RoomService({ now: () => clock }).restoreRoom(rehash(legacy)),
+    ).resolves.toEqual(exported.room.room);
   });
 
   it('loads persisted rooms and writes later changes through', async () => {
@@ -845,5 +866,44 @@ describe('RoomService recovery', () => {
     const again = new RoomService({ now: () => clock, recoveryStore: store });
     expect(await again.loadPersistedRooms()).toBe(1);
     expect(again.room(roomId)).toEqual(restarted.room(roomId));
+  });
+
+  it('replays idempotent results after a restart instead of re-applying commands', async () => {
+    const clock = 1_000;
+    const store = new MemoryRoomRecoveryStore();
+    const service = new RoomService({ now: () => clock, recoveryStore: store });
+
+    const createRequest = request(
+      'CreateRoom',
+      { roomCode: 'ABC123', displayName: 'Owner' },
+      'create-1',
+    );
+    const created = await service.handle('p1', createRequest);
+    const roomId = snapshotOf(created).roomId;
+    await service.handle('p2', request('JoinRoom', { roomId, displayName: 'Player 2' }, 'join-1'));
+    const seated = await service.handle(
+      'p2',
+      request('TakeSeat', { roomId, seat: 'E' }, 'take-1'),
+    );
+    expect(snapshotOf(seated).seats.find((seat) => seat.seat === 'E')?.kind).toBe('HUMAN');
+    const versionAfterSeat = service.room(roomId).stateVersion;
+
+    const restarted = new RoomService({ now: () => clock, recoveryStore: store });
+    expect(await restarted.loadPersistedRooms()).toBe(1);
+
+    expect(await restarted.handle('p1', createRequest)).toEqual(created);
+    expect(restarted.roomCount).toBe(1);
+
+    expect(
+      await restarted.handle('p2', request('TakeSeat', { roomId, seat: 'E' }, 'take-1')),
+    ).toEqual(seated);
+    expect(restarted.room(roomId).stateVersion).toBe(versionAfterSeat);
+
+    const ready = await restarted.handle(
+      'p2',
+      request('SetReady', { roomId, ready: true }, 'ready-after-restart'),
+    );
+    expect(snapshotOf(ready).seats.find((seat) => seat.seat === 'E')?.ready).toBe(true);
+    expect(restarted.room(roomId).stateVersion).toBeGreaterThan(versionAfterSeat);
   });
 });
