@@ -44,11 +44,8 @@ describe('strategy binding integration', () => {
     const final = await match.automateMatch();
 
     expect(final.phase).toBe('MATCH_END');
-    expect(final.rounds.length).toBeLessThanOrEqual(5);
-    expect(final.deals).toHaveLength(final.rounds.length * 2);
-    expect(
-      final.wins.A >= 3 || final.wins.B >= 3 || final.rounds.length === 5,
-    ).toBe(true);
+    expect(final.rounds).toHaveLength(5);
+    expect(final.deals).toHaveLength(10);
     expect(final.matchResult).not.toBeNull();
   });
 
@@ -104,10 +101,7 @@ describe('strategy binding integration', () => {
 
     const final = await match.automateMatch();
     expect(final.phase).toBe('MATCH_END');
-    expect(final.rounds.length).toBeLessThanOrEqual(5);
-    expect(
-      final.wins.A >= 3 || final.wins.B >= 3 || final.rounds.length === 5,
-    ).toBe(true);
+    expect(final.rounds).toHaveLength(5);
 
     registry.releaseLease(lease.leaseId);
     await registry.purge(pkg.manifest.packageId, pkg.manifest.version);

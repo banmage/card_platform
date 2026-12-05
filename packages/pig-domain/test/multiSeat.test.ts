@@ -74,11 +74,8 @@ describe('multi-seat match controller', () => {
     await playHumanSeatsToEnd(match);
     const final = match.state;
     expect(final.phase).toBe('MATCH_END');
-    expect(final.rounds.length).toBeLessThanOrEqual(5);
-    expect(final.deals).toHaveLength(final.rounds.length);
-    expect(
-      final.wins.A >= 3 || final.wins.B >= 3 || final.rounds.length === 5,
-    ).toBe(true);
+    expect(final.rounds).toHaveLength(5);
+    expect(final.deals).toHaveLength(5);
     expect(final.matchResult).not.toBeNull();
     expect(final.hand).toEqual([]);
   });

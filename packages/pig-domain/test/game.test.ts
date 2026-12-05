@@ -6,7 +6,7 @@ import { getLegalCards } from '../src/legality';
 const SEED = '000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f';
 
 describe('match controller', () => {
-  it('runs a best-of-five four-AI match using the shared rules engine', async () => {
+  it('runs a full five-round four-AI match using the shared rules engine', async () => {
     const match = await MatchController.create({
       mode: 'FOUR_AI',
       seed: SEED,
@@ -17,12 +17,9 @@ describe('match controller', () => {
     const result = await match.automateMatch();
 
     expect(result.phase).toBe('MATCH_END');
-    expect(result.rounds.length).toBeLessThanOrEqual(5);
-    expect(result.deals).toHaveLength(result.rounds.length);
+    expect(result.rounds).toHaveLength(5);
+    expect(result.deals).toHaveLength(5);
     expect(result.matchResult).not.toBeNull();
-    expect(
-      result.wins.A >= 3 || result.wins.B >= 3 || result.rounds.length === 5,
-    ).toBe(true);
     expect(result.deals.every(({ score }) => score.players !== undefined)).toBe(true);
     expect(result.hand).toEqual([]);
     expect('hands' in result).toBe(false);
@@ -30,18 +27,29 @@ describe('match controller', () => {
     expect('dealSeeds' in result).toBe(false);
   });
 
-  it('stops immediately when a team reaches three round wins', async () => {
+  it('plays all five rounds even after a team reaches three round wins', async () => {
     const match = await MatchController.create({
       mode: 'FOUR_AI',
       seed: SEED,
       dealLimit: 1,
     });
 
-    const result = await match.automateMatch();
-    expect(result.phase).toBe('MATCH_END');
-    expect(result.rounds.length).toBeLessThan(5);
-    expect(result.wins.A >= 3 || result.wins.B >= 3).toBe(true);
-    expect(result.matchResult).toMatchObject({ basis: 'WINS' });
+    let guard = 0;
+    while (match.state.rounds.length < 4) {
+      if (guard++ > 2_000) throw new Error('match did not reach four rounds');
+      if (match.state.currentTrick.length === 4) await match.settleCurrentTrick();
+      else await match.advanceAi();
+    }
+
+    expect(match.state.rounds).toHaveLength(4);
+    expect(match.state.phase).toBe('PLAYING');
+    expect(match.state.roundNumber).toBe(5);
+    expect(match.state.wins.A >= 3 || match.state.wins.B >= 3).toBe(true);
+
+    const final = await match.automateMatch();
+    expect(final.phase).toBe('MATCH_END');
+    expect(final.rounds).toHaveLength(5);
+    expect(final.matchResult).not.toBeNull();
   });
 
   it('keeps completed deal snapshots for the review dialog', async () => {

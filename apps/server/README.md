@@ -47,3 +47,10 @@ ws://127.0.0.1:8787/ws?ticket=<ticket>
 - `GET /healthz`：存活检查。
 - `POST /tickets`：仅在启用开发取票时可用，读取 `X-Principal-Id` 或 `?principalId=`。
 - `WS /ws?ticket=...`：WebSocket 协议入口，消息 body 为 `match-engine` 的 `ClientRequest` / `ServerMessage` JSON。
+
+## 对局与推荐
+
+- 房间/对局权威状态由 `packages/match-engine` 的 `RoomService` 持有；规则按《对家拱猪·系统开发硬规则 v1.0》，整盘固定 5 局、必须打满。
+- 在座真人可在自己的决策点发送 `RequestRecommendation`，服务端使用该席冻结的推荐绑定计算建议，并按真实动作的合法集合校验。
+- 推荐是只读的：不占用决策点、不改变对局状态；每次响应以 `AUDIT_ONLY` 的 `RECOMMENDATION_ISSUED` 事件记录，不进入公开投影。
+- 推荐请求必须匹配当前决策点，重复请求幂等；观察者、未入座者和无推荐绑定的座位会被拒绝。

@@ -85,7 +85,7 @@ export interface MatchGameState {
   readonly trickNumber: number;
   readonly teamScores: TeamValues;
   readonly totalPigHeads: TeamValues;
-  /** Best-of-five round wins: 1 for a win, 0.5 for a draw. */
+  /** Fixed-five round wins: 1 for a win, 0.5 for a draw. */
   readonly wins: TeamValues;
   readonly lastRound: RoundRecord | null;
   readonly rounds: readonly RoundRecord[];
@@ -133,7 +133,6 @@ export interface NewMatchOptions {
 
 const EMPTY_TEAM_VALUES = (): TeamValues => ({ A: 0, B: 0 });
 const MATCH_ROUND_LIMIT = 5;
-const MATCH_WINS_NEEDED = 3;
 
 function addRoundWins(wins: TeamValues, result: RoundSettlement['result']): TeamValues {
   if (result === 'A_WIN') return { A: wins.A + 1, B: wins.B };
@@ -331,7 +330,7 @@ export class MatchController {
         throw new Error(`A strategy is required for seat ${seat} when restoring a match`);
       }
     }
-    // Version 1 snapshots created before best-of-five adoption have no `wins`
+    // Version 1 snapshots created before fixed-five-round adoption have no `wins`
     // and no per-round status; derive them so recovery stays backwards
     // compatible instead of silently losing match progress.
     const restored = structuredClone(snapshot.state) as unknown as InternalGameState & {
@@ -748,12 +747,9 @@ export class MatchController {
     const totalPigHeads = addTeamValues(state.totalPigHeads, roundSettlement.pigHeads);
     const wins = addRoundWins(state.wins, roundSettlement.result);
     const rounds = [...state.rounds, roundRecord];
-    // R-90: first to three round wins ends the match immediately; otherwise
-    // play the full five rounds before the R-93..R-97 tiebreakers.
-    const isMatchEnd =
-      wins.A >= MATCH_WINS_NEEDED ||
-      wins.B >= MATCH_WINS_NEEDED ||
-      state.roundNumber >= MATCH_ROUND_LIMIT;
+    // R-90: the match always plays all five rounds. Round wins feed the R-93
+    // tiebreak order but never end the match early.
+    const isMatchEnd = state.roundNumber >= MATCH_ROUND_LIMIT;
     const matchResult = isMatchEnd
       ? settleMatch(wins, totalPigHeads, roundSettlement.pigHeads, nextTeamScores)
       : null;
