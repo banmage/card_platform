@@ -48,6 +48,10 @@ describe('room event visibility', () => {
     expect(defaultEventVisibility('ROOM_CREATED')).toBe('PUBLIC');
     expect(defaultEventVisibility('MATCH_ACTION')).toBe('PUBLIC');
     expect(defaultEventVisibility('PLAYER_DISCONNECTED')).toBe('PUBLIC');
+    expect(defaultEventVisibility('AI_TAKEOVER_STARTED')).toBe('PUBLIC');
+    expect(defaultEventVisibility('AI_TAKEOVER_ENDED')).toBe('PUBLIC');
+    expect(defaultEventVisibility('TIMEOUT_AUTO_PLAY')).toBe('PUBLIC');
+    expect(defaultEventVisibility('CONTROL_CHANGED')).toBe('PUBLIC');
     expect(defaultEventVisibility('MATCH_TICK')).toBe('AUDIT_ONLY');
   });
 

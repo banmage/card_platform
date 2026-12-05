@@ -330,7 +330,9 @@ describe('RoomService control and lifecycle', () => {
   it('composes disconnect, AI takeover and reconnect through the service', async () => {
     let clock = 1_000;
     const service = new RoomService({ now: () => clock });
-    const { roomId } = await createStartedRoom(service);
+    const { roomId, started } = await createStartedRoom(service);
+    const matchId = started.matchId;
+    if (matchId === null) throw new Error('Expected a match id');
 
     clock = 5_000;
     await service.disconnect('p2');
@@ -352,12 +354,58 @@ describe('RoomService control and lifecycle', () => {
       kind: 'HUMAN',
       connected: true,
     });
+
+    const controlEvents = service
+      .roomPublicEvents(roomId)
+      .filter((event) =>
+        [
+          'PLAYER_DISCONNECTED',
+          'PLAYER_RECONNECTED',
+          'AI_TAKEOVER_STARTED',
+          'AI_TAKEOVER_ENDED',
+          'CONTROL_CHANGED',
+        ].includes(event.type),
+      );
+    expect(controlEvents.map((event) => event.type)).toEqual([
+      'PLAYER_DISCONNECTED',
+      'AI_TAKEOVER_STARTED',
+      'CONTROL_CHANGED',
+      'PLAYER_RECONNECTED',
+      'AI_TAKEOVER_ENDED',
+      'CONTROL_CHANGED',
+    ]);
+    expect(controlEvents[0]).toMatchObject({
+      seat: 'E',
+      payload: { reason: 'DISCONNECTED' },
+    });
+    expect(controlEvents[1]).toMatchObject({
+      seat: 'E',
+      payload: { matchId, permanent: false, principalId: 'p2' },
+    });
+    expect(controlEvents[2]).toMatchObject({
+      seat: 'E',
+      payload: { from: 'HUMAN', to: 'HOSTED_AI', reason: 'TAKEOVER_DELAY_ELAPSED' },
+    });
+    expect(controlEvents[4]).toMatchObject({
+      seat: 'E',
+      payload: { matchId, permanent: false },
+    });
+    expect(controlEvents[5]).toMatchObject({
+      seat: 'E',
+      payload: { from: 'HOSTED_AI', to: 'HUMAN', reason: 'PLAYER_RECONNECTED' },
+    });
+    expect(service.verifyRoomEvents(roomId)).toEqual({
+      valid: true,
+      brokenAt: null,
+      reason: 'OK',
+    });
   });
 
   it('rejects reconnect after the window expires and keeps the seat on permanent AI', async () => {
     let clock = 1_000;
     const service = new RoomService({ now: () => clock });
-    const { roomId } = await createStartedRoom(service);
+    const { roomId, started } = await createStartedRoom(service);
+    const matchId = started.matchId;
 
     clock = 5_000;
     await service.disconnect('p2');
@@ -365,6 +413,40 @@ describe('RoomService control and lifecycle', () => {
     await service.tick(roomId);
     expect(service.control(roomId)?.find((seat) => seat.seat === 'E')?.kind).toBe('PERMANENT_AI');
 
+    const publicEvents = service.roomPublicEvents(roomId);
+    expect(publicEvents).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          type: 'AI_TAKEOVER_STARTED',
+          seat: 'E',
+          payload: expect.objectContaining({ permanent: true, principalId: 'p2', matchId }),
+        }),
+        expect.objectContaining({
+          type: 'PLAYER_LEFT',
+          seat: 'E',
+          payload: expect.objectContaining({
+            permanent: true,
+            reason: 'RECONNECT_WINDOW_EXPIRED',
+          }),
+        }),
+        expect.objectContaining({
+          type: 'CONTROL_CHANGED',
+          seat: 'E',
+          payload: expect.objectContaining({
+            from: 'HOSTED_AI',
+            to: 'PERMANENT_AI',
+            reason: 'RECONNECT_WINDOW_EXPIRED',
+          }),
+        }),
+      ]),
+    );
+    expect(service.room(roomId).members.some((member) => member.principalId === 'p2')).toBe(false);
+    expect(service.room(roomId).seats.find((seat) => seat.seat === 'E')).toMatchObject({
+      kind: 'AI',
+      occupantId: null,
+    });
+
+    const versionBeforeReconnect = service.room(roomId).stateVersion;
     try {
       await service.handle('p2', request('Reconnect', { roomId }, 'reconnect-p2'));
       throw new Error('Expected reconnect to be rejected');
@@ -372,6 +454,14 @@ describe('RoomService control and lifecycle', () => {
       expect(error).toBeInstanceOf(ControlError);
       expect((error as ControlError).code).toBe('CONTROL_PERMANENT_AI');
     }
+    expect(service.room(roomId).stateVersion).toBe(versionBeforeReconnect);
+    expect(service.verifyRoomEvents(roomId).valid).toBe(true);
+
+    await service.handle('p2', request('JoinRoom', { roomId, displayName: 'Player 2' }, 'rejoin-p2'));
+    expect(service.room(roomId).members.find((member) => member.principalId === 'p2')?.role).toBe(
+      'OBSERVER',
+    );
+    expect(service.matchView(roomId, 'p2').view.hand).toBeNull();
   });
 
   it('finishes a match and returns to the lobby with control state cleared', async () => {
@@ -565,6 +655,19 @@ describe('RoomService control and lifecycle', () => {
     expect(service.roomPublicEvents(roomId).some((event) => event.type === 'MATCH_TICK')).toBe(
       false,
     );
+    const timeoutEvent = service
+      .roomPublicEvents(roomId)
+      .filter((event) => event.type === 'TIMEOUT_AUTO_PLAY')
+      .at(-1);
+    expect(timeoutEvent).toMatchObject({
+      seat,
+      visibility: 'PUBLIC',
+      payload: expect.objectContaining({
+        matchId,
+        decisionId: decision!.decisionId,
+        controlSeq: expect.any(Number),
+      }),
+    });
     expect(service.verifyRoomEvents(roomId)).toEqual({
       valid: true,
       brokenAt: null,

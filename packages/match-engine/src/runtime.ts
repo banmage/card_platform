@@ -156,6 +156,16 @@ export class MatchRuntime {
     return this.principalSeats.get(principalId);
   }
 
+  /**
+   * Seat usable for view/action projection. A principal whose seat became
+   * permanent AI keeps a rejoin identity but must only receive observer data.
+   */
+  activeSeatForPrincipal(principalId: string): Seat | undefined {
+    const seat = this.seatForPrincipal(principalId);
+    if (!seat) return undefined;
+    return this.control.stateOf(seat).kind === 'PERMANENT_AI' ? undefined : seat;
+  }
+
   viewForPrincipal(principalId: string): MatchView {
     const seat = this.principalSeats.get(principalId);
     if (!seat) failProtocol('FORBIDDEN', 'Principal does not own a seat in this match');

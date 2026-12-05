@@ -15,7 +15,12 @@ import {
   type MatchViewMessage,
   type ServerMessage,
 } from './protocol';
-import { RoomController, type RoomConfig, type RoomEvent, type RoomSnapshot } from './room';
+import {
+  RoomController,
+  type RoomConfig,
+  type RoomEvent,
+  type RoomSnapshot,
+} from './room';
 import { MatchRuntime, type RuntimeSeat } from './runtime';
 import type { MatchView } from './view';
 
@@ -43,6 +48,8 @@ export interface RoomServiceOptions {
 interface RoomEntry {
   readonly room: RoomController;
   runtime: MatchRuntime | null;
+  /** Number of runtime control events already mirrored into the room log. */
+  controlEventSeq: number;
 }
 
 function defaultRoomId(seq: number): string {
@@ -182,6 +189,7 @@ export class RoomService {
       if (current.runtime && seat && current.runtime.seatForPrincipal(principalId)) {
         current.runtime.markDisconnected(principalId, now);
       }
+      this.syncControlEvents(current);
       return snapshotMessage(current.room.snapshot);
     });
   }
@@ -195,6 +203,7 @@ export class RoomService {
       const runtime = entry.runtime;
       const before = runtime?.stateRevision ?? 0;
       await runtime?.tick(now);
+      this.syncControlEvents(entry);
       if (runtime && runtime.stateRevision !== before) {
         entry.room.recordMatchEvent('MATCH_TICK', {
           at: now,
@@ -255,21 +264,24 @@ export class RoomService {
           now,
         });
         entry.runtime = await this.createRuntime(room, seed);
+        entry.controlEventSeq = 0;
+        this.syncControlEvents(entry);
         return snapshotMessage(room);
       }
       case 'LeaveRoom': {
         const seat = this.seatOf(entry.room.snapshot, principalId);
         const room = entry.room.leave(principalId, { now });
         if (entry.runtime && seat) entry.runtime.leave(principalId, now);
+        this.syncControlEvents(entry);
         return snapshotMessage(room);
       }
       case 'Reconnect': {
-        const room = entry.room.markConnected(principalId, { now });
-        const seat = this.seatOf(room, principalId);
-        if (entry.runtime && seat && entry.runtime.seatForPrincipal(principalId)) {
+        if (entry.runtime?.seatForPrincipal(principalId)) {
           entry.runtime.markConnected(principalId, now);
         }
-        return snapshotMessage(entry.room.snapshot);
+        const room = entry.room.markConnected(principalId, { now });
+        this.syncControlEvents(entry);
+        return snapshotMessage(room);
       }
       case 'Heartbeat':
         return snapshotMessage(entry.room.snapshot);
@@ -282,6 +294,7 @@ export class RoomService {
         const advancing = this.requireRunningRuntime(entry);
         const before = advancing.stateRevision;
         await advancing.advanceToHuman(400, now);
+        this.syncControlEvents(entry);
         if (advancing.stateRevision !== before) {
           entry.room.recordMatchEvent('MATCH_ACTION', {
             at: now,
@@ -302,6 +315,7 @@ export class RoomService {
       case 'ReturnToLobby': {
         const room = entry.room.returnToLobby(principalId, { now });
         entry.runtime = null;
+        entry.controlEventSeq = 0;
         return snapshotMessage(room);
       }
       case 'ActionRequest': {
@@ -328,6 +342,7 @@ export class RoomService {
         if (entry.room.snapshot.phase === 'PLAYING') {
           await runtime.advanceToHuman(400, now);
         }
+        this.syncControlEvents(entry);
         if (runtime.stateRevision !== before) {
           entry.room.recordMatchEvent('MATCH_ACTION', {
             at: now,
@@ -341,6 +356,62 @@ export class RoomService {
           });
         }
         return this.matchViewMessage(entry, principalId);
+      }
+    }
+  }
+
+  /**
+   * Mirror public control-history events from the match runtime into the room
+   * event log exactly once. Room membership already owns disconnect, reconnect
+   * and explicit-leave events; takeover expiry is the one runtime PLAYER_LEFT
+   * that also has to release room membership.
+   */
+  private syncControlEvents(entry: RoomEntry): void {
+    const runtime = entry.runtime;
+    if (!runtime) return;
+    const events = runtime.controlEvents;
+    while (entry.controlEventSeq < events.length) {
+      const event = events[entry.controlEventSeq];
+      entry.controlEventSeq += 1;
+      if (!event) continue;
+
+      if (event.type === 'PLAYER_LEFT') {
+        if (event.payload?.reason === 'RECONNECT_WINDOW_EXPIRED') {
+          const principalId = event.payload.principalId;
+          if (
+            typeof principalId === 'string' &&
+            entry.room.snapshot.phase !== 'CLOSED' &&
+            entry.room.snapshot.members.some((member) => member.principalId === principalId)
+          ) {
+            entry.room.leave(principalId, {
+              now: event.at,
+              reason: 'RECONNECT_WINDOW_EXPIRED',
+            });
+          }
+        }
+        continue;
+      }
+
+      switch (event.type) {
+        case 'AI_TAKEOVER_STARTED':
+        case 'AI_TAKEOVER_ENDED':
+        case 'TIMEOUT_AUTO_PLAY':
+        case 'CONTROL_CHANGED': {
+          const principalId = event.payload?.principalId;
+          entry.room.recordControlEvent(event.type, {
+            at: event.at,
+            seat: event.seat,
+            ...(typeof principalId === 'string' ? { actorId: principalId } : {}),
+            payload: {
+              matchId: runtime.matchId,
+              controlSeq: event.seq,
+              ...(event.payload ?? {}),
+            },
+          });
+          break;
+        }
+        default:
+          break;
       }
     }
   }
@@ -365,7 +436,7 @@ export class RoomService {
       } satisfies RoomConfig,
       now: this.options.now(),
     });
-    this.rooms.set(roomId, { room, runtime: null });
+    this.rooms.set(roomId, { room, runtime: null, controlEventSeq: 0 });
     return snapshotMessage(room.snapshot);
   }
 
@@ -409,7 +480,7 @@ export class RoomService {
   private matchViewMessage(entry: RoomEntry, principalId: string): MatchViewMessage {
     const runtime = entry.runtime;
     if (!runtime) failProtocol('INVALID_ACTION', 'No match runtime is attached to this room');
-    const seat = runtime.seatForPrincipal(principalId);
+    const seat = runtime.activeSeatForPrincipal(principalId);
     const view: MatchView = seat ? runtime.viewForSeat(seat) : runtime.viewForObserver();
     return {
       type: 'MatchView',

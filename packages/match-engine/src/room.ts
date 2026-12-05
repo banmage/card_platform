@@ -35,6 +35,10 @@ export type RoomEventType =
   | 'RETURNED_TO_LOBBY'
   | 'PLAYER_DISCONNECTED'
   | 'PLAYER_RECONNECTED'
+  | 'AI_TAKEOVER_STARTED'
+  | 'AI_TAKEOVER_ENDED'
+  | 'TIMEOUT_AUTO_PLAY'
+  | 'CONTROL_CHANGED'
   | 'OWNER_CHANGED'
   | 'ROOM_CLOSED';
 
@@ -133,6 +137,11 @@ export interface CreateRoomOptions {
 export interface RoomMutationOptions {
   readonly expectedStateVersion?: number;
   readonly now?: number;
+}
+
+export interface LeaveRoomOptions extends RoomMutationOptions {
+  /** Why the player left; control takeover uses a distinct audit reason. */
+  readonly reason?: 'PLAYER_LEFT' | 'RECONNECT_WINDOW_EXPIRED';
 }
 
 export interface SeatConfigurationPatch {
@@ -336,6 +345,24 @@ export class RoomController {
     return this.emit(type, data);
   }
 
+  /** Record a public control-history event mirrored from the match runtime. */
+  recordControlEvent(
+    type: Extract<
+      RoomEventType,
+      'AI_TAKEOVER_STARTED' | 'AI_TAKEOVER_ENDED' | 'TIMEOUT_AUTO_PLAY' | 'CONTROL_CHANGED'
+    >,
+    data: {
+      at: number;
+      visibility?: EventVisibility;
+      actorId?: string;
+      seat?: Seat;
+      payload?: Readonly<Record<string, unknown>>;
+    },
+  ): RoomEvent {
+    this.assertNotClosed();
+    return this.emit(type, data);
+  }
+
   join(
     principalId: string,
     displayName: string,
@@ -373,11 +400,12 @@ export class RoomController {
     return this.snapshot;
   }
 
-  leave(principalId: string, options: RoomMutationOptions = {}): RoomSnapshot {
+  leave(principalId: string, options: LeaveRoomOptions = {}): RoomSnapshot {
     this.assertVersion(options);
     this.assertNotClosed();
     const now = this.now(options);
     const member = this.requireMember(principalId);
+    const reason = options.reason ?? 'PLAYER_LEFT';
 
     if (member.role === 'OBSERVER') {
       this.state.members.delete(principalId);
@@ -401,7 +429,7 @@ export class RoomController {
           at: now,
           actorId: principalId,
           seat,
-          payload: { permanent: true, reason: 'PLAYER_LEFT' },
+          payload: { permanent: true, reason },
         });
       }
     }
@@ -677,7 +705,13 @@ export class RoomController {
     if (this.state.ownerId === principalId) {
       this.state.ownerDisconnectedAt = now;
     }
-    this.emit('PLAYER_DISCONNECTED', { at: now, actorId: principalId });
+    const seat = this.seatOf(principalId);
+    this.emit('PLAYER_DISCONNECTED', {
+      at: now,
+      actorId: principalId,
+      ...(seat ? { seat } : {}),
+      payload: { reason: 'DISCONNECTED' },
+    });
     return this.snapshot;
   }
 
@@ -694,7 +728,13 @@ export class RoomController {
     if (this.state.ownerId === principalId) {
       this.state.ownerDisconnectedAt = null;
     }
-    this.emit('PLAYER_RECONNECTED', { at: now, actorId: principalId });
+    const seat = this.seatOf(principalId);
+    this.emit('PLAYER_RECONNECTED', {
+      at: now,
+      actorId: principalId,
+      ...(seat ? { seat } : {}),
+      payload: { reason: 'RECONNECTED' },
+    });
     return this.snapshot;
   }
 
