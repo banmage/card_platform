@@ -180,8 +180,12 @@ export type ClientRequest =
   | (ClientRequestBase & { readonly type: 'Reconnect'; readonly payload: ReconnectPayload })
   | (ClientRequestBase & { readonly type: 'RequestFull'; readonly payload: RequestFullPayload });
 
+/** Phase 1B always sends full views; DELTA is reserved for a later slice. */
+export type SyncMode = 'FULL' | 'DELTA';
+
 export interface RoomSnapshotMessage {
   readonly type: 'RoomSnapshot';
+  readonly syncMode: SyncMode;
   readonly stateVersion: number;
   readonly eventSeq: number;
   readonly room: RoomSnapshot;
@@ -189,6 +193,7 @@ export interface RoomSnapshotMessage {
 
 export interface MatchViewMessage {
   readonly type: 'MatchView';
+  readonly syncMode: SyncMode;
   readonly stateVersion: number;
   readonly eventSeq: number;
   readonly matchId: string;

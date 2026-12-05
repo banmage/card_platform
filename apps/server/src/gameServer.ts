@@ -198,6 +198,7 @@ export class GameServer {
       if (delivered.snapshot !== connection) {
         connection.send({
           type: 'RoomSnapshot',
+          syncMode: 'FULL',
           stateVersion: room.stateVersion,
           eventSeq: room.eventSeq,
           room,

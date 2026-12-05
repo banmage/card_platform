@@ -1,6 +1,16 @@
 import { SEATS, type Seat } from '@card-platform/pig-domain';
 import type { StrategyRef } from '@card-platform/strategy-runtime';
 import { failRoom } from './errors';
+import {
+  defaultEventVisibility,
+  publicRoomEvents,
+  roomEventHash,
+  verifyRoomEventChain,
+  type EventChainVerification,
+  type EventVisibility,
+  type PublicRoomEvent,
+  type RoomEventHashInput,
+} from './events';
 
 export type RoomPhase = 'LOBBY' | 'PLAYING' | 'ENDED' | 'CLOSED';
 export type MemberRole = 'PLAYER' | 'OBSERVER';
@@ -81,9 +91,14 @@ export interface RoomEvent {
   readonly stateVersion: number;
   readonly type: RoomEventType;
   readonly at: number;
+  readonly visibility: EventVisibility;
   readonly actorId?: string;
   readonly seat?: Seat;
   readonly payload?: Readonly<Record<string, unknown>>;
+  /** Hash of the previous event, or `null` for the first event. */
+  readonly previousHash: string | null;
+  /** SHA-256 of the canonical event content plus `previousHash`. */
+  readonly hash: string;
 }
 
 export interface RoomSnapshot {
@@ -210,6 +225,8 @@ interface MutableRoomState {
   stateVersion: number;
   eventSeq: number;
   events: RoomEvent[];
+  /** Hash of the last appended event; anchors the next link in the chain. */
+  eventHash: string | null;
 }
 
 /**
@@ -253,6 +270,7 @@ export class RoomController {
       stateVersion: 0,
       eventSeq: 0,
       events: [],
+      eventHash: null,
     });
     room.emit('ROOM_CREATED', {
       at: now,
@@ -293,11 +311,22 @@ export class RoomController {
     return this.state.events.map((event) => ({ ...event }));
   }
 
+  /** Public projection with its own monotonic `publicSeq`. */
+  get publicEvents(): readonly PublicRoomEvent[] {
+    return publicRoomEvents(this.state.events);
+  }
+
+  /** Verify event ordering and the hash chain. */
+  verifyEventChain(): EventChainVerification {
+    return verifyRoomEventChain(this.state.events);
+  }
+
   /** Record an authoritative match mutation in the room event sequence. */
   recordMatchEvent(
     type: Extract<RoomEventType, 'MATCH_ACTION' | 'MATCH_TICK'>,
     data: {
       at: number;
+      visibility?: EventVisibility;
       actorId?: string;
       seat?: Seat;
       payload?: Readonly<Record<string, unknown>>;
@@ -873,6 +902,7 @@ export class RoomController {
     type: RoomEventType,
     data: {
       at: number;
+      visibility?: EventVisibility;
       actorId?: string;
       seat?: Seat;
       payload?: Readonly<Record<string, unknown>>;
@@ -880,15 +910,22 @@ export class RoomController {
   ): RoomEvent {
     this.state.eventSeq += 1;
     this.state.stateVersion += 1;
-    const event: RoomEvent = {
+    const input: RoomEventHashInput = {
       eventSeq: this.state.eventSeq,
       stateVersion: this.state.stateVersion,
       type,
       at: data.at,
+      visibility: data.visibility ?? defaultEventVisibility(type),
       ...(data.actorId ? { actorId: data.actorId } : {}),
       ...(data.seat ? { seat: data.seat } : {}),
       ...(data.payload ? { payload: data.payload } : {}),
     };
+    const event: RoomEvent = {
+      ...input,
+      previousHash: this.state.eventHash,
+      hash: roomEventHash(input, this.state.eventHash),
+    };
+    this.state.eventHash = event.hash;
     this.state.events.push(event);
     return event;
   }

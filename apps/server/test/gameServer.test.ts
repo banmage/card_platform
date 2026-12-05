@@ -239,6 +239,7 @@ describe('GameServer transport', () => {
 
     await send(fixture.connection1, 'RequestFull', { roomId }, 'full-1');
     const view = fixture.transport1.last('MatchView');
+    expect(view?.syncMode).toBe('FULL');
     expect(view?.view.hand).toHaveLength(13);
   });
 });

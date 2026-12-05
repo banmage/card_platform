@@ -5,6 +5,7 @@ import {
 } from '@card-platform/pig-domain';
 import type { StrategyRef } from '@card-platform/strategy-runtime';
 import type { SeatControlState } from './control';
+import type { EventChainVerification, PublicRoomEvent } from './events';
 import {
   RequestLedger,
   assertExpectedStateVersion,
@@ -61,6 +62,7 @@ function randomSeed(): string {
 function snapshotMessage(room: RoomSnapshot): ServerMessage {
   return {
     type: 'RoomSnapshot',
+    syncMode: 'FULL',
     stateVersion: room.stateVersion,
     eventSeq: room.eventSeq,
     room,
@@ -117,6 +119,14 @@ export class RoomService {
 
   roomEvents(roomId: string): readonly RoomEvent[] {
     return this.requireEntry(roomId).room.events;
+  }
+
+  roomPublicEvents(roomId: string): readonly PublicRoomEvent[] {
+    return this.requireEntry(roomId).room.publicEvents;
+  }
+
+  verifyRoomEvents(roomId: string): EventChainVerification {
+    return this.requireEntry(roomId).room.verifyEventChain();
   }
 
   control(roomId: string): readonly SeatControlState[] | null {
@@ -403,6 +413,7 @@ export class RoomService {
     const view: MatchView = seat ? runtime.viewForSeat(seat) : runtime.viewForObserver();
     return {
       type: 'MatchView',
+      syncMode: 'FULL',
       stateVersion: entry.room.snapshot.stateVersion,
       eventSeq: entry.room.snapshot.eventSeq,
       matchId: runtime.matchId,

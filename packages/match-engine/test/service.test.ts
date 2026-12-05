@@ -477,7 +477,17 @@ describe('RoomService control and lifecycle', () => {
       type: 'MATCH_ACTION',
       stateVersion: after.stateVersion,
       seat: 'S',
+      visibility: 'PUBLIC',
       payload: expect.objectContaining({ action: 'LIGHTING', matchId }),
+    });
+    expect(service.roomPublicEvents(roomId).at(-1)).toMatchObject({
+      type: 'MATCH_ACTION',
+      publicSeq: service.roomPublicEvents(roomId).length,
+    });
+    expect(service.verifyRoomEvents(roomId)).toEqual({
+      valid: true,
+      brokenAt: null,
+      reason: 'OK',
     });
 
     await expectProtocolErrorAsync(
@@ -543,6 +553,23 @@ describe('RoomService control and lifecycle', () => {
         }),
       ]),
     );
+
+    const tickEvent = service
+      .roomEvents(roomId)
+      .filter((event) => event.type === 'MATCH_TICK')
+      .at(-1);
+    expect(tickEvent).toMatchObject({
+      visibility: 'AUDIT_ONLY',
+      payload: expect.objectContaining({ matchId }),
+    });
+    expect(service.roomPublicEvents(roomId).some((event) => event.type === 'MATCH_TICK')).toBe(
+      false,
+    );
+    expect(service.verifyRoomEvents(roomId)).toEqual({
+      valid: true,
+      brokenAt: null,
+      reason: 'OK',
+    });
   });
 
   it('rejects wrong-seat and observer actions through the runtime', async () => {

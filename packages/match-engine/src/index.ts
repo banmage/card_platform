@@ -1,4 +1,5 @@
 export * from './errors';
+export * from './events';
 export * from './room';
 export * from './control';
 export * from './protocol';
