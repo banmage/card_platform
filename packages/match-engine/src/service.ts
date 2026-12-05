@@ -424,6 +424,10 @@ export class RoomService {
         return snapshotMessage(
           entry.room.configureSeat(principalId, request.payload.seat, request.payload, { now }),
         );
+      case 'TransferOwner':
+        return snapshotMessage(
+          entry.room.transferOwner(principalId, request.payload.targetPrincipalId, { now }),
+        );
       case 'SetReady':
         return snapshotMessage(entry.room.setReady(principalId, request.payload.ready, { now }));
       case 'StartMatch': {

@@ -57,6 +57,7 @@ export type ClientMessageType =
   | 'TakeSeat'
   | 'LeaveSeat'
   | 'ConfigureSeat'
+  | 'TransferOwner'
   | 'SetReady'
   | 'StartMatch'
   | 'ActionRequest'
@@ -92,6 +93,11 @@ export interface ConfigureSeatPayload {
   readonly aiBinding?: StrategyRef | null;
   readonly fallbackAiBinding?: StrategyRef | null;
   readonly recommendationBinding?: StrategyRef | null;
+}
+
+export interface TransferOwnerPayload {
+  readonly roomId: string;
+  readonly targetPrincipalId: string;
 }
 
 export interface TakeSeatPayload {
@@ -169,6 +175,7 @@ export type ClientRequest =
   | (ClientRequestBase & { readonly type: 'TakeSeat'; readonly payload: TakeSeatPayload })
   | (ClientRequestBase & { readonly type: 'LeaveSeat'; readonly payload: LeaveSeatPayload })
   | (ClientRequestBase & { readonly type: 'ConfigureSeat'; readonly payload: ConfigureSeatPayload })
+  | (ClientRequestBase & { readonly type: 'TransferOwner'; readonly payload: TransferOwnerPayload })
   | (ClientRequestBase & { readonly type: 'SetReady'; readonly payload: SetReadyPayload })
   | (ClientRequestBase & { readonly type: 'StartMatch'; readonly payload: StartMatchPayload })
   | (ClientRequestBase & { readonly type: 'ActionRequest'; readonly payload: ActionRequestPayload })
@@ -413,6 +420,19 @@ export function parseClientRequest(
                 ),
               }
             : {}),
+        },
+      };
+    case 'TransferOwner':
+      return {
+        ...base,
+        type,
+        payload: {
+          roomId: requireString(payload.roomId, 'roomId'),
+          targetPrincipalId: requireString(
+            payload.targetPrincipalId,
+            'targetPrincipalId',
+            128,
+          ),
         },
       };
     case 'SetReady':

@@ -241,6 +241,53 @@ describe('RoomService lobby commands', () => {
     ).rejects.toThrow(RoomError);
   });
 
+  it('transfers ownership explicitly through the protocol', async () => {
+    const service = new RoomService({ now: () => 1_000 });
+    const created = snapshotOf(
+      await service.handle(
+        'p1',
+        request('CreateRoom', { roomCode: 'ABC123', displayName: 'Owner' }, 'create-1'),
+      ),
+    );
+    const roomId = created.roomId;
+    await service.handle('p2', request('JoinRoom', { roomId, displayName: 'Player 2' }, 'join-p2'));
+
+    await expect(
+      service.handle(
+        'p2',
+        request('TransferOwner', { roomId, targetPrincipalId: 'p1' }, 'transfer-p2'),
+      ),
+    ).rejects.toMatchObject({ code: 'OWNER_REQUIRED' });
+
+    const transferred = snapshotOf(
+      await service.handle(
+        'p1',
+        request('TransferOwner', { roomId, targetPrincipalId: 'p2' }, 'transfer-p1'),
+      ),
+    );
+    expect(transferred.ownerId).toBe('p2');
+    expect(
+      service.roomEvents(roomId).find((event) => event.type === 'OWNER_CHANGED'),
+    ).toMatchObject({
+      payload: expect.objectContaining({ reason: 'EXPLICIT', ownerId: 'p2' }),
+    });
+
+    await expect(
+      service.handle(
+        'p1',
+        request('TransferOwner', { roomId, targetPrincipalId: 'p2' }, 'transfer-back'),
+      ),
+    ).rejects.toMatchObject({ code: 'OWNER_REQUIRED' });
+
+    const returned = snapshotOf(
+      await service.handle(
+        'p2',
+        request('TransferOwner', { roomId, targetPrincipalId: 'p1' }, 'transfer-return'),
+      ),
+    );
+    expect(returned.ownerId).toBe('p1');
+  });
+
   it('rejects observer mutations after the match starts', async () => {
     let clock = 1_000;
     const service = new RoomService({ now: () => clock });

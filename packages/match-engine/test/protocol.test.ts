@@ -88,6 +88,20 @@ describe('protocol envelope validation', () => {
     );
   });
 
+  it('parses explicit owner transfer requests', () => {
+    const parsed = parseClientRequest(
+      request('TransferOwner', { roomId: 'room-1', targetPrincipalId: 'p2' }),
+    );
+    expect(parsed.type).toBe('TransferOwner');
+    if (parsed.type === 'TransferOwner') {
+      expect(parsed.payload).toEqual({ roomId: 'room-1', targetPrincipalId: 'p2' });
+    }
+    expectProtocolError(
+      () => parseClientRequest(request('TransferOwner', { roomId: 'room-1' })),
+      'INVALID_MESSAGE',
+    );
+  });
+
   it('validates seat, seed, and strategy binding fields', () => {
     const parsed = parseClientRequest(
       request('ConfigureSeat', {
