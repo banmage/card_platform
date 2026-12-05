@@ -55,6 +55,8 @@ export class GameServer {
   private readonly maxConnections: number;
   private readonly now: () => number;
   private readonly connections = new Map<string, ConnectionSession>();
+  /** Current connection per principal; a newer socket replaces the old one. */
+  private readonly principalConnections = new Map<string, string>();
 
   constructor(options: GameServerOptions) {
     this.service = options.service;
@@ -70,12 +72,27 @@ export class GameServer {
   }
 
   connect(ticket: string, transport: ServerTransport): ServerConnection {
+    const id = randomUUID();
+    const issued = this.tickets.redeem(ticket, id, this.now());
+
+    const existingId = this.principalConnections.get(issued.principalId);
+    const existing = existingId ? this.connections.get(existingId) : undefined;
+    if (existing) {
+      // A principal owns at most one live socket: retire the old connection
+      // without treating the replacement handover as a disconnect.
+      existing.supersede(4002, 'Replaced by a newer connection');
+      this.connections.delete(existing.id);
+      this.tickets.revoke(existing.ticket);
+    } else if (existingId !== undefined) {
+      this.principalConnections.delete(issued.principalId);
+    }
+
     if (this.connections.size >= this.maxConnections) {
+      this.tickets.revoke(ticket);
       transport.close(1013, 'Connection limit reached');
       throw new ServerError('CONNECTION_LIMIT', 'Server connection limit reached');
     }
-    const id = randomUUID();
-    const issued = this.tickets.redeem(ticket, id, this.now());
+
     const connection = new ConnectionSession(
       id,
       issued.principalId,
@@ -85,6 +102,7 @@ export class GameServer {
       (session) => this.removeConnection(session),
     );
     this.connections.set(id, connection);
+    this.principalConnections.set(issued.principalId, id);
     return connection;
   }
 
@@ -171,8 +189,11 @@ export class GameServer {
   }
 
   private async removeConnection(connection: ConnectionSession): Promise<void> {
+    const isCurrent = this.principalConnections.get(connection.principalId) === connection.id;
     this.connections.delete(connection.id);
     this.tickets.release(connection.ticket, connection.id);
+    if (!isCurrent) return;
+    this.principalConnections.delete(connection.principalId);
     try {
       const response = await this.service.disconnect(connection.principalId);
       if (response.type === 'RoomSnapshot') {
@@ -296,6 +317,13 @@ class ConnectionSession implements ServerConnection {
   }
 
   close(code?: number, reason?: string): void {
+    this.transport.close(code, reason);
+  }
+
+  /** Retire a replaced socket without running the disconnect pipeline. */
+  supersede(code: number, reason: string): void {
+    if (!this.active) return;
+    this.active = false;
     this.transport.close(code, reason);
   }
 

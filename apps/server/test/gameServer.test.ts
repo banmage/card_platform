@@ -159,6 +159,45 @@ describe('GameServer transport', () => {
     expect(() => server.connect(issued.ticket, new MemoryTransport())).not.toThrow();
   });
 
+  it('replaces an existing connection for the same principal without a false disconnect', async () => {
+    const clock = { value: 1_000 };
+    const tickets = new TicketStore({ now: () => clock.value });
+    const service = new RoomService({ now: () => clock.value });
+    const server = new GameServer({ service, tickets, now: () => clock.value });
+
+    const firstTransport = new MemoryTransport();
+    const firstTicket = tickets.issue('p1').ticket;
+    const first = server.connect(firstTicket, firstTransport);
+    await send(first, 'CreateRoom', { roomCode: 'ABC123', displayName: 'Owner' }, 'create-1');
+    const created = firstTransport.last('RoomSnapshot');
+    if (!created) throw new Error('Expected a RoomSnapshot');
+    const roomId = created.room.roomId;
+
+    const oldTicket = tickets.issue('p1').ticket;
+    const secondTransport = new MemoryTransport();
+    const second = server.connect(oldTicket, secondTransport);
+
+    expect(firstTransport.closed).toEqual({
+      code: 4002,
+      reason: 'Replaced by a newer connection',
+    });
+    expect(server.connectionCount).toBe(1);
+    expect(service.room(roomId).members.find((member) => member.principalId === 'p1')?.connected).toBe(
+      true,
+    );
+    expect(() => server.connect(firstTicket, new MemoryTransport())).toThrow(/not recognized/);
+    expect(() => server.connect(oldTicket, new MemoryTransport())).toThrow(/already bound/);
+
+    const before = firstTransport.messages.length;
+    await first.receive(
+      JSON.stringify(request('Heartbeat', { roomId }, 'old-heartbeat')),
+    );
+    expect(firstTransport.messages.length).toBe(before);
+
+    await send(second, 'Heartbeat', { roomId }, 'new-heartbeat');
+    expect(secondTransport.last('RoomSnapshot')?.room.roomId).toBe(roomId);
+  });
+
   it('rejects oversized frames before dispatch', async () => {
     const fixture = createFixture({ maxMessageBytes: 128 });
     const oversized = JSON.stringify({
