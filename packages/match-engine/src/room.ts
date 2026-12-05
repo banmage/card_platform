@@ -18,6 +18,8 @@ export type RoomEventType =
   | 'SEAT_CONFIGURED'
   | 'READY_CHANGED'
   | 'MATCH_STARTED'
+  | 'MATCH_ACTION'
+  | 'MATCH_TICK'
   | 'FORCED_START'
   | 'MATCH_ENDED'
   | 'RETURNED_TO_LOBBY'
@@ -289,6 +291,20 @@ export class RoomController {
 
   get events(): readonly RoomEvent[] {
     return this.state.events.map((event) => ({ ...event }));
+  }
+
+  /** Record an authoritative match mutation in the room event sequence. */
+  recordMatchEvent(
+    type: Extract<RoomEventType, 'MATCH_ACTION' | 'MATCH_TICK'>,
+    data: {
+      at: number;
+      actorId?: string;
+      seat?: Seat;
+      payload?: Readonly<Record<string, unknown>>;
+    },
+  ): RoomEvent {
+    this.assertNotClosed();
+    return this.emit(type, data);
   }
 
   join(

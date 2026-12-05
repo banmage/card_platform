@@ -89,11 +89,13 @@ function actionRequest(
   decisionPoint: string,
   action: Record<string, unknown>,
   requestId: string,
+  expectedStateVersion?: number,
 ): ClientRequest {
   return request(
     'ActionRequest',
     { roomId, matchId, seat, decisionPoint, action },
     requestId,
+    expectedStateVersion,
   );
 }
 
@@ -453,6 +455,48 @@ describe('RoomService control and lifecycle', () => {
     expect(played.phase).toBe('PLAYING');
     expect(played.playedCards.length).toBeGreaterThanOrEqual(1);
     expect(played.turnSeat === 'S' || played.turnSeat === 'E').toBe(true);
+  });
+
+  it('advances stateVersion for match actions and rejects stale action versions', async () => {
+    let clock = 1_000;
+    const service = new RoomService({ now: () => clock });
+    const { roomId, started } = await createStartedRoom(service);
+    const matchId = started.matchId;
+    if (matchId === null) throw new Error('Expected a match id');
+
+    const before = service.room(roomId);
+    await service.handle(
+      'p1',
+      actionRequest(roomId, matchId, 'S', 'light-s', { kind: 'LIGHTING', cards: [] }, 'light-s'),
+    );
+
+    const after = service.room(roomId);
+    expect(after.stateVersion).toBe(before.stateVersion + 1);
+    expect(after.eventSeq).toBe(before.eventSeq + 1);
+    expect(service.roomEvents(roomId).at(-1)).toMatchObject({
+      type: 'MATCH_ACTION',
+      stateVersion: after.stateVersion,
+      seat: 'S',
+      payload: expect.objectContaining({ action: 'LIGHTING', matchId }),
+    });
+
+    await expectProtocolErrorAsync(
+      () =>
+        service.handle(
+          'p2',
+          actionRequest(
+            roomId,
+            matchId,
+            'E',
+            'light-e-stale',
+            { kind: 'LIGHTING', cards: [] },
+            'light-e-stale',
+            before.stateVersion,
+          ),
+        ),
+      'STALE_STATE',
+    );
+    expect(service.room(roomId).stateVersion).toBe(after.stateVersion);
   });
 
   it('auto-plays on tick after the action deadline and exposes the deadline', async () => {

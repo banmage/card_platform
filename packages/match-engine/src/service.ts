@@ -14,7 +14,7 @@ import {
   type MatchViewMessage,
   type ServerMessage,
 } from './protocol';
-import { RoomController, type RoomConfig, type RoomSnapshot } from './room';
+import { RoomController, type RoomConfig, type RoomEvent, type RoomSnapshot } from './room';
 import { MatchRuntime, type RuntimeSeat } from './runtime';
 import type { MatchView } from './view';
 
@@ -115,6 +115,10 @@ export class RoomService {
     return this.requireEntry(roomId).room.snapshot;
   }
 
+  roomEvents(roomId: string): readonly RoomEvent[] {
+    return this.requireEntry(roomId).room.events;
+  }
+
   control(roomId: string): readonly SeatControlState[] | null {
     return this.rooms.get(roomId)?.runtime?.controlSnapshot ?? null;
   }
@@ -178,7 +182,18 @@ export class RoomService {
       const entry = this.requireEntry(roomId);
       const now = this.options.now();
       entry.room.tick({ now });
-      await entry.runtime?.tick(now);
+      const runtime = entry.runtime;
+      const before = runtime?.stateRevision ?? 0;
+      await runtime?.tick(now);
+      if (runtime && runtime.stateRevision !== before) {
+        entry.room.recordMatchEvent('MATCH_TICK', {
+          at: now,
+          payload: {
+            matchId: runtime.matchId,
+            matchActions: runtime.stateRevision - before,
+          },
+        });
+      }
       return snapshotMessage(entry.room.snapshot);
     });
   }
@@ -255,7 +270,19 @@ export class RoomService {
           ? undefined
           : failProtocol('FORBIDDEN', 'Only the room owner can advance the match');
         const advancing = this.requireRunningRuntime(entry);
+        const before = advancing.stateRevision;
         await advancing.advanceToHuman(400, now);
+        if (advancing.stateRevision !== before) {
+          entry.room.recordMatchEvent('MATCH_ACTION', {
+            at: now,
+            actorId: principalId,
+            payload: {
+              action: 'ADVANCE',
+              matchId: advancing.matchId,
+              matchActions: advancing.stateRevision - before,
+            },
+          });
+        }
         return this.matchViewMessage(entry, principalId);
       }
       case 'FinishMatch':
@@ -280,6 +307,7 @@ export class RoomService {
         if (ownedSeat !== seat) {
           failProtocol('FORBIDDEN', 'Action seat does not match the authenticated principal');
         }
+        const before = runtime.stateRevision;
         if (action.kind === 'LIGHTING') {
           runtime.submitLighting(principalId, action.cards, now);
         } else {
@@ -289,6 +317,18 @@ export class RoomService {
         // point so one client action produces a complete, projectable state.
         if (entry.room.snapshot.phase === 'PLAYING') {
           await runtime.advanceToHuman(400, now);
+        }
+        if (runtime.stateRevision !== before) {
+          entry.room.recordMatchEvent('MATCH_ACTION', {
+            at: now,
+            actorId: principalId,
+            seat,
+            payload: {
+              action: action.kind,
+              matchId,
+              matchActions: runtime.stateRevision - before,
+            },
+          });
         }
         return this.matchViewMessage(entry, principalId);
       }

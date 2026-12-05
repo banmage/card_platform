@@ -59,6 +59,7 @@ export class MatchRuntime {
   private readonly lightingTimeoutMs: number;
   private readonly playTimeoutMs: number;
   private readonly now: () => number;
+  private revision = 0;
 
   private constructor(
     matchId: string,
@@ -142,6 +143,11 @@ export class MatchRuntime {
     return this.control.events;
   }
 
+  /** Monotonic count of applied match mutations (not decision bookkeeping). */
+  get stateRevision(): number {
+    return this.revision;
+  }
+
   get aiSchedulingPaused(): boolean {
     return this.control.aiSchedulingPaused;
   }
@@ -186,6 +192,7 @@ export class MatchRuntime {
     this.claimDecision(seat, decision, 'HUMAN', now);
     this.controller.submitLighting(seat, cards);
     this.settleDecision(seat, decision, 'HUMAN', now);
+    this.revision += 1;
     this.control.tick(now);
     return this.viewForSeat(seat);
   }
@@ -205,6 +212,7 @@ export class MatchRuntime {
     this.claimDecision(seat, decision, 'HUMAN', now);
     await this.controller.playCard(seat, card);
     this.settleDecision(seat, decision, 'HUMAN', now);
+    this.revision += 1;
     this.control.tick(now);
     return this.viewForSeat(seat);
   }
@@ -275,6 +283,7 @@ export class MatchRuntime {
           .chooseLighting(this.controller.handFor(seat));
         this.controller.submitLighting(seat, choice.cards);
         this.settleDecision(seat, decision, 'AI', now);
+        this.revision += 1;
         changed = true;
       }
       this.control.tick(now);
@@ -285,6 +294,7 @@ export class MatchRuntime {
     if (state.phase !== 'PLAYING') return false;
     if (state.currentTrick.length === 4) {
       await this.controller.settleCurrentTrick();
+      this.revision += 1;
       this.control.tick(now);
       return true;
     }
@@ -308,8 +318,10 @@ export class MatchRuntime {
       this.claimDecision(seat, decision, 'AI', now);
       await this.controller.playCard(seat, card);
       this.settleDecision(seat, decision, 'AI', now);
+      this.revision += 1;
     } else {
       await this.controller.advanceAi();
+      this.revision += 1;
     }
     this.control.tick(now);
     return true;
@@ -439,6 +451,7 @@ export class MatchRuntime {
         cards: [],
       });
       this.controller.submitLighting(seat, []);
+      this.revision += 1;
       return;
     }
     if (state.phase === 'PLAYING' && state.turnSeat === seat && state.currentTrick.length < 4) {
@@ -454,6 +467,7 @@ export class MatchRuntime {
         card,
       });
       await this.controller.playCard(seat, card);
+      this.revision += 1;
       return;
     }
     // The state moved on before this decision could act; close it without an
