@@ -8,12 +8,15 @@ import {
   type ServerConnection,
   type ServerTransport,
 } from './gameServer';
+import { ServerError } from './errors';
+import type { SessionStore } from './sessions';
 
 export interface TicketIdentity {
   readonly principalId: string;
 }
 
-export type TicketIssuer = (request: IncomingMessage) => TicketIdentity | null;
+export type IdentityIssuer = (request: IncomingMessage) => TicketIdentity | null;
+export type TicketIssuer = IdentityIssuer;
 
 export interface MatchServerOptions extends GameServerOptions {
   readonly port: number;
@@ -21,6 +24,10 @@ export interface MatchServerOptions extends GameServerOptions {
   readonly path?: string;
   readonly allowedOrigins?: readonly string[];
   readonly issueTicket?: TicketIssuer;
+  /** Issues a reconnect session after authenticating an HTTP request. */
+  readonly issueSession?: IdentityIssuer;
+  /** Enables bearer-session exchange for tickets and session rotation. */
+  readonly sessions?: SessionStore;
   readonly tickIntervalMs?: number;
 }
 
@@ -79,6 +86,7 @@ export async function startMatchServer(options: MatchServerOptions): Promise<Run
       ? setInterval(() => {
           if (ticking) return;
           ticking = true;
+          options.sessions?.sweep();
           void gameServer.tickAll().finally(() => {
             ticking = false;
           });
@@ -163,6 +171,10 @@ async function handleHttpRequest(
   gameServer: GameServer,
 ): Promise<void> {
   const url = requestUrl(request);
+  if (!originAllowed(request, options.allowedOrigins)) {
+    writeJson(response, 403, { error: 'Origin not allowed' });
+    return;
+  }
   applyCors(request, response, options.allowedOrigins);
 
   if (request.method === 'OPTIONS') {
@@ -174,7 +186,70 @@ async function handleHttpRequest(
     writeJson(response, 200, { ok: true, connections: gameServer.connectionCount });
     return;
   }
+  if (request.method === 'POST' && url.pathname === '/sessions') {
+    if (!options.sessions || !options.issueSession) {
+      writeJson(response, 404, { error: 'Session issuing is not enabled' });
+      return;
+    }
+    try {
+      const identity = options.issueSession(request);
+      if (!identity || !identity.principalId.trim()) {
+        writeJson(response, 401, { error: 'Authentication required' });
+        return;
+      }
+      writeSecretJson(response, 201, options.sessions.issue(identity.principalId));
+    } catch {
+      writeJson(response, 500, { error: 'Could not issue a session' });
+    }
+    return;
+  }
+  if (request.method === 'POST' && url.pathname === '/sessions/rotate') {
+    if (!options.sessions) {
+      writeJson(response, 404, { error: 'Session rotation is not enabled' });
+      return;
+    }
+    const token = bearerToken(request);
+    if (!token) {
+      writeJson(response, 401, { error: 'A session bearer token is required' });
+      return;
+    }
+    try {
+      writeSecretJson(response, 201, options.sessions.rotate(token));
+    } catch (error) {
+      writeSessionError(response, error, 'Could not rotate the session');
+    }
+    return;
+  }
+  if (request.method === 'DELETE' && url.pathname === '/sessions') {
+    if (!options.sessions) {
+      writeJson(response, 404, { error: 'Session revocation is not enabled' });
+      return;
+    }
+    const token = bearerToken(request);
+    if (!token) {
+      writeJson(response, 401, { error: 'A session bearer token is required' });
+      return;
+    }
+    options.sessions.revoke(token);
+    response.writeHead(204);
+    response.end();
+    return;
+  }
   if (request.method === 'POST' && url.pathname === '/tickets') {
+    const sessionToken = bearerToken(request);
+    if (sessionToken) {
+      if (!options.sessions) {
+        writeJson(response, 401, { error: 'Session authentication is not enabled' });
+        return;
+      }
+      try {
+        const identity = options.sessions.authenticate(sessionToken);
+        writeSecretJson(response, 201, options.tickets.issue(identity.principalId));
+      } catch (error) {
+        writeSessionError(response, error, 'Could not issue a ticket');
+      }
+      return;
+    }
     if (!options.issueTicket) {
       writeJson(response, 404, { error: 'Ticket issuing is not enabled' });
       return;
@@ -186,7 +261,7 @@ async function handleHttpRequest(
         return;
       }
       const ticket = options.tickets.issue(identity.principalId);
-      writeJson(response, 201, ticket);
+      writeSecretJson(response, 201, ticket);
     } catch {
       writeJson(response, 500, { error: 'Could not issue a ticket' });
     }
@@ -246,8 +321,39 @@ function applyCors(
   if (allowedOrigins && !allowedOrigins.includes(origin)) return;
   response.setHeader('Access-Control-Allow-Origin', origin);
   response.setHeader('Vary', 'Origin');
-  response.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  response.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Principal-Id');
+  response.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+  response.setHeader(
+    'Access-Control-Allow-Headers',
+    'Content-Type, X-Principal-Id, Authorization',
+  );
+}
+
+function bearerToken(request: IncomingMessage): string | null {
+  const header = request.headers.authorization;
+  if (!header) return null;
+  const match = /^Bearer\s+(.+)$/i.exec(header);
+  const token = match?.[1]?.trim();
+  return token ? token : null;
+}
+
+function writeSessionError(
+  response: ServerResponse,
+  error: unknown,
+  fallback: string,
+): void {
+  if (
+    error instanceof ServerError &&
+    (error.code === 'INVALID_SESSION' || error.code === 'SESSION_EXPIRED')
+  ) {
+    writeJson(response, 401, { error: error.code });
+    return;
+  }
+  writeJson(response, 500, { error: fallback });
+}
+
+function writeSecretJson(response: ServerResponse, status: number, body: unknown): void {
+  response.setHeader('Cache-Control', 'no-store');
+  writeJson(response, status, body);
 }
 
 function writeJson(response: ServerResponse, status: number, body: unknown): void {

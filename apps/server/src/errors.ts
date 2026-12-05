@@ -3,6 +3,8 @@ export type ServerErrorCode =
   | 'TICKET_EXPIRED'
   | 'TICKET_IN_USE'
   | 'TICKET_REVOKED'
+  | 'INVALID_SESSION'
+  | 'SESSION_EXPIRED'
   | 'CONNECTION_LIMIT';
 
 /** Transport-level failure raised before a client request reaches RoomService. */

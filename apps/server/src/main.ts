@@ -2,6 +2,7 @@ import process from 'node:process';
 import { RoomService } from '@card-platform/match-engine';
 import {
   FileRoomRecoveryStore,
+  SessionStore,
   TicketStore,
   TokenBucketRateLimiter,
   startMatchServer,
@@ -53,12 +54,14 @@ if (recoveryStore) {
   console.log(`restored ${restored} room(s) from ${recoveryDirectory}`);
 }
 const tickets = new TicketStore({ ttlMs: ticketTtlMs });
+const sessionTtlMs = positiveNumberEnv('CARD_PLATFORM_SESSION_TTL_MS', 12 * 60 * 60 * 1_000);
+const sessions = new SessionStore({ ttlMs: sessionTtlMs });
 const rateLimiter = new TokenBucketRateLimiter({
   capacity: numberEnv('CARD_PLATFORM_RATE_CAPACITY', 30),
   refillPerSecond: numberEnv('CARD_PLATFORM_RATE_REFILL_PER_SECOND', 10),
 });
 
-const issueTicket = devTickets
+const issueIdentity = devTickets
   ? (request: import('node:http').IncomingMessage): TicketIdentity | null => {
       const header = request.headers['x-principal-id'];
       const principalId =
@@ -72,22 +75,24 @@ const issueTicket = devTickets
 const running = await startMatchServer({
   service,
   tickets,
+  sessions,
   rateLimiter,
   port,
   host,
   maxMessageBytes,
   tickIntervalMs,
   ...(allowedOrigins && allowedOrigins.length > 0 ? { allowedOrigins } : {}),
-  ...(issueTicket ? { issueTicket } : {}),
+  ...(issueIdentity ? { issueTicket: issueIdentity, issueSession: issueIdentity } : {}),
 });
 
 console.log(`card-platform server listening on ${running.url}`);
 console.log(`  health:   GET  ${running.url}/healthz`);
 console.log(`  websocket:     ws://${host}:${running.port}/ws?ticket=<ticket>`);
 if (devTickets) {
-  console.log('  dev ticket: POST /tickets with X-Principal-Id (development only)');
+  console.log('  dev session: POST /sessions with X-Principal-Id (development only)');
+  console.log('  dev ticket:  POST /tickets with X-Principal-Id or Authorization: Bearer <session>');
 } else {
-  console.log('  ticket issuing disabled; set CARD_PLATFORM_DEV_TICKETS=1 for local development');
+  console.log('  session/ticket issuing disabled; set CARD_PLATFORM_DEV_TICKETS=1 for local development');
 }
 
 let closing = false;
