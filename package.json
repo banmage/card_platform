@@ -12,6 +12,7 @@
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "typecheck:web": "npm run typecheck --workspace @card-platform/web",
+    "dev": "npm run dev:web",
     "dev:server": "tsx apps/server/src/main.ts",
     "dev:web": "npm run dev --workspace @card-platform/web",
     "build:web": "npm run build --workspace @card-platform/web",

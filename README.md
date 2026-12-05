@@ -34,7 +34,9 @@ docs/                 # 规则、设计、计划、ADR 与接口规格
 ```bash
 npm install
 
-# 本地牌桌
+# 本地牌桌（npm run dev 同义）
+npm run dev
+# 或显式指定
 npm run dev:web
 
 # 本地服务端（开发取票）

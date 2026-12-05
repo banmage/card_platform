@@ -5,7 +5,7 @@ Vue 3 + Vite + TypeScript 的本地牌桌与策略包面板。规则和策略来
 ## 命令
 
 ```bash
-npm run dev:web        # http://localhost:5173
+npm run dev            # http://localhost:5173（根目录 alias，等同 npm run dev:web）
 npm run typecheck:web
 npm run build:web
 npm run test --workspace @card-platform/web
