@@ -219,6 +219,7 @@ describe('GameServer transport', () => {
 
     fixture.clock.value = 5_000;
     fixture.connection2.disconnect();
+    await fixture.server.idle();
     expect(fixture.server.connectionCount).toBe(1);
     expect(fixture.service.room(roomId).members.find((m) => m.principalId === 'p2')?.connected).toBe(
       false,

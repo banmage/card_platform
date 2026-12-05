@@ -94,7 +94,7 @@ export async function startMatchServer(options: MatchServerOptions): Promise<Run
     url: `http://${host}:${port}`,
     async close(): Promise<void> {
       if (timer) clearInterval(timer);
-      gameServer.shutdown();
+      await gameServer.shutdown();
       for (const client of webSocketServer.clients) client.terminate();
       await new Promise<void>((resolve) => {
         webSocketServer.close(() => resolve());

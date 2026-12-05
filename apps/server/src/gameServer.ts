@@ -102,11 +102,17 @@ export class GameServer {
     await Promise.all(this.service.roomIds.map((roomId) => this.tick(roomId)));
   }
 
-  shutdown(): void {
+  /** Wait for room command queues to drain (useful for tests and shutdown). */
+  async idle(): Promise<void> {
+    await Promise.all(this.service.roomIds.map((roomId) => this.service.idle(roomId)));
+  }
+
+  async shutdown(): Promise<void> {
     for (const connection of [...this.connections.values()]) {
       connection.close(1001, 'Server shutting down');
       connection.disconnect();
     }
+    await this.idle();
   }
 
   private async process(connection: ConnectionSession, raw: unknown): Promise<void> {
@@ -164,11 +170,11 @@ export class GameServer {
     }
   }
 
-  private removeConnection(connection: ConnectionSession): void {
+  private async removeConnection(connection: ConnectionSession): Promise<void> {
     this.connections.delete(connection.id);
     this.tickets.release(connection.ticket, connection.id);
     try {
-      const response = this.service.disconnect(connection.principalId);
+      const response = await this.service.disconnect(connection.principalId);
       if (response.type === 'RoomSnapshot') {
         this.broadcastRoom(response.room.roomId, {});
       }

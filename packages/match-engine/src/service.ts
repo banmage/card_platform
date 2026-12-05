@@ -85,6 +85,8 @@ export class RoomService {
     >;
   private readonly rooms = new Map<string, RoomEntry>();
   private readonly ledger = new RequestLedger<ServerMessage>();
+  /** One serial queue per room (and per-create scope) for commands and ticks. */
+  private readonly queues = new Map<string, Promise<void>>();
   private seq = 0;
 
   constructor(options: RoomServiceOptions = {}) {
@@ -132,40 +134,58 @@ export class RoomService {
   }
 
   /**
-   * Handle one authenticated command. Repeated `requestId` values in the same
-   * scope return the original response and do not re-apply the mutation.
+   * Handle one authenticated command. Commands for the same room are serialized
+   * by a per-room queue; repeated `requestId` values in the same scope return
+   * the original response and do not re-apply the mutation, including when the
+   * duplicate arrives while the first request is still in flight.
    */
   async handle(principalId: string, request: ClientRequest): Promise<ServerMessage> {
     if (!principalId.trim()) failProtocol('FORBIDDEN', 'An authenticated principal is required');
-    const scope = this.scopeFor(principalId, request);
+    const roomId = request.type === 'CreateRoom' ? null : this.roomIdOf(request);
+    const scope = roomId === null ? `create:${principalId}` : `room:${roomId}:${principalId}`;
+    const queueKey = roomId ?? `create:${principalId}`;
     const cached = this.ledger.get(scope, request.requestId);
     if (cached) return cached.result;
-    const result = await this.dispatch(principalId, request);
-    this.ledger.record(scope, request.requestId, result, this.options.now());
-    return result;
+    return this.enqueue(queueKey, async () => {
+      const duplicate = this.ledger.get(scope, request.requestId);
+      if (duplicate) return duplicate.result;
+      const result = await this.dispatch(principalId, request);
+      this.ledger.record(scope, request.requestId, result, this.options.now());
+      return result;
+    });
   }
 
   /** Server-side disconnect notification; not a client message. */
-  disconnect(principalId: string): ServerMessage {
+  async disconnect(principalId: string): Promise<ServerMessage> {
     const entry = this.findEntryByMember(principalId);
     if (!entry) failProtocol('FORBIDDEN', 'Principal is not in a room');
-    const now = this.options.now();
     const roomId = entry.room.snapshot.roomId;
-    const seat = this.seatOf(entry.room.snapshot, principalId);
-    entry.room.markDisconnected(principalId, { now });
-    if (entry.runtime && seat && entry.runtime.seatForPrincipal(principalId)) {
-      entry.runtime.markDisconnected(principalId, now);
-    }
-    return snapshotMessage(this.rooms.get(roomId)!.room.snapshot);
+    return this.enqueue(roomId, async () => {
+      const current = this.requireEntry(roomId);
+      const now = this.options.now();
+      const seat = this.seatOf(current.room.snapshot, principalId);
+      current.room.markDisconnected(principalId, { now });
+      if (current.runtime && seat && current.runtime.seatForPrincipal(principalId)) {
+        current.runtime.markDisconnected(principalId, now);
+      }
+      return snapshotMessage(current.room.snapshot);
+    });
   }
 
   /** Server-side timer tick for owner transfer, action deadlines and takeover. */
   async tick(roomId: string): Promise<ServerMessage> {
-    const entry = this.requireEntry(roomId);
-    const now = this.options.now();
-    entry.room.tick({ now });
-    await entry.runtime?.tick(now);
-    return snapshotMessage(entry.room.snapshot);
+    return this.enqueue(roomId, async () => {
+      const entry = this.requireEntry(roomId);
+      const now = this.options.now();
+      entry.room.tick({ now });
+      await entry.runtime?.tick(now);
+      return snapshotMessage(entry.room.snapshot);
+    });
+  }
+
+  /** Wait for all queued commands for a room to finish. */
+  async idle(roomId: string): Promise<void> {
+    await this.enqueue(roomId, async () => undefined);
   }
 
   private async dispatch(principalId: string, request: ClientRequest): Promise<ServerMessage> {
@@ -361,9 +381,18 @@ export class RoomService {
     return runtime;
   }
 
-  private scopeFor(principalId: string, request: ClientRequest): string {
-    if (request.type === 'CreateRoom') return `create:${principalId}`;
-    return `room:${this.roomIdOf(request)}:${principalId}`;
+  private enqueue<T>(key: string, task: () => Promise<T>): Promise<T> {
+    const previous = this.queues.get(key) ?? Promise.resolve();
+    const result = previous.then(task);
+    const tail = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.queues.set(key, tail);
+    void tail.then(() => {
+      if (this.queues.get(key) === tail) this.queues.delete(key);
+    });
+    return result;
   }
 
   private roomIdOf(request: Exclude<ClientRequest, { type: 'CreateRoom' }>): string {

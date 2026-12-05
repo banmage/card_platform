@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { getLegalCards } from '@card-platform/pig-domain';
+import { createFallbackStrategySession, getLegalCards } from '@card-platform/pig-domain';
 import {
   ControlError,
   PROTOCOL_VERSION,
@@ -254,6 +254,76 @@ describe('RoomService lobby commands', () => {
   });
 });
 
+describe('RoomService command serialization', () => {
+  it('coalesces a duplicate requestId that arrives while the first is in flight', async () => {
+    const service = new RoomService({ now: () => 1_000 });
+    const created = snapshotOf(
+      await service.handle(
+        'p1',
+        request('CreateRoom', { roomCode: 'ABC123', displayName: 'Owner' }, 'create-1'),
+      ),
+    );
+    const roomId = created.roomId;
+    const join = () =>
+      service.handle('p2', request('JoinRoom', { roomId, displayName: 'Player 2' }, 'join-duplicate'));
+
+    const [first, second] = await Promise.all([join(), join()]);
+
+    expect(first).toEqual(second);
+    expect(
+      service.room(roomId).members.filter((member) => member.principalId === 'p2'),
+    ).toHaveLength(1);
+  });
+
+  it('queues a tick behind an in-flight room command', async () => {
+    let releaseStrategy!: () => void;
+    const strategyGate = new Promise<void>((resolve) => {
+      releaseStrategy = resolve;
+    });
+    let strategyRequested!: () => void;
+    const requested = new Promise<void>((resolve) => {
+      strategyRequested = resolve;
+    });
+    const service = new RoomService({
+      now: () => 1_000,
+      resolveStrategy: async () => {
+        strategyRequested();
+        await strategyGate;
+        return createFallbackStrategySession();
+      },
+    });
+
+    const created = snapshotOf(
+      await service.handle(
+        'p1',
+        request('CreateRoom', { roomCode: 'ABC123', displayName: 'Owner' }, 'create-1'),
+      ),
+    );
+    const roomId = created.roomId;
+    await service.handle('p2', request('JoinRoom', { roomId, displayName: 'Player 2' }, 'join-p2'));
+    await service.handle('p2', request('TakeSeat', { roomId, seat: 'E' }, 'seat-p2'));
+    await service.handle('p1', request('SetReady', { roomId, ready: true }, 'ready-p1'));
+    await service.handle('p2', request('SetReady', { roomId, ready: true }, 'ready-p2'));
+
+    const start = service.handle(
+      'p1',
+      request('StartMatch', { roomId, seed: SEED }, 'start-queued'),
+    );
+    await requested;
+    let tickFinished = false;
+    const tick = service.tick(roomId).then(() => {
+      tickFinished = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(tickFinished).toBe(false);
+
+    releaseStrategy();
+    await start;
+    await tick;
+    expect(tickFinished).toBe(true);
+  });
+});
+
 describe('RoomService control and lifecycle', () => {
   it('composes disconnect, AI takeover and reconnect through the service', async () => {
     let clock = 1_000;
@@ -261,7 +331,7 @@ describe('RoomService control and lifecycle', () => {
     const { roomId } = await createStartedRoom(service);
 
     clock = 5_000;
-    service.disconnect('p2');
+    await service.disconnect('p2');
     expect(service.room(roomId).members.find((member) => member.principalId === 'p2')?.connected).toBe(
       false,
     );
@@ -288,7 +358,7 @@ describe('RoomService control and lifecycle', () => {
     const { roomId } = await createStartedRoom(service);
 
     clock = 5_000;
-    service.disconnect('p2');
+    await service.disconnect('p2');
     clock = 65_000;
     await service.tick(roomId);
     expect(service.control(roomId)?.find((seat) => seat.seat === 'E')?.kind).toBe('PERMANENT_AI');
@@ -472,8 +542,8 @@ describe('RoomService control and lifecycle', () => {
     expect(advanced.type).toBe('MatchView');
   });
 
-  it('rejects disconnect notifications from principals outside any room', () => {
+  it('rejects disconnect notifications from principals outside any room', async () => {
     const service = new RoomService({ now: () => 1_000 });
-    expectProtocolError(() => service.disconnect('ghost'), 'FORBIDDEN');
+    await expectProtocolErrorAsync(() => service.disconnect('ghost'), 'FORBIDDEN');
   });
 });
