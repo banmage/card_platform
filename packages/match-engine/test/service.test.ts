@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createFallbackStrategySession, getLegalCards } from '@card-platform/pig-domain';
+import { canonicalJson, sha256Hex, type JsonValue } from '@card-platform/strategy-runtime';
 import {
   ControlError,
   PROTOCOL_VERSION,
@@ -8,6 +9,7 @@ import {
   RoomService,
   type ClientRequest,
   type ProtocolErrorCode,
+  type RoomRecoverySnapshot,
 } from '../src';
 
 const SEED = '0'.repeat(63) + '1';
@@ -62,6 +64,11 @@ function snapshotOf(message: HandleResult) {
 function matchViewOf(message: HandleResult) {
   if (message.type !== 'MatchView') throw new Error(`Expected MatchView, got ${message.type}`);
   return message.view;
+}
+
+function rehash(snapshot: RoomRecoverySnapshot): RoomRecoverySnapshot {
+  const { hash: _hash, ...content } = snapshot;
+  return { ...content, hash: sha256Hex(canonicalJson(content as unknown as JsonValue)) };
 }
 
 async function createStartedRoom(service: RoomService) {
@@ -719,5 +726,98 @@ describe('RoomService control and lifecycle', () => {
   it('rejects disconnect notifications from principals outside any room', async () => {
     const service = new RoomService({ now: () => 1_000 });
     await expectProtocolErrorAsync(() => service.disconnect('ghost'), 'FORBIDDEN');
+  });
+});
+
+describe('RoomService recovery', () => {
+  it('exports and restores a playing room with its runtime and event history', async () => {
+    let clock = 1_000;
+    const service = new RoomService({ now: () => clock });
+    const { roomId, started } = await createStartedRoom(service);
+    const matchId = started.matchId;
+    if (matchId === null) throw new Error('Expected a match id');
+
+    await service.handle(
+      'p1',
+      actionRequest(roomId, matchId, 'S', 'light-s', { kind: 'LIGHTING', cards: [] }, 'light-s'),
+    );
+    await service.handle(
+      'p2',
+      actionRequest(roomId, matchId, 'E', 'light-e', { kind: 'LIGHTING', cards: [] }, 'light-e'),
+    );
+    await service.tick(roomId);
+
+    const runtime = service.matchRuntime(roomId);
+    if (!runtime) throw new Error('Expected a runtime');
+    const turnSeat = runtime.state.turnSeat;
+    if (turnSeat !== 'S' && turnSeat !== 'E') throw new Error('Expected a human turn');
+    const principal = turnSeat === 'S' ? 'p1' : 'p2';
+    const turnView = service.matchView(roomId, principal).view;
+    if (turnView.hand === null) throw new Error('Expected a seat hand');
+    const [card] = getLegalCards(
+      turnView.hand,
+      turnView.currentTrick,
+      turnView.litCards.map((entry) => entry.card),
+      turnView.firstLedSuitStatus,
+    );
+    if (card === undefined) throw new Error('Expected a legal card');
+
+    const before = service.room(roomId);
+    const beforeEvents = service.roomEvents(roomId);
+    const beforePublicEvents = service.roomPublicEvents(roomId);
+    const beforeView = service.matchView(roomId, principal).view;
+    const exported = service.exportRoom(roomId);
+
+    const restoredService = new RoomService({ now: () => clock });
+    const restored = await restoredService.restoreRoom(exported);
+
+    expect(restored).toEqual(before);
+    expect(restoredService.roomEvents(roomId)).toEqual(beforeEvents);
+    expect(restoredService.roomPublicEvents(roomId)).toEqual(beforePublicEvents);
+    expect(restoredService.matchView(roomId, principal).view).toEqual(beforeView);
+    expect(restoredService.matchRuntime(roomId)?.matchId).toBe(matchId);
+    expect(restoredService.verifyRoomEvents(roomId)).toEqual({
+      valid: true,
+      brokenAt: null,
+      reason: 'OK',
+    });
+
+    const action = { kind: 'PLAY_CARD', card };
+    await expect(
+      restoredService.handle(
+        principal,
+        actionRequest(roomId, matchId, turnSeat, 'restored-play', action, 'restored-play'),
+      ),
+    ).resolves.toMatchObject({ type: 'MatchView' });
+    await service.handle(
+      principal,
+      actionRequest(roomId, matchId, turnSeat, 'original-play', action, 'original-play'),
+    );
+    expect(restoredService.matchRuntime(roomId)?.state).toEqual(
+      service.matchRuntime(roomId)?.state,
+    );
+  });
+
+  it('rejects tampered, duplicate and runtime-less recovery snapshots', async () => {
+    let clock = 1_000;
+    const service = new RoomService({ now: () => clock });
+    const { roomId } = await createStartedRoom(service);
+    const exported = service.exportRoom(roomId);
+
+    const tampered = structuredClone(exported);
+    (tampered.room.room as { stateVersion: number }).stateVersion += 1;
+    await expectProtocolErrorAsync(
+      () => new RoomService({ now: () => clock }).restoreRoom(tampered),
+      'INVALID_MESSAGE',
+    );
+
+    await expectProtocolErrorAsync(() => service.restoreRoom(exported), 'INVALID_MESSAGE');
+
+    const withoutRuntime = structuredClone(exported);
+    (withoutRuntime as { runtime: null }).runtime = null;
+    await expectProtocolErrorAsync(
+      () => new RoomService({ now: () => clock }).restoreRoom(rehash(withoutRuntime)),
+      'INVALID_MESSAGE',
+    );
   });
 });

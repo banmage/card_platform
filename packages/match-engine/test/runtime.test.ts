@@ -316,4 +316,67 @@ describe('MatchRuntime multi-seat integration', () => {
     expect(runtime.state.phase).toBe('MATCH_END');
     expect(runtime.state.deals).toHaveLength(5);
   });
+
+  it('restores a runtime snapshot and continues from the same decision point', async () => {
+    const clock = 1_000;
+    const original = await MatchRuntime.create({
+      matchId: 'match-7',
+      seats: seats(),
+      seed: SEED,
+      dealLimit: 1,
+      now: () => clock,
+    });
+    original.submitLighting('p-s', [], clock);
+    original.submitLighting('p-e', [], clock);
+    await original.advanceToHuman(400, clock);
+
+    const snapshot = original.exportSnapshot();
+    const restored = MatchRuntime.restore(snapshot, { seats: seats(), now: () => clock });
+
+    expect(restored.state).toEqual(original.state);
+    expect(restored.controlSnapshot).toEqual(original.controlSnapshot);
+    expect(restored.controlEvents).toEqual(original.controlEvents);
+    expect(restored.stateRevision).toBe(original.stateRevision);
+    expect(restored.seatForPrincipal('p-s')).toBe('S');
+
+    const turnSeat = original.state.turnSeat;
+    const principal = principalOf(turnSeat);
+    const view = original.viewForSeat(turnSeat);
+    if (view.hand === null) throw new Error('Expected a seat hand');
+    const [card] = getLegalCards(
+      view.hand,
+      view.currentTrick,
+      view.litCards.map((entry) => entry.card),
+      view.firstLedSuitStatus,
+    );
+    if (card === undefined) throw new Error('Expected a legal card');
+
+    await original.playCard(principal, card, clock);
+    await restored.playCard(principal, card, clock);
+
+    expect(restored.state).toEqual(original.state);
+    expect(restored.stateRevision).toBe(original.stateRevision);
+  });
+
+  it('rejects tampered or mismatched runtime snapshots', async () => {
+    const runtime = await MatchRuntime.create({
+      matchId: 'match-8',
+      seats: seats(),
+      seed: SEED,
+      dealLimit: 1,
+      now: () => 1_000,
+    });
+    const snapshot = runtime.exportSnapshot();
+
+    const tampered = structuredClone(snapshot);
+    (tampered as { revision: number }).revision += 1;
+    expect(() => MatchRuntime.restore(tampered, { seats: seats() })).toThrow(/hash/i);
+
+    const mismatched = seats().map((seat) =>
+      seat.seat === 'S' ? { ...seat, principalId: 'someone-else' } : seat,
+    );
+    expect(() => MatchRuntime.restore(snapshot, { seats: mismatched })).toThrow(
+      /Principal binding mismatch/,
+    );
+  });
 });

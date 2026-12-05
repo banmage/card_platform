@@ -1,18 +1,22 @@
 import {
   MatchController,
+  SEATS,
   createFallbackStrategySession,
   getLegalCards,
   pickTimeoutCard,
   type CardCode,
+  type MatchControllerSnapshot,
   type MatchGameState,
   type Seat,
   type StrategySession,
 } from '@card-platform/pig-domain';
+import { canonicalJson, sha256Hex, type JsonValue } from '@card-platform/strategy-runtime';
 import {
   ControlError,
   ControlTracker,
   type ControlConfig,
   type ControlEvent,
+  type ControlTrackerSnapshot,
   type DecisionActor,
   type DecisionState,
   type SeatControlState,
@@ -38,6 +42,31 @@ export interface MatchRuntimeOptions {
   /** Card-play action deadline. Default: 20000 ms. */
   readonly playTimeoutMs?: number;
   readonly now?: () => number;
+}
+
+export interface RestoreMatchRuntimeOptions {
+  readonly seats: readonly RuntimeSeat[];
+  readonly now?: () => number;
+}
+
+interface MatchRuntimeSnapshotContent {
+  readonly version: 1;
+  readonly matchId: string;
+  readonly revision: number;
+  readonly lightingTimeoutMs: number;
+  readonly playTimeoutMs: number;
+  readonly controller: MatchControllerSnapshot;
+  readonly control: ControlTrackerSnapshot;
+  readonly decisionKeys: readonly { readonly seat: Seat; readonly key: string }[];
+}
+
+/** Tamper-evident runtime snapshot stored by the recovery layer. */
+export interface MatchRuntimeSnapshot extends MatchRuntimeSnapshotContent {
+  readonly hash: string;
+}
+
+function runtimeSnapshotHash(content: MatchRuntimeSnapshotContent): string {
+  return sha256Hex(canonicalJson(content as unknown as JsonValue));
 }
 
 const DEFAULT_LIGHTING_TIMEOUT_MS = 30_000;
@@ -124,6 +153,90 @@ export class MatchRuntime {
       now,
     );
     runtime.syncDecisions(now());
+    return runtime;
+  }
+
+  /** Capture authoritative runtime state for recovery or archival. */
+  exportSnapshot(): MatchRuntimeSnapshot {
+    const content: MatchRuntimeSnapshotContent = {
+      version: 1,
+      matchId: this.matchId,
+      revision: this.revision,
+      lightingTimeoutMs: this.lightingTimeoutMs,
+      playTimeoutMs: this.playTimeoutMs,
+      controller: this.controller.snapshot(),
+      control: this.control.snapshotForRecovery(),
+      decisionKeys: [...this.decisionKeys].map(([seat, key]) => ({ seat, key })),
+    };
+    return { ...content, hash: runtimeSnapshotHash(content) };
+  }
+
+  static restore(
+    snapshot: MatchRuntimeSnapshot,
+    options: RestoreMatchRuntimeOptions,
+  ): MatchRuntime {
+    const { hash, ...content } = snapshot;
+    if (content.version !== 1) {
+      throw new Error(`Unsupported runtime snapshot version: ${String(content.version)}`);
+    }
+    if (runtimeSnapshotHash(content) !== hash) {
+      throw new Error('Match runtime snapshot hash mismatch');
+    }
+    if (!Number.isInteger(content.revision) || content.revision < 0) {
+      throw new Error('Match runtime snapshot revision must be a non-negative integer');
+    }
+    const seats = new Map<Seat, RuntimeSeat>();
+    for (const seat of options.seats) {
+      if (seats.has(seat.seat)) throw new Error(`Duplicate runtime seat ${seat.seat}`);
+      seats.set(seat.seat, seat);
+    }
+    if (seats.size !== SEATS.length) {
+      throw new Error('A restored runtime requires exactly four seats');
+    }
+    const control = ControlTracker.restore(content.control);
+    for (const current of control.snapshot) {
+      const seat = seats.get(current.seat);
+      if (!seat) throw new Error(`Control snapshot references unknown seat ${current.seat}`);
+      if ((seat.principalId ?? null) !== current.principalId) {
+        throw new Error(`Principal binding mismatch for seat ${current.seat}`);
+      }
+    }
+    const strategies = Object.fromEntries(
+      [...seats.values()].map((seat) => [
+        seat.seat,
+        seat.strategy ?? createFallbackStrategySession(),
+      ]),
+    ) as Record<Seat, StrategySession>;
+    const controller = MatchController.restore(content.controller, { strategies });
+    for (const [label, value] of [
+      ['lightingTimeoutMs', content.lightingTimeoutMs],
+      ['playTimeoutMs', content.playTimeoutMs],
+    ] as const) {
+      if (!Number.isInteger(value) || value <= 0) {
+        throw new Error(`${label} in the runtime snapshot must be a positive integer`);
+      }
+    }
+    const principalSeats = new Map<string, Seat>();
+    for (const current of control.snapshot) {
+      if (current.principalId) principalSeats.set(current.principalId, current.seat);
+    }
+    const now = options.now ?? (() => Date.now());
+    const runtime = new MatchRuntime(
+      content.matchId,
+      controller,
+      control,
+      principalSeats,
+      content.lightingTimeoutMs,
+      content.playTimeoutMs,
+      now,
+    );
+    runtime.revision = content.revision;
+    for (const entry of content.decisionKeys) {
+      if (!seats.has(entry.seat)) {
+        throw new Error(`Decision key references unknown seat ${entry.seat}`);
+      }
+      runtime.decisionKeys.set(entry.seat, entry.key);
+    }
     return runtime;
   }
 

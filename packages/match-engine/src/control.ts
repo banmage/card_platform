@@ -97,6 +97,14 @@ export interface ControlEvent {
   readonly payload?: Readonly<Record<string, unknown>>;
 }
 
+/** Recoverable control state, including the full internal control log. */
+export interface ControlTrackerSnapshot {
+  readonly version: 1;
+  readonly config: NormalizedControlConfig;
+  readonly seats: readonly SeatControlState[];
+  readonly events: readonly ControlEvent[];
+}
+
 interface MutableSeatControl {
   seat: Seat;
   principalId: string | null;
@@ -170,6 +178,47 @@ export class ControlTracker {
         reconnectDeadline: null,
         currentDecision: null,
       });
+    }
+    return tracker;
+  }
+
+  /** Capture control state and the internal event log for recovery. */
+  snapshotForRecovery(): ControlTrackerSnapshot {
+    return structuredClone({
+      version: 1,
+      config: this.config,
+      seats: this.snapshot,
+      events: this.log,
+    });
+  }
+
+  static restore(snapshot: ControlTrackerSnapshot): ControlTracker {
+    if (snapshot.version !== 1) {
+      failControl(
+        'CONTROL_INVALID_ARGUMENT',
+        `Unsupported control snapshot version: ${String(snapshot.version)}`,
+      );
+    }
+    const tracker = new ControlTracker(normalizeConfig(snapshot.config));
+    for (const current of snapshot.seats) {
+      if (tracker.seats.has(current.seat)) {
+        failControl('CONTROL_INVALID_ARGUMENT', `Duplicate seat ${current.seat} in control snapshot`);
+      }
+      tracker.seats.set(current.seat, {
+        ...structuredClone(current),
+        currentDecision: cloneDecision(current.currentDecision),
+      });
+    }
+    let previousSeq = 0;
+    for (const event of snapshot.events) {
+      if (event.seq !== previousSeq + 1) {
+        failControl(
+          'CONTROL_INVALID_ARGUMENT',
+          `Control snapshot event sequence is not monotonic at ${event.seq}`,
+        );
+      }
+      previousSeq = event.seq;
+      tracker.log.push(structuredClone(event));
     }
     return tracker;
   }

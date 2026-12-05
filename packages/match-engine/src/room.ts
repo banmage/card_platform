@@ -121,6 +121,17 @@ export interface RoomSnapshot {
   readonly eventSeq: number;
 }
 
+/** Recoverable room aggregate including the full hashed event log. */
+export interface RoomControllerSnapshot {
+  readonly version: 1;
+  readonly room: RoomSnapshot;
+  readonly ownerDisconnectedAt: number | null;
+  /** Server-only match seed; never part of the public room snapshot. */
+  readonly matchSeed: string | null;
+  readonly events: readonly RoomEvent[];
+  readonly eventHash: string | null;
+}
+
 export interface CreateRoomOptions {
   readonly roomId: string;
   readonly roomCode: string;
@@ -328,6 +339,78 @@ export class RoomController {
   /** Verify event ordering and the hash chain. */
   verifyEventChain(): EventChainVerification {
     return verifyRoomEventChain(this.state.events);
+  }
+
+  /** Capture the room aggregate and event log for recovery. */
+  snapshotForRecovery(): RoomControllerSnapshot {
+    return structuredClone({
+      version: 1,
+      room: this.snapshot,
+      ownerDisconnectedAt: this.state.ownerDisconnectedAt,
+      matchSeed: this.state.matchSeed,
+      events: this.state.events,
+      eventHash: this.state.eventHash,
+    });
+  }
+
+  static restore(snapshot: RoomControllerSnapshot): RoomController {
+    if (snapshot.version !== 1) {
+      failRoom('INVALID_ARGUMENT', `Unsupported room snapshot version: ${String(snapshot.version)}`);
+    }
+    const verification = verifyRoomEventChain(snapshot.events);
+    if (!verification.valid) {
+      failRoom('INVALID_ARGUMENT', 'Room event chain verification failed', {
+        brokenAt: verification.brokenAt,
+        reason: verification.reason,
+      });
+    }
+    const last = snapshot.events.at(-1);
+    const lastVersion = last?.stateVersion ?? 0;
+    const lastSeq = last?.eventSeq ?? 0;
+    const lastHash = last?.hash ?? null;
+    if (
+      snapshot.room.stateVersion !== lastVersion ||
+      snapshot.room.eventSeq !== lastSeq ||
+      snapshot.eventHash !== lastHash
+    ) {
+      failRoom('INVALID_ARGUMENT', 'Room snapshot counters do not match the event log');
+    }
+    const room = structuredClone(snapshot.room);
+    const members = new Map<string, RoomMember>();
+    for (const member of room.members) {
+      if (members.has(member.principalId)) {
+        failRoom('INVALID_ARGUMENT', `Duplicate room member ${member.principalId}`);
+      }
+      members.set(member.principalId, { ...member });
+    }
+    const seats = {} as Record<Seat, SeatState>;
+    for (const seat of room.seats) {
+      if (!SEATS.includes(seat.seat) || seats[seat.seat]) {
+        failRoom('INVALID_ARGUMENT', `Invalid or duplicate room seat ${String(seat.seat)}`);
+      }
+      seats[seat.seat] = { ...seat };
+    }
+    for (const seat of SEATS) {
+      if (!seats[seat]) failRoom('INVALID_ARGUMENT', `Room snapshot is missing seat ${seat}`);
+    }
+    return new RoomController({
+      roomId: room.roomId,
+      roomCode: room.roomCode,
+      phase: room.phase,
+      ownerId: room.ownerId,
+      ownerDisconnectedAt: snapshot.ownerDisconnectedAt,
+      createdAt: room.createdAt,
+      config: { ...room.config },
+      members,
+      seats,
+      frozenSeats: room.frozenSeats?.map((seat) => ({ ...seat })) ?? null,
+      matchId: room.matchId,
+      matchSeed: snapshot.matchSeed,
+      stateVersion: room.stateVersion,
+      eventSeq: room.eventSeq,
+      events: snapshot.events.map((event) => structuredClone(event)),
+      eventHash: snapshot.eventHash,
+    });
   }
 
   /** Record an authoritative match mutation in the room event sequence. */

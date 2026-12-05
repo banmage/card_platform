@@ -397,3 +397,38 @@ describe('RoomController observers and owner lifecycle', () => {
     expectRoomError(() => room.leave('p1', { now: 1_400 }), 'ROOM_CLOSED');
   });
 });
+
+describe('RoomController recovery', () => {
+  it('round-trips the room aggregate and its hashed event log', () => {
+    const room = createRoom();
+    room.join('p2', 'Player 2', { now: 1_100 });
+    room.takeSeat('p2', 'E', { now: 1_200 });
+    room.setReady('p1', true, { now: 1_300 });
+    room.setReady('p2', true, { now: 1_400 });
+    room.startMatch('p1', { seed: SEED, now: 1_500 });
+    room.markDisconnected('p2', { now: 1_600 });
+
+    const snapshot = room.snapshotForRecovery();
+    const restored = RoomController.restore(snapshot);
+
+    expect(restored.snapshot).toEqual(room.snapshot);
+    expect(restored.events).toEqual(room.events);
+    expect(restored.verifyEventChain()).toEqual({ valid: true, brokenAt: null, reason: 'OK' });
+
+    // The match seed is private recovery data, not part of the public snapshot.
+    expect(snapshot.matchSeed).toBe(SEED);
+    expect('matchSeed' in restored.snapshot).toBe(false);
+
+    const next = restored.markConnected('p2', { now: 1_700 });
+    expect(next.stateVersion).toBe(room.snapshot.stateVersion + 1);
+    expect(restored.verifyEventChain().valid).toBe(true);
+  });
+
+  it('rejects a recovery snapshot with a broken event chain', () => {
+    const room = createRoom();
+    const tampered = structuredClone(room.snapshotForRecovery());
+    (tampered.events as unknown as Array<{ hash: string }>)[0].hash = '0'.repeat(64);
+
+    expectRoomError(() => RoomController.restore(tampered), 'INVALID_ARGUMENT');
+  });
+});

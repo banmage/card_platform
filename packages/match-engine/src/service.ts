@@ -4,6 +4,7 @@ import {
   type StrategySession,
 } from '@card-platform/pig-domain';
 import type { StrategyRef } from '@card-platform/strategy-runtime';
+import { canonicalJson, sha256Hex, type JsonValue } from '@card-platform/strategy-runtime';
 import type { SeatControlState } from './control';
 import type { EventChainVerification, PublicRoomEvent } from './events';
 import {
@@ -18,10 +19,11 @@ import {
 import {
   RoomController,
   type RoomConfig,
+  type RoomControllerSnapshot,
   type RoomEvent,
   type RoomSnapshot,
 } from './room';
-import { MatchRuntime, type RuntimeSeat } from './runtime';
+import { MatchRuntime, type MatchRuntimeSnapshot, type RuntimeSeat } from './runtime';
 import type { MatchView } from './view';
 
 export interface RoomServiceOptions {
@@ -50,6 +52,23 @@ interface RoomEntry {
   runtime: MatchRuntime | null;
   /** Number of runtime control events already mirrored into the room log. */
   controlEventSeq: number;
+}
+
+interface RoomRecoveryContent {
+  readonly version: 1;
+  readonly room: RoomControllerSnapshot;
+  readonly runtime: MatchRuntimeSnapshot | null;
+  /** Runtime control events already mirrored into the room log at export time. */
+  readonly controlEventSeq: number;
+}
+
+/** Tamper-evident recovery envelope for one room and its active match. */
+export interface RoomRecoverySnapshot extends RoomRecoveryContent {
+  readonly hash: string;
+}
+
+function recoverySnapshotHash(content: RoomRecoveryContent): string {
+  return sha256Hex(canonicalJson(content as unknown as JsonValue));
 }
 
 function defaultRoomId(seq: number): string {
@@ -134,6 +153,63 @@ export class RoomService {
 
   verifyRoomEvents(roomId: string): EventChainVerification {
     return this.requireEntry(roomId).room.verifyEventChain();
+  }
+
+  /** Export a room and its active match for recovery or durable storage. */
+  exportRoom(roomId: string): RoomRecoverySnapshot {
+    const entry = this.requireEntry(roomId);
+    const content: RoomRecoveryContent = {
+      version: 1,
+      room: entry.room.snapshotForRecovery(),
+      runtime: entry.runtime?.exportSnapshot() ?? null,
+      controlEventSeq: entry.controlEventSeq,
+    };
+    return { ...content, hash: recoverySnapshotHash(content) };
+  }
+
+  /**
+   * Restore a room exported by `exportRoom`. Event and snapshot hashes are
+   * verified before the room becomes visible; a failed restore is not partial.
+   */
+  async restoreRoom(snapshot: RoomRecoverySnapshot): Promise<RoomSnapshot> {
+    const { hash, ...content } = snapshot;
+    if (content.version !== 1) {
+      failProtocol('INVALID_MESSAGE', `Unsupported recovery snapshot version: ${String(content.version)}`);
+    }
+    if (recoverySnapshotHash(content) !== hash) {
+      failProtocol('INVALID_MESSAGE', 'Recovery snapshot hash mismatch');
+    }
+    const roomId = content.room.room.roomId;
+    if (this.rooms.has(roomId)) {
+      failProtocol('INVALID_MESSAGE', `Room ${roomId} already exists`);
+    }
+    const room = RoomController.restore(content.room);
+    let runtime: MatchRuntime | null = null;
+    if (content.runtime) {
+      if (!room.snapshot.frozenSeats) {
+        failProtocol('INVALID_MESSAGE', 'Recovery runtime has no frozen room seats');
+      }
+      const seats = await this.resolveRuntimeSeats(room.snapshot);
+      runtime = MatchRuntime.restore(content.runtime, { seats, now: this.options.now });
+      if (runtime.matchId !== room.snapshot.matchId) {
+        failProtocol('INVALID_MESSAGE', 'Recovery runtime match id does not match the room');
+      }
+    } else if (room.snapshot.phase === 'PLAYING') {
+      failProtocol('INVALID_MESSAGE', 'A playing room cannot be restored without its match runtime');
+    }
+    if (!Number.isInteger(content.controlEventSeq) || content.controlEventSeq < 0) {
+      failProtocol('INVALID_MESSAGE', 'Recovery control event sequence must be a non-negative integer');
+    }
+    const controlEventCount = content.runtime?.control.events.length ?? 0;
+    if (content.controlEventSeq > controlEventCount) {
+      failProtocol('INVALID_MESSAGE', 'Recovery control event sequence exceeds the runtime log');
+    }
+    this.rooms.set(roomId, {
+      room,
+      runtime,
+      controlEventSeq: content.controlEventSeq,
+    });
+    return room.snapshot;
   }
 
   control(roomId: string): readonly SeatControlState[] | null {
@@ -420,9 +496,12 @@ export class RoomService {
     principalId: string,
     payload: Extract<ClientRequest, { type: 'CreateRoom' }>['payload'],
   ): ServerMessage {
-    const seq = ++this.seq;
-    const roomId = this.options.generateRoomId(seq);
-    if (this.rooms.has(roomId)) failProtocol('INVALID_MESSAGE', `Room ${roomId} already exists`);
+    let seq = ++this.seq;
+    let roomId = this.options.generateRoomId(seq);
+    while (this.rooms.has(roomId)) {
+      seq = ++this.seq;
+      roomId = this.options.generateRoomId(seq);
+    }
     const room = RoomController.create({
       roomId,
       roomCode: payload.roomCode,
@@ -441,18 +520,7 @@ export class RoomService {
   }
 
   private async createRuntime(room: RoomSnapshot, seed: string): Promise<MatchRuntime> {
-    const frozen = room.frozenSeats;
-    if (!frozen) failProtocol('INVALID_ACTION', 'Room did not freeze seats for the match');
-    const seats: RuntimeSeat[] = [];
-    for (const seat of frozen) {
-      const binding = seat.kind === 'HUMAN' ? seat.fallbackAiBinding : seat.aiBinding;
-      seats.push({
-        seat: seat.seat,
-        kind: seat.kind,
-        principalId: seat.principalId,
-        strategy: await this.resolveStrategy(binding),
-      });
-    }
+    const seats = await this.resolveRuntimeSeats(room);
     return MatchRuntime.create({
       matchId: room.matchId ?? `match-${room.stateVersion}`,
       seats,
@@ -466,6 +534,22 @@ export class RoomService {
         : {}),
       now: this.options.now,
     });
+  }
+
+  private async resolveRuntimeSeats(room: RoomSnapshot): Promise<RuntimeSeat[]> {
+    const frozen = room.frozenSeats;
+    if (!frozen) failProtocol('INVALID_ACTION', 'Room did not freeze seats for the match');
+    const seats: RuntimeSeat[] = [];
+    for (const seat of frozen) {
+      const binding = seat.kind === 'HUMAN' ? seat.fallbackAiBinding : seat.aiBinding;
+      seats.push({
+        seat: seat.seat,
+        kind: seat.kind,
+        principalId: seat.principalId,
+        strategy: await this.resolveStrategy(binding),
+      });
+    }
+    return seats;
   }
 
   private async resolveStrategy(ref: StrategyRef | undefined): Promise<StrategySession> {

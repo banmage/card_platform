@@ -1,5 +1,6 @@
 import {
   SEATS,
+  assertDeckComplete,
   cardSuit,
   type CardCode,
   type Seat,
@@ -97,6 +98,21 @@ interface InternalGameState extends Omit<MatchGameState, 'hand' | 'handCounts'> 
   readonly dealSeeds: readonly string[];
 }
 
+/** Server-only match state including hidden hands and seed history. */
+export type MatchServerState = InternalGameState;
+
+/** Recoverable controller state. Never send this to a player or observer. */
+export interface MatchControllerSnapshot {
+  readonly version: 1;
+  readonly state: MatchServerState;
+  readonly lightingState: LightingState;
+  readonly humanSeats: readonly Seat[];
+}
+
+export interface RestoreMatchOptions {
+  readonly strategies: Readonly<Record<Seat, StrategySession>>;
+}
+
 export interface NewMatchOptions {
   readonly mode: ControlMode;
   readonly seed?: string;
@@ -192,6 +208,38 @@ function serializeRound(
   };
 }
 
+function assertMatchControllerSnapshot(snapshot: MatchControllerSnapshot): void {
+  if (snapshot.version !== 1) {
+    throw new Error(`Unsupported match snapshot version: ${String(snapshot.version)}`);
+  }
+  const humanSeats = snapshot.humanSeats;
+  if (new Set(humanSeats).size !== humanSeats.length) {
+    throw new Error('Match snapshot humanSeats contains duplicates');
+  }
+  for (const seat of humanSeats) {
+    if (!SEATS.includes(seat)) throw new Error(`Match snapshot has invalid human seat: ${String(seat)}`);
+  }
+  const state = snapshot.state;
+  if (!['LIGHTING', 'PLAYING', 'MATCH_END'].includes(state.phase)) {
+    throw new Error(`Match snapshot has invalid phase: ${String(state.phase)}`);
+  }
+  assertDeckComplete(SEATS.flatMap((seat) => [...state.originalHands[seat]]));
+  assertDeckComplete(
+    SEATS.flatMap((seat) => [
+      ...state.hands[seat],
+      ...state.playedCards
+        .filter((play) => play.seat === seat)
+        .map((play) => play.card),
+    ]),
+  );
+  if (state.playedCards.length !== 52 - SEATS.reduce((sum, seat) => sum + state.hands[seat].length, 0)) {
+    throw new Error('Match snapshot hand and played-card counts do not add up to 52');
+  }
+  if (snapshot.lightingState.phase !== 'SUBMITTING' && snapshot.lightingState.phase !== 'REVEALED') {
+    throw new Error('Match snapshot has invalid lighting phase');
+  }
+}
+
 export class MatchController {
   private currentState: InternalGameState;
   private readonly strategies: Readonly<Record<Seat, StrategySession>>;
@@ -237,6 +285,34 @@ export class MatchController {
     controller.submitAiLighting();
     controller.maybeRevealLighting();
     return controller;
+  }
+
+  /** Capture authoritative match state, including hidden hands and seeds. */
+  snapshot(): MatchControllerSnapshot {
+    return {
+      version: 1,
+      state: structuredClone(this.currentState),
+      lightingState: structuredClone(this.lightingState),
+      humanSeats: [...this.humanSeats],
+    };
+  }
+
+  static restore(
+    snapshot: MatchControllerSnapshot,
+    options: RestoreMatchOptions,
+  ): MatchController {
+    assertMatchControllerSnapshot(snapshot);
+    for (const seat of SEATS) {
+      if (!options.strategies[seat]) {
+        throw new Error(`A strategy is required for seat ${seat} when restoring a match`);
+      }
+    }
+    return new MatchController(
+      structuredClone(snapshot.state),
+      options.strategies,
+      new Set(snapshot.humanSeats),
+      structuredClone(snapshot.lightingState),
+    );
   }
 
   get state(): MatchGameState {
