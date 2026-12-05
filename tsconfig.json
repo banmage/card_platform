@@ -14,6 +14,7 @@
   "include": [
     "packages/**/*.ts",
     "apps/cli/**/*.ts",
+    "apps/server/**/*.ts",
     "scripts/**/*.ts",
     "vitest.config.ts"
   ]

@@ -1,0 +1,289 @@
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import type { Duplex } from 'node:stream';
+import { DEFAULT_MAX_MESSAGE_BYTES, serializeServerMessage } from '@card-platform/match-engine';
+import { WebSocket, WebSocketServer } from 'ws';
+import {
+  GameServer,
+  type GameServerOptions,
+  type ServerConnection,
+  type ServerTransport,
+} from './gameServer';
+
+export interface TicketIdentity {
+  readonly principalId: string;
+}
+
+export type TicketIssuer = (request: IncomingMessage) => TicketIdentity | null;
+
+export interface MatchServerOptions extends GameServerOptions {
+  readonly port: number;
+  readonly host?: string;
+  readonly path?: string;
+  readonly allowedOrigins?: readonly string[];
+  readonly issueTicket?: TicketIssuer;
+  readonly tickIntervalMs?: number;
+}
+
+export interface RunningMatchServer {
+  readonly gameServer: GameServer;
+  readonly httpServer: Server;
+  readonly webSocketServer: WebSocketServer;
+  readonly port: number;
+  readonly url: string;
+  close(): Promise<void>;
+}
+
+const DEFAULT_PATH = '/ws';
+const DEFAULT_TICK_INTERVAL_MS = 1_000;
+
+/**
+ * Node HTTP + WebSocket host for the in-process room service.
+ *
+ * Tickets are issued out of band (for local development an HTTP issuer may be
+ * supplied); the upgrade path only accepts a ticket in the query string and
+ * rejects disallowed origins before the socket is established.
+ */
+export async function startMatchServer(options: MatchServerOptions): Promise<RunningMatchServer> {
+  const gameServer = new GameServer(options);
+  const wsPath = options.path ?? DEFAULT_PATH;
+  const webSocketServer = new WebSocketServer({
+    noServer: true,
+    maxPayload: options.maxMessageBytes ?? DEFAULT_MAX_MESSAGE_BYTES,
+  });
+
+  const httpServer = createServer((request, response) => {
+    void handleHttpRequest(request, response, options, wsPath, gameServer);
+  });
+
+  httpServer.on('upgrade', (request, socket, head) => {
+    handleUpgrade(
+      request,
+      socket,
+      head,
+      wsPath,
+      options,
+      gameServer,
+      webSocketServer,
+    );
+  });
+
+  await listen(httpServer, options.port, options.host ?? '127.0.0.1');
+  const address = httpServer.address();
+  const port = typeof address === 'object' && address !== null ? address.port : options.port;
+  const host = options.host ?? '127.0.0.1';
+
+  const tickIntervalMs = options.tickIntervalMs ?? DEFAULT_TICK_INTERVAL_MS;
+  const timer =
+    tickIntervalMs > 0
+      ? setInterval(() => {
+          gameServer.tickAll();
+        }, tickIntervalMs)
+      : null;
+  timer?.unref();
+
+  return {
+    gameServer,
+    httpServer,
+    webSocketServer,
+    port,
+    url: `http://${host}:${port}`,
+    async close(): Promise<void> {
+      if (timer) clearInterval(timer);
+      gameServer.shutdown();
+      for (const client of webSocketServer.clients) client.terminate();
+      await new Promise<void>((resolve) => {
+        webSocketServer.close(() => resolve());
+      });
+      httpServer.closeAllConnections();
+      await new Promise<void>((resolve, reject) => {
+        httpServer.close((error) => {
+          if (error) reject(error);
+          else resolve();
+        });
+      });
+    },
+  };
+}
+
+function handleUpgrade(
+  request: IncomingMessage,
+  socket: Duplex,
+  head: Buffer,
+  wsPath: string,
+  options: MatchServerOptions,
+  gameServer: GameServer,
+  webSocketServer: WebSocketServer,
+): void {
+  const url = requestUrl(request);
+  if (url.pathname !== wsPath) {
+    rejectUpgrade(socket, 404, 'Not Found');
+    return;
+  }
+  if (!originAllowed(request, options.allowedOrigins)) {
+    rejectUpgrade(socket, 403, 'Origin not allowed');
+    return;
+  }
+  const ticket = url.searchParams.get('ticket');
+  if (!ticket) {
+    rejectUpgrade(socket, 401, 'A ticket is required');
+    return;
+  }
+
+  webSocketServer.handleUpgrade(request, socket, head, (webSocket) => {
+    let connection: ServerConnection;
+    try {
+      connection = gameServer.connect(ticket, transportFor(webSocket));
+    } catch (error) {
+      const code = errorCodeOf(error);
+      webSocket.close(4_401, code);
+      return;
+    }
+    webSocket.on('message', (data) => {
+      void connection.receive(frameOf(data));
+    });
+    webSocket.on('close', () => {
+      connection.disconnect();
+    });
+    webSocket.on('error', () => {
+      connection.disconnect();
+    });
+  });
+}
+
+async function handleHttpRequest(
+  request: IncomingMessage,
+  response: ServerResponse,
+  options: MatchServerOptions,
+  wsPath: string,
+  gameServer: GameServer,
+): Promise<void> {
+  const url = requestUrl(request);
+  applyCors(request, response, options.allowedOrigins);
+
+  if (request.method === 'OPTIONS') {
+    response.writeHead(204);
+    response.end();
+    return;
+  }
+  if (request.method === 'GET' && url.pathname === '/healthz') {
+    writeJson(response, 200, { ok: true, connections: gameServer.connectionCount });
+    return;
+  }
+  if (request.method === 'POST' && url.pathname === '/tickets') {
+    if (!options.issueTicket) {
+      writeJson(response, 404, { error: 'Ticket issuing is not enabled' });
+      return;
+    }
+    try {
+      const identity = options.issueTicket(request);
+      if (!identity || !identity.principalId.trim()) {
+        writeJson(response, 401, { error: 'Authentication required' });
+        return;
+      }
+      const ticket = options.tickets.issue(identity.principalId);
+      writeJson(response, 201, ticket);
+    } catch {
+      writeJson(response, 500, { error: 'Could not issue a ticket' });
+    }
+    return;
+  }
+  if (request.method === 'GET' && url.pathname === '/') {
+    writeJson(response, 200, { service: 'card-platform', websocket: wsPath });
+    return;
+  }
+  writeJson(response, 404, { error: 'Not Found' });
+}
+
+function transportFor(webSocket: WebSocket): ServerTransport {
+  return {
+    send(message) {
+      if (webSocket.readyState === WebSocket.OPEN) {
+        webSocket.send(serializeServerMessage(message));
+      }
+    },
+    close(code, reason) {
+      if (webSocket.readyState === WebSocket.OPEN || webSocket.readyState === WebSocket.CONNECTING) {
+        webSocket.close(code, reason);
+      }
+    },
+  };
+}
+
+function frameOf(data: unknown): string | Uint8Array {
+  if (typeof data === 'string') return data;
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  if (Array.isArray(data)) return Buffer.concat(data as Buffer[]);
+  if (data instanceof Uint8Array) return data;
+  return String(data);
+}
+
+function requestUrl(request: IncomingMessage): URL {
+  return new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`);
+}
+
+function originAllowed(
+  request: IncomingMessage,
+  allowedOrigins: readonly string[] | undefined,
+): boolean {
+  if (!allowedOrigins) return true;
+  const origin = request.headers.origin;
+  if (!origin) return true;
+  return allowedOrigins.includes(origin);
+}
+
+function applyCors(
+  request: IncomingMessage,
+  response: ServerResponse,
+  allowedOrigins: readonly string[] | undefined,
+): void {
+  const origin = request.headers.origin;
+  if (!origin) return;
+  if (allowedOrigins && !allowedOrigins.includes(origin)) return;
+  response.setHeader('Access-Control-Allow-Origin', origin);
+  response.setHeader('Vary', 'Origin');
+  response.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  response.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Principal-Id');
+}
+
+function writeJson(response: ServerResponse, status: number, body: unknown): void {
+  const payload = JSON.stringify(body);
+  response.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(payload),
+  });
+  response.end(payload);
+}
+
+function rejectUpgrade(socket: Duplex, status: number, message: string): void {
+  socket.end(
+    `HTTP/1.1 ${status} ${message}\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: ${Buffer.byteLength(message)}\r\n\r\n${message}`,
+  );
+}
+
+function listen(server: Server, port: number, host: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const onError = (error: Error) => {
+      server.off('listening', onListening);
+      reject(error);
+    };
+    const onListening = () => {
+      server.off('error', onError);
+      resolve();
+    };
+    server.once('error', onError);
+    server.once('listening', onListening);
+    server.listen(port, host);
+  });
+}
+
+function errorCodeOf(error: unknown): string {
+  if (
+    error !== null &&
+    typeof error === 'object' &&
+    'code' in error &&
+    typeof (error as { code?: unknown }).code === 'string'
+  ) {
+    return (error as { code: string }).code;
+  }
+  return 'INVALID_TICKET';
+}

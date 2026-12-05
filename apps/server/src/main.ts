@@ -1,0 +1,83 @@
+import process from 'node:process';
+import { RoomService } from '@card-platform/match-engine';
+import {
+  TicketStore,
+  TokenBucketRateLimiter,
+  startMatchServer,
+  type TicketIdentity,
+} from './index';
+
+function numberEnv(name: string, fallback: number): number {
+  const value = process.env[name];
+  if (!value) return fallback;
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    throw new Error(`${name} must be a non-negative number`);
+  }
+  return parsed;
+}
+
+const port = numberEnv('PORT', 8_787);
+const host = process.env.HOST ?? '127.0.0.1';
+const tickIntervalMs = numberEnv('CARD_PLATFORM_TICK_INTERVAL_MS', 1_000);
+const maxMessageBytes = numberEnv('CARD_PLATFORM_MAX_MESSAGE_BYTES', 64 * 1024);
+const ticketTtlMs = numberEnv('CARD_PLATFORM_TICKET_TTL_MS', 30_000);
+const allowedOrigins = process.env.CARD_PLATFORM_ALLOWED_ORIGINS?.split(',')
+  .map((origin) => origin.trim())
+  .filter(Boolean);
+const devTickets = process.env.CARD_PLATFORM_DEV_TICKETS === '1';
+
+const service = new RoomService();
+const tickets = new TicketStore({ ttlMs: ticketTtlMs });
+const rateLimiter = new TokenBucketRateLimiter({
+  capacity: numberEnv('CARD_PLATFORM_RATE_CAPACITY', 30),
+  refillPerSecond: numberEnv('CARD_PLATFORM_RATE_REFILL_PER_SECOND', 10),
+});
+
+const issueTicket = devTickets
+  ? (request: import('node:http').IncomingMessage): TicketIdentity | null => {
+      const header = request.headers['x-principal-id'];
+      const principalId =
+        (Array.isArray(header) ? header[0] : header) ??
+        new URL(request.url ?? '/', 'http://localhost').searchParams.get('principalId') ??
+        '';
+      return principalId.trim() ? { principalId } : null;
+    }
+  : undefined;
+
+const running = await startMatchServer({
+  service,
+  tickets,
+  rateLimiter,
+  port,
+  host,
+  maxMessageBytes,
+  tickIntervalMs,
+  ...(allowedOrigins && allowedOrigins.length > 0 ? { allowedOrigins } : {}),
+  ...(issueTicket ? { issueTicket } : {}),
+});
+
+console.log(`card-platform server listening on ${running.url}`);
+console.log(`  health:   GET  ${running.url}/healthz`);
+console.log(`  websocket:     ws://${host}:${running.port}/ws?ticket=<ticket>`);
+if (devTickets) {
+  console.log('  dev ticket: POST /tickets with X-Principal-Id (development only)');
+} else {
+  console.log('  ticket issuing disabled; set CARD_PLATFORM_DEV_TICKETS=1 for local development');
+}
+
+let closing = false;
+async function shutdown(signal: string): Promise<void> {
+  if (closing) return;
+  closing = true;
+  console.log(`received ${signal}, shutting down`);
+  await running.close();
+  process.exit(0);
+}
+
+process.on('SIGINT', () => {
+  void shutdown('SIGINT');
+});
+process.on('SIGTERM', () => {
+  void shutdown('SIGTERM');
+});

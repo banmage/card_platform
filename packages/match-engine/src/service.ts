@@ -94,6 +94,10 @@ export class RoomService {
     return this.rooms.size;
   }
 
+  get roomIds(): readonly string[] {
+    return [...this.rooms.keys()];
+  }
+
   room(roomId: string): RoomSnapshot {
     return this.requireEntry(roomId).room.snapshot;
   }
