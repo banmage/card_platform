@@ -387,6 +387,47 @@ describe('RoomController observers and owner lifecycle', () => {
     }
   });
 
+  it('closes an empty room once the room TTL expires', () => {
+    const room = RoomController.create({
+      roomId: 'room-1',
+      roomCode: 'ABC123',
+      owner: { principalId: 'p1', displayName: 'Owner' },
+      config: { roomEmptyTtlSeconds: 60 },
+      now: 1_000,
+    });
+    room.join('p2', 'Player 2', { now: 1_100 });
+    room.markDisconnected('p1', { now: 1_200 });
+    room.markDisconnected('p2', { now: 1_300 });
+
+    expect(room.tick({ now: 61_299 }).phase).toBe('LOBBY');
+    const closed = room.tick({ now: 61_300 });
+    expect(closed.phase).toBe('CLOSED');
+    expect(room.events.at(-1)).toMatchObject({
+      type: 'ROOM_CLOSED',
+      payload: expect.objectContaining({ reason: 'ROOM_TTL', emptySince: 1_300 }),
+    });
+    expectRoomError(() => room.join('p3', 'Player 3', { now: 61_400 }), 'ROOM_CLOSED');
+  });
+
+  it('resets the empty TTL when a player reconnects', () => {
+    const room = RoomController.create({
+      roomId: 'room-1',
+      roomCode: 'ABC123',
+      owner: { principalId: 'p1', displayName: 'Owner' },
+      config: { roomEmptyTtlSeconds: 60 },
+      now: 1_000,
+    });
+    room.markDisconnected('p1', { now: 1_100 });
+    expect(room.tick({ now: 61_099 }).phase).toBe('LOBBY');
+
+    room.markConnected('p1', { now: 61_100 });
+    expect(room.tick({ now: 200_000 }).phase).toBe('LOBBY');
+
+    room.markDisconnected('p1', { now: 200_001 });
+    expect(room.tick({ now: 260_000 }).phase).toBe('LOBBY');
+    expect(room.tick({ now: 260_001 }).phase).toBe('CLOSED');
+  });
+
   it('rejects closed rooms and owner-only actions from non-owners', () => {
     const room = createRoom();
     room.join('p2', 'Player 2', { now: 1_100 });

@@ -371,8 +371,9 @@ export class RoomService {
       const now = this.options.now();
       entry.room.tick({ now });
       const runtime = entry.runtime;
+      const closed = entry.room.snapshot.phase === 'CLOSED';
       const before = runtime?.stateRevision ?? 0;
-      await runtime?.tick(now);
+      if (runtime && !closed) await runtime.tick(now);
       this.syncControlEvents(entry);
       if (runtime && runtime.stateRevision !== before) {
         entry.room.recordMatchEvent('MATCH_TICK', {

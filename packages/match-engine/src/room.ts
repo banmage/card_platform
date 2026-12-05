@@ -49,7 +49,7 @@ export interface RoomConfig {
   readonly ownerTransferSeconds?: number;
   /** Maximum read-only observers. Default: 4. */
   readonly observerLimit?: number;
-  /** Reserved for room cleanup; not enforced by this in-memory engine yet. */
+  /** Seconds an empty room is retained before it is closed. Default: 600. */
   readonly roomEmptyTtlSeconds?: number;
   /** AI binding used for empty seats at StartMatch when the seat has no explicit binding. */
   readonly defaultAiBinding?: StrategyRef;
@@ -126,6 +126,8 @@ export interface RoomControllerSnapshot {
   readonly version: 1;
   readonly room: RoomSnapshot;
   readonly ownerDisconnectedAt: number | null;
+  /** Time the room last lost its final connected player, or `null` when active. */
+  readonly emptySince?: number | null;
   /** Server-only match seed; never part of the public room snapshot. */
   readonly matchSeed: string | null;
   readonly events: readonly RoomEvent[];
@@ -235,6 +237,8 @@ interface MutableRoomState {
   phase: RoomPhase;
   ownerId: string | null;
   ownerDisconnectedAt: number | null;
+  /** Time the room last had no connected players, or `null` when active. */
+  emptySince: number | null;
   createdAt: number;
   config: NormalizedRoomConfig;
   members: Map<string, RoomMember>;
@@ -280,6 +284,7 @@ export class RoomController {
       phase: 'LOBBY',
       ownerId: options.owner.principalId,
       ownerDisconnectedAt: null,
+      emptySince: null,
       createdAt: now,
       config: normalizeConfig(options.config),
       members: new Map(),
@@ -347,6 +352,7 @@ export class RoomController {
       version: 1,
       room: this.snapshot,
       ownerDisconnectedAt: this.state.ownerDisconnectedAt,
+      emptySince: this.state.emptySince,
       matchSeed: this.state.matchSeed,
       events: this.state.events,
       eventHash: this.state.eventHash,
@@ -399,6 +405,7 @@ export class RoomController {
       phase: room.phase,
       ownerId: room.ownerId,
       ownerDisconnectedAt: snapshot.ownerDisconnectedAt,
+      emptySince: snapshot.emptySince ?? null,
       createdAt: room.createdAt,
       config: { ...room.config },
       members,
@@ -492,6 +499,7 @@ export class RoomController {
 
     if (member.role === 'OBSERVER') {
       this.state.members.delete(principalId);
+      this.refreshEmptySince(now);
       this.emit('OBSERVER_LEFT', { at: now, actorId: principalId });
       return this.snapshot;
     }
@@ -518,6 +526,7 @@ export class RoomController {
     }
 
     this.state.members.delete(principalId);
+    this.refreshEmptySince(now);
     if (this.state.phase === 'LOBBY') {
       this.emit('PLAYER_LEFT', { at: now, actorId: principalId });
     }
@@ -785,6 +794,7 @@ export class RoomController {
       connected: false,
       lastSeenAt: now,
     });
+    this.refreshEmptySince(now);
     if (this.state.ownerId === principalId) {
       this.state.ownerDisconnectedAt = now;
     }
@@ -808,6 +818,7 @@ export class RoomController {
       connected: true,
       lastSeenAt: now,
     });
+    this.refreshEmptySince(now);
     if (this.state.ownerId === principalId) {
       this.state.ownerDisconnectedAt = null;
     }
@@ -833,6 +844,17 @@ export class RoomController {
       if (candidate) {
         this.setOwner(candidate.principalId, 'OWNER_DISCONNECTED', now);
       }
+    }
+    if (
+      this.state.phase !== 'CLOSED' &&
+      this.state.emptySince !== null &&
+      now - this.state.emptySince >= this.state.config.roomEmptyTtlSeconds * 1_000
+    ) {
+      this.state.phase = 'CLOSED';
+      this.emit('ROOM_CLOSED', {
+        at: now,
+        payload: { reason: 'ROOM_TTL', emptySince: this.state.emptySince },
+      });
     }
     return this.snapshot;
   }
@@ -884,10 +906,23 @@ export class RoomController {
       joinedAt: now,
       lastSeenAt: now,
     });
+    this.refreshEmptySince(now);
     this.emit(role === 'PLAYER' ? 'PLAYER_JOINED' : 'OBSERVER_JOINED', {
       at: now,
       actorId: principalId,
     });
+  }
+
+  /** Track when the room loses its final connected player. */
+  private refreshEmptySince(now: number): void {
+    const hasConnectedPlayer = [...this.state.members.values()].some(
+      (member) => member.role === 'PLAYER' && member.connected,
+    );
+    if (hasConnectedPlayer) {
+      this.state.emptySince = null;
+    } else if (this.state.emptySince === null) {
+      this.state.emptySince = now;
+    }
   }
 
   private addObserver(principalId: string, displayName: string, now: number): void {

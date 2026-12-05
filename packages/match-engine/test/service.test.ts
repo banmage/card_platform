@@ -906,4 +906,39 @@ describe('RoomService recovery', () => {
     expect(snapshotOf(ready).seats.find((seat) => seat.seat === 'E')?.ready).toBe(true);
     expect(restarted.room(roomId).stateVersion).toBeGreaterThan(versionAfterSeat);
   });
+
+  it('persists a room closed by the empty TTL and rejects further joins', async () => {
+    let clock = 1_000;
+    const store = new MemoryRoomRecoveryStore();
+    const service = new RoomService({ now: () => clock, recoveryStore: store });
+    const created = snapshotOf(
+      await service.handle(
+        'p1',
+        request(
+          'CreateRoom',
+          { roomCode: 'ABC123', displayName: 'Owner', config: { roomEmptyTtlSeconds: 60 } },
+          'create-1',
+        ),
+      ),
+    );
+    const roomId = created.roomId;
+
+    await service.disconnect('p1');
+    clock = 61_000;
+    await service.tick(roomId);
+    expect(service.room(roomId).phase).toBe('CLOSED');
+
+    const persisted = (await store.loadAll())[0];
+    expect(persisted?.room.room.phase).toBe('CLOSED');
+
+    const restarted = new RoomService({ now: () => clock, recoveryStore: store });
+    expect(await restarted.loadPersistedRooms()).toBe(1);
+    expect(restarted.room(roomId).phase).toBe('CLOSED');
+    await expect(
+      restarted.handle(
+        'p2',
+        request('JoinRoom', { roomId, displayName: 'Player 2' }, 'join-after-close'),
+      ),
+    ).rejects.toMatchObject({ code: 'ROOM_CLOSED' });
+  });
 });
