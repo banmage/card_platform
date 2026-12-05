@@ -2,6 +2,7 @@ import { ALL_CARDS, assertDeckComplete, encodeCard, type CardCode, type Seat } f
 
 const UINT64_MASK = (1n << 64n) - 1n;
 const ZERO_STATE_RESEED_PREFIX = 'all-zero-reseed|';
+const SEED_EXPANSION_DOMAIN = 'xoshiro256**-v1|state';
 
 export interface Xoshiro256StarStarV1 {
   nextUint64(): bigint;
@@ -61,28 +62,9 @@ async function hmacSha256(keyBytes: Uint8Array, message: string): Promise<Uint8A
   return new Uint8Array(signature);
 }
 
-export async function createXoshiro256StarStarV1(seedHex: string): Promise<Xoshiro256StarStarV1> {
-  const seedBytes = hexToBytes(seedHex, 'dealSeed');
-  let stateBytes = seedBytes;
-  let reseedCounter = 0;
-  let state = [
-    readUint64LittleEndian(stateBytes, 0),
-    readUint64LittleEndian(stateBytes, 8),
-    readUint64LittleEndian(stateBytes, 16),
-    readUint64LittleEndian(stateBytes, 24),
-  ];
-
-  while (state.every((word) => word === 0n)) {
-    reseedCounter += 1;
-    stateBytes = await hmacSha256(seedBytes, `${ZERO_STATE_RESEED_PREFIX}${reseedCounter}`);
-    state = [
-      readUint64LittleEndian(stateBytes, 0),
-      readUint64LittleEndian(stateBytes, 8),
-      readUint64LittleEndian(stateBytes, 16),
-      readUint64LittleEndian(stateBytes, 24),
-    ];
-  }
-
+function createXoshiroFromWords(
+  state: [bigint, bigint, bigint, bigint],
+): Xoshiro256StarStarV1 {
   return {
     nextUint64(): bigint {
       const result = (rotl((state[1] * 5n) & UINT64_MASK, 7n) * 9n) & UINT64_MASK;
@@ -98,6 +80,49 @@ export async function createXoshiro256StarStarV1(seedHex: string): Promise<Xoshi
       return result;
     },
   };
+}
+
+function stateFromBytes(stateBytes: Uint8Array): [bigint, bigint, bigint, bigint] {
+  return [
+    readUint64LittleEndian(stateBytes, 0),
+    readUint64LittleEndian(stateBytes, 8),
+    readUint64LittleEndian(stateBytes, 16),
+    readUint64LittleEndian(stateBytes, 24),
+  ];
+}
+
+/**
+ * Low-level reference constructor that uses the 32 seed bytes as the raw
+ * xoshiro state. Kept for conformance vectors. Callers dealing cards should use
+ * `createXoshiro256StarStarV1`, which expands the seed first.
+ */
+export async function createRawXoshiro256StarStarV1(
+  seedHex: string,
+): Promise<Xoshiro256StarStarV1> {
+  const seedBytes = hexToBytes(seedHex, 'dealSeed');
+  let stateBytes = seedBytes;
+  let reseedCounter = 0;
+
+  while (stateBytes.every((byte) => byte === 0)) {
+    reseedCounter += 1;
+    stateBytes = await hmacSha256(seedBytes, `${ZERO_STATE_RESEED_PREFIX}${reseedCounter}`);
+  }
+
+  return createXoshiroFromWords(stateFromBytes(stateBytes));
+}
+
+/**
+ * Expand a 32-byte deal seed through HMAC-SHA256 before initializing xoshiro.
+ * Sparse seeds such as `0x…0001` would otherwise start from a near-zero state
+ * and bias the first shuffle (notably producing uneven suit voids). Seed
+ * expansion gives every input a well-mixed 256-bit state.
+ */
+export async function createXoshiro256StarStarV1(
+  seedHex: string,
+): Promise<Xoshiro256StarStarV1> {
+  const seedBytes = hexToBytes(seedHex, 'dealSeed');
+  const stateBytes = await hmacSha256(seedBytes, SEED_EXPANSION_DOMAIN);
+  return createXoshiroFromWords(stateFromBytes(stateBytes));
 }
 
 export function uniformInclusive(

@@ -613,7 +613,7 @@ watch(singleLegalCardKey, () => {
         <aside class="table-info" aria-label="对局比分与局数">
           <div class="score-board">
             <div class="score-board-row score-board-current">
-              <span class="score-row-label">本局</span>
+              <span class="score-row-label" title="本局各副小分累计，不是单副分数">本局累计</span>
               <div class="score-team team-a">
                 <span class="score-team-name">A 队</span>
                 <strong class="score-value" :class="scoreSignClass(gameState.teamScores.A)">

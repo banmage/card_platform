@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
-import { cardLabel, type CardCode, type Seat } from '@card-platform/pig-domain';
+import { SEATS, cardLabel, type CardCode, type Seat } from '@card-platform/pig-domain';
 import type { DealRecord } from '@card-platform/pig-domain';
 import { resolveTrickWinner, type TrickPlay } from '@card-platform/pig-domain';
 import PlayingCard from './PlayingCard.vue';
@@ -41,6 +41,18 @@ const litSet = computed(() => new Set(props.deal?.litCards.map(({ card }) => car
 const autoLitSet = computed(
   () => new Set(props.deal?.litCards.filter(({ isAuto }) => isAuto).map(({ card }) => card) ?? []),
 );
+const seatScores = computed(() =>
+  SEATS.map((seat) => ({
+    seat,
+    name: SEAT_NAMES[seat],
+    finalScore: props.deal?.score.players[seat].finalScore ?? 0,
+  })),
+);
+const teamScores = computed(() => props.deal?.score.teams ?? { A: 0, B: 0 });
+
+function formatSigned(value: number): string {
+  return value > 0 ? `+${value}` : String(value);
+}
 
 const playedBySeat = computed(() => {
   const result: Partial<Record<Seat, CardCode>> = {};
@@ -157,6 +169,15 @@ onBeforeUnmount(stopTimer);
           </template>
         </span>
       </footer>
+
+      <div class="preview-scores" aria-label="本副个人与队伍小分">
+        <span v-for="row in seatScores" :key="`score-${row.seat}`">
+          {{ row.name }} <b>{{ formatSigned(row.finalScore) }}</b>
+        </span>
+        <span class="preview-team-score">
+          A 队 {{ formatSigned(teamScores.A) }} · B 队 {{ formatSigned(teamScores.B) }}
+        </span>
+      </div>
     </template>
   </div>
 </template>
@@ -331,5 +352,27 @@ onBeforeUnmount(stopTimer);
   margin: 0 2px;
   color: rgba(234, 245, 238, 0.4);
   font-style: normal;
+}
+
+.preview-scores {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 9px;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(255, 255, 255, 0.14);
+  color: rgba(234, 245, 238, 0.72);
+  font-size: 10px;
+}
+
+.preview-scores b {
+  color: #ffe19a;
+  font-weight: 800;
+}
+
+.preview-team-score {
+  flex-basis: 100%;
+  color: #eaf5ee;
+  font-weight: 700;
 }
 </style>

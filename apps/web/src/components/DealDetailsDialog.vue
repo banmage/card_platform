@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, watch } from 'vue';
 import {
   HAND_SUIT_ORDER,
+  SEATS,
   cardLabel,
   cardRank,
   cardSuit,
@@ -81,6 +82,16 @@ const tricks = computed<TrickView[]>(() => {
 });
 
 const teamScores = computed(() => props.deal?.score.teams ?? { A: 0, B: 0 });
+const seatScoreRows = computed(() => {
+  const players = props.deal?.score.players;
+  if (!players) return [];
+  return SEATS.map((seat) => ({
+    ...players[seat],
+    seat,
+    name: SEAT_NAMES[seat],
+    team: seat === 'S' || seat === 'N' ? 'A' : 'B',
+  }));
+});
 
 function formatSigned(value: number): string {
   return value > 0 ? `+${value}` : String(value);
@@ -160,6 +171,61 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
               </strong>
             </div>
           </div>
+
+          <section class="deal-section deal-score-section">
+            <h3>
+              四家计分
+              <span>先算个人正式分，再合计队小分；牌桌“本局累计”是该局各副之和</span>
+            </h3>
+            <div class="seat-score-table">
+              <div class="seat-score-row seat-score-header">
+                <span>座位</span>
+                <span>基础</span>
+                <span>亮牌</span>
+                <span>全红</span>
+                <span>窝猪</span>
+                <span>变压器</span>
+                <span>正式分</span>
+              </div>
+              <div
+                v-for="row in seatScoreRows"
+                :key="`seat-score-${row.seat}`"
+                class="seat-score-row"
+                :class="{ 'is-pig-lighter': row.pigAdjustment !== 0 }"
+              >
+                <span class="seat-score-seat">
+                  {{ row.name }}家
+                  <i>{{ row.team }} 队</i>
+                </span>
+                <span :class="scoreClass(row.baseScore)">{{ formatSigned(row.baseScore) }}</span>
+                <span :class="scoreClass(row.lightingAdjustment)">{{ formatSigned(row.lightingAdjustment) }}</span>
+                <span :class="scoreClass(row.fullRedAdjustment)">{{ formatSigned(row.fullRedAdjustment) }}</span>
+                <span :class="scoreClass(row.pigAdjustment)">
+                  {{ formatSigned(row.pigAdjustment) }}
+                  <i v-if="row.pigAdjustment !== 0" class="score-tag">窝猪</i>
+                </span>
+                <span :class="scoreClass(row.transformerAdjustment)">
+                  {{ formatSigned(row.transformerAdjustment) }}
+                  <i v-if="row.transformerMultiplier > 1" class="score-tag">×{{ row.transformerMultiplier }}</i>
+                  <i v-else-if="row.isSoloTransformer" class="score-tag">独拿</i>
+                </span>
+                <span class="seat-score-final" :class="scoreClass(row.finalScore)">
+                  {{ formatSigned(row.finalScore) }}
+                </span>
+              </div>
+              <div class="seat-score-row seat-score-team">
+                <span>A 队小分</span>
+                <span class="seat-score-team-value" :class="scoreClass(teamScores.A)">
+                  {{ formatSigned(teamScores.A) }}
+                </span>
+                <span>B 队小分</span>
+                <span class="seat-score-team-value" :class="scoreClass(teamScores.B)">
+                  {{ formatSigned(teamScores.B) }}
+                </span>
+                <span class="seat-score-team-note">队小分 = 两席正式分之和</span>
+              </div>
+            </div>
+          </section>
 
           <section class="deal-section">
             <h3>
@@ -349,6 +415,100 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
   margin: 0 4px;
   color: #a4b0a8;
   font-style: normal;
+}
+
+.deal-score-section {
+  padding-bottom: 10px;
+}
+
+.seat-score-table {
+  overflow-x: auto;
+  border: 1px solid #e2e9df;
+  border-radius: 9px;
+  background: #fff;
+}
+
+.seat-score-row {
+  display: grid;
+  min-width: 620px;
+  grid-template-columns: 1.2fr repeat(5, minmax(64px, 1fr)) minmax(76px, 1.1fr);
+  gap: 6px;
+  align-items: center;
+  padding: 5px 10px;
+  border-top: 1px solid #eef2ec;
+  font-size: 11px;
+  text-align: right;
+}
+
+.seat-score-row:first-child {
+  border-top: 0;
+}
+
+.seat-score-row > span:first-child {
+  text-align: left;
+}
+
+.seat-score-header {
+  background: #f1f5ee;
+  color: #5d6f62;
+  font-size: 10px;
+  font-weight: 800;
+}
+
+.seat-score-seat {
+  color: #2d4638;
+  font-weight: 800;
+}
+
+.seat-score-seat i,
+.seat-score-row i {
+  margin-left: 3px;
+  color: #8a9a90;
+  font-size: 9px;
+  font-style: normal;
+  font-weight: 700;
+}
+
+.seat-score-final {
+  font-size: 12px;
+  font-weight: 900;
+}
+
+.score-tag {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: #fff1bf;
+  color: #7a5b12 !important;
+  font-size: 9px;
+  font-weight: 800;
+}
+
+.seat-score-row.is-pig-lighter {
+  background: #fffaf0;
+}
+
+.seat-score-team {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-start;
+  gap: 8px 14px;
+  background: #f7faf4;
+  color: #5d6f62;
+  font-weight: 700;
+}
+
+.seat-score-team-value {
+  font-size: 12px;
+  font-weight: 900;
+}
+
+.seat-score-team-note {
+  margin-left: auto;
+  color: #8a9a90;
+  font-size: 10px;
+  font-weight: 500;
 }
 
 .lit-list {

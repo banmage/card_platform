@@ -33,6 +33,26 @@ function distribute(selected: readonly CardCode[]): Record<Seat, CardCode[]> {
   return result;
 }
 
+function distributeAssignments(
+  assignments: Partial<Record<Seat, readonly CardCode[]>>,
+): Record<Seat, CardCode[]> {
+  const result: Record<Seat, CardCode[]> = { S: [], E: [], N: [], W: [] };
+  const assigned = new Set<CardCode>();
+  for (const seat of SEATS) {
+    for (const card of assignments[seat] ?? []) {
+      result[seat].push(card);
+      assigned.add(card);
+    }
+  }
+  let index = 0;
+  for (const card of ALL_CARDS) {
+    if (assigned.has(card)) continue;
+    result[SEATS[index % SEATS.length]].push(card);
+    index += 1;
+  }
+  return result;
+}
+
 function originalHandsWithSpadeCount(count: number): Record<Seat, CardCode[]> {
   const south = [PIG, ...ALL_CARDS.filter((card) => cardSuit(card) === '♠' && card !== PIG).slice(0, count - 1)];
   for (const card of ALL_CARDS) {
@@ -41,6 +61,27 @@ function originalHandsWithSpadeCount(count: number): Record<Seat, CardCode[]> {
   }
   const otherHands = distribute(south);
   return otherHands;
+}
+
+function originalHandsWithSeatSpadeCount(seat: Seat, count: number): Record<Seat, CardCode[]> {
+  const hand = [
+    PIG,
+    ...ALL_CARDS.filter((card) => cardSuit(card) === '♠' && card !== PIG).slice(0, count - 1),
+  ];
+  for (const card of ALL_CARDS) {
+    if (hand.length === 13) break;
+    if (!hand.includes(card) && cardSuit(card) !== '♠') hand.push(card);
+  }
+  const result: Record<Seat, CardCode[]> = { S: [], E: [], N: [], W: [] };
+  result[seat] = hand;
+  const others = SEATS.filter((candidate) => candidate !== seat);
+  let index = 0;
+  for (const card of ALL_CARDS) {
+    if (hand.includes(card)) continue;
+    result[others[index % others.length]].push(card);
+    index += 1;
+  }
+  return result;
 }
 
 function lights(cards: readonly CardCode[]): RevealedLight[] {
@@ -72,6 +113,36 @@ describe('deal scoring', () => {
 
     expect(score.players.S.finalScore).toBe(-400);
     expect(score.players.S.pigAdjustment).toBe(-200);
+  });
+
+  it('stacks 窝猪 and 高变 for the pig lighter, then sums the team score', () => {
+    const hearts = ALL_CARDS.filter((card) => cardSuit(card) === '♥');
+    const captured = distributeAssignments({
+      E: [PIG, TRANSFORMER],
+      W: [SHEEP, ...hearts],
+    });
+    const score = calculateDealScore(
+      captured,
+      originalHandsWithSeatSpadeCount('E', 2),
+      [
+        { card: PIG, seat: 'E', isAuto: false },
+        { card: TRANSFORMER, seat: 'E', isAuto: false },
+        { card: HEART_A, seat: 'W', isAuto: false },
+      ],
+    );
+
+    expect(score.players.E).toMatchObject({
+      baseScore: -100,
+      lightingAdjustment: -100,
+      pigAdjustment: -200,
+      transformerMultiplier: 4,
+      transformerAdjustment: -1200,
+      finalScore: -1600,
+    });
+    // 西家收齐红桃且亮红：红桃反转为 +400，羊 +100，合计 +500。
+    expect(score.players.W.finalScore).toBe(500);
+    // 东家个人 -1600，但 B 队小分是东 + 西，所以显示为 -1100。
+    expect(score.teams.B).toBe(-1100);
   });
 
   it('reverses all captured hearts and doubles the reversal when red is lit', () => {

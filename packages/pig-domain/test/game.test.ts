@@ -109,7 +109,9 @@ describe('match controller', () => {
       await match.playHumanCard(legal[0]);
       expect(match.state.playedCards).toHaveLength(1);
     } else {
-      await expect(match.playHumanCard(state.hand[0])).rejects.toThrow('not the human player turn');
+      await expect(match.playHumanCard(state.hand[0])).rejects.toThrow(
+        /not the human player turn|not seat S's turn/,
+      );
     }
   });
 
