@@ -12,7 +12,13 @@ import {
   type Seat,
 } from '../src/cards';
 import type { RevealedLight } from '../src/lighting';
-import { calculateDealScore, settleMatch, settleRoundAfterDeal } from '../src/scoring';
+import {
+  calculateDealScore,
+  settleMatch,
+  settleRoundAfterDeal,
+  slamRoundScores,
+  teamStatuses,
+} from '../src/scoring';
 
 function distribute(selected: readonly CardCode[]): Record<Seat, CardCode[]> {
   const cards = new Set(selected);
@@ -135,11 +141,68 @@ describe('round and match settlements', () => {
     });
   });
 
-  it('uses the last-round score as the final match tiebreaker', () => {
+  it('uses wins first, then total heads and last-round tiebreakers', () => {
     expect(settleMatch(
+      { A: 3, B: 2 },
+      { A: 9, B: 1 },
+      { A: 1, B: 0 },
+      { A: -100, B: 50 },
+    )).toMatchObject({ winner: 'A', basis: 'WINS' });
+    expect(settleMatch(
+      { A: 2, B: 2 },
+      { A: 1, B: 3 },
+      { A: 1, B: 0 },
+      { A: -100, B: 50 },
+    )).toMatchObject({ winner: 'A', basis: 'TOTAL_PIG_HEADS' });
+    expect(settleMatch(
+      { A: 2, B: 2 },
       { A: 3, B: 3 },
       { A: 1, B: 1 },
       { A: -100, B: 50 },
-    )).toEqual({ winner: 'B', loser: 'A', basis: 'LAST_ROUND_SMALL_SCORE' });
+    )).toEqual({
+      winner: 'B',
+      loser: 'A',
+      basis: 'LAST_ROUND_SMALL_SCORE',
+      wins: { A: 2, B: 2 },
+      totalPigHeads: { A: 3, B: 3 },
+      lastRoundPigHeads: { A: 1, B: 1 },
+      lastRoundScores: { A: -100, B: 50 },
+    });
+  });
+
+  it('settles a tied 20-deal round as a draw with one head each', () => {
+    const draw = settleRoundAfterDeal({ A: 0, B: 0 }, null, false, 20, 20);
+    expect(draw).toMatchObject({ result: 'DRAW', pigHeads: { A: 1, B: 1 } });
+  });
+
+  it('sets slam small scores and derives heads and statuses through the threshold', () => {
+    expect(slamRoundScores('S', false)).toEqual({ A: 990, B: -1000 });
+    expect(slamRoundScores('S', true)).toEqual({ A: 1000, B: -990 });
+
+    expect(settleRoundAfterDeal({ A: 0, B: 0 }, 'S', false, 1, 20)).toMatchObject({
+      pigHeads: { A: 0, B: 1 },
+      winner: 'A',
+      reason: 'SLAM',
+      status: { A: null, B: 'BANKRUPT' },
+    });
+    expect(settleRoundAfterDeal({ A: 0, B: 0 }, 'S', true, 1, 20)).toMatchObject({
+      pigHeads: { A: 0, B: 2 },
+      winner: 'A',
+      reason: 'SLAM',
+      status: { A: 'IMMORTAL', B: null },
+    });
+    expect(settleRoundAfterDeal({ A: 0, B: 0 }, 'E', false, 1, 20)).toMatchObject({
+      pigHeads: { A: 1, B: 0 },
+      winner: 'B',
+      reason: 'SLAM',
+    });
+  });
+
+  it('derives 成仙/破产 display statuses from the round small score', () => {
+    expect(teamStatuses({ A: 1000, B: -1000 })).toEqual({
+      A: 'IMMORTAL',
+      B: 'BANKRUPT',
+    });
+    expect(teamStatuses({ A: 999, B: -999 })).toEqual({ A: null, B: null });
   });
 });

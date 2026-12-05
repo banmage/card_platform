@@ -209,12 +209,17 @@ export function calculateDealScore(
   return { isSlam: false, slamSeat: null, slamAllLit: false, players, teams };
 }
 
+export type TeamStatus = 'IMMORTAL' | 'BANKRUPT' | null;
+export type TeamStatuses = Readonly<Record<Team, TeamStatus>>;
+
 export interface RoundSettlement {
   readonly pigHeads: TeamValues;
   readonly winner: Team | 'NONE';
   readonly loser: Team | 'NONE';
   readonly result: 'A_WIN' | 'B_WIN' | 'DRAW';
   readonly reason: 'THRESHOLD' | 'DEAL_LIMIT' | 'SLAM';
+  /** 成仙/破产 status for this round; display-only and never adds pig heads. */
+  readonly status: TeamStatuses;
 }
 
 function chooseRoundResult(pigHeads: TeamValues, scores: TeamValues): {
@@ -229,6 +234,23 @@ function chooseRoundResult(pigHeads: TeamValues, scores: TeamValues): {
   return { winner: 'NONE', loser: 'NONE', result: 'DRAW' };
 }
 
+/** R-73: 成仙/破产 are display statuses derived from the round small score. */
+export function teamStatuses(scores: TeamValues): TeamStatuses {
+  const statusFor = (score: number): TeamStatus =>
+    score >= 1000 ? 'IMMORTAL' : score <= -1000 ? 'BANKRUPT' : null;
+  return { A: statusFor(scores.A), B: statusFor(scores.B) };
+}
+
+/** R-64: a slam overwrites (does not add to) the round's small score. */
+export function slamRoundScores(slamSeat: Seat, slamAllLit: boolean): TeamValues {
+  const winner = teamForSeat(slamSeat);
+  const winningScore = slamAllLit ? 1000 : 990;
+  const losingScore = slamAllLit ? -990 : -1000;
+  return winner === 'A'
+    ? { A: winningScore, B: losingScore }
+    : { A: losingScore, B: winningScore };
+}
+
 export function settleRoundAfterDeal(
   scores: TeamValues,
   slamSeat: Seat | null,
@@ -236,47 +258,40 @@ export function settleRoundAfterDeal(
   dealNumber: number,
   dealLimit: number,
 ): RoundSettlement | null {
-  if (slamSeat) {
-    const winner = teamForSeat(slamSeat);
-    const loser: Team = winner === 'A' ? 'B' : 'A';
-    const pigHeads: TeamValues = { A: 0, B: 0 };
-    pigHeads[loser] = slamAllLit ? 2 : 1;
-    return {
-      pigHeads,
-      winner,
-      loser,
-      result: winner === 'A' ? 'A_WIN' : 'B_WIN',
-      reason: 'SLAM',
-    };
-  }
+  // R-64/R-65: set the slam small score first, then run exactly one ordinary
+  // threshold check. The threshold table produces the 1/2 heads, so a slam can
+  // never stack a third head (R-68).
+  const effectiveScores = slamSeat ? slamRoundScores(slamSeat, slamAllLit) : scores;
+  const status = teamStatuses(effectiveScores);
+  const reason: RoundSettlement['reason'] = slamSeat ? 'SLAM' : 'THRESHOLD';
 
-  const aLow = scores.A <= -1000;
-  const aHigh = scores.A >= 1000;
-  const bLow = scores.B <= -1000;
-  const bHigh = scores.B >= 1000;
-  if (aLow && bHigh) return { pigHeads: { A: 3, B: 0 }, winner: 'B', loser: 'A', result: 'B_WIN', reason: 'THRESHOLD' };
-  if (aHigh && bLow) return { pigHeads: { A: 0, B: 3 }, winner: 'A', loser: 'B', result: 'A_WIN', reason: 'THRESHOLD' };
+  const aLow = effectiveScores.A <= -1000;
+  const aHigh = effectiveScores.A >= 1000;
+  const bLow = effectiveScores.B <= -1000;
+  const bHigh = effectiveScores.B >= 1000;
+  if (aLow && bHigh) return { pigHeads: { A: 3, B: 0 }, winner: 'B', loser: 'A', result: 'B_WIN', reason, status };
+  if (aHigh && bLow) return { pigHeads: { A: 0, B: 3 }, winner: 'A', loser: 'B', result: 'A_WIN', reason, status };
   if (aHigh && bHigh) {
     const pigHeads = { A: 2, B: 2 };
-    const result = chooseRoundResult(pigHeads, scores);
-    return { pigHeads, ...result, reason: 'THRESHOLD' };
+    const result = chooseRoundResult(pigHeads, effectiveScores);
+    return { pigHeads, ...result, reason, status };
   }
   if (aLow && bLow) {
     const pigHeads = { A: 1, B: 1 };
-    const result = chooseRoundResult(pigHeads, scores);
-    return { pigHeads, ...result, reason: 'THRESHOLD' };
+    const result = chooseRoundResult(pigHeads, effectiveScores);
+    return { pigHeads, ...result, reason, status };
   }
-  if (aLow) return { pigHeads: { A: 1, B: 0 }, winner: 'B', loser: 'A', result: 'B_WIN', reason: 'THRESHOLD' };
-  if (aHigh) return { pigHeads: { A: 0, B: 2 }, winner: 'A', loser: 'B', result: 'A_WIN', reason: 'THRESHOLD' };
-  if (bLow) return { pigHeads: { A: 0, B: 1 }, winner: 'A', loser: 'B', result: 'A_WIN', reason: 'THRESHOLD' };
-  if (bHigh) return { pigHeads: { A: 2, B: 0 }, winner: 'B', loser: 'A', result: 'B_WIN', reason: 'THRESHOLD' };
+  if (aLow) return { pigHeads: { A: 1, B: 0 }, winner: 'B', loser: 'A', result: 'B_WIN', reason, status };
+  if (aHigh) return { pigHeads: { A: 0, B: 2 }, winner: 'A', loser: 'B', result: 'A_WIN', reason, status };
+  if (bLow) return { pigHeads: { A: 0, B: 1 }, winner: 'A', loser: 'B', result: 'A_WIN', reason, status };
+  if (bHigh) return { pigHeads: { A: 2, B: 0 }, winner: 'B', loser: 'A', result: 'B_WIN', reason, status };
 
   if (dealNumber < dealLimit) return null;
-  if (scores.A < scores.B) {
-    return { pigHeads: { A: 1, B: 0 }, winner: 'B', loser: 'A', result: 'B_WIN', reason: 'DEAL_LIMIT' };
+  if (effectiveScores.A < effectiveScores.B) {
+    return { pigHeads: { A: 1, B: 0 }, winner: 'B', loser: 'A', result: 'B_WIN', reason: 'DEAL_LIMIT', status };
   }
-  if (scores.B < scores.A) {
-    return { pigHeads: { A: 0, B: 1 }, winner: 'A', loser: 'B', result: 'A_WIN', reason: 'DEAL_LIMIT' };
+  if (effectiveScores.B < effectiveScores.A) {
+    return { pigHeads: { A: 0, B: 1 }, winner: 'A', loser: 'B', result: 'A_WIN', reason: 'DEAL_LIMIT', status };
   }
   return {
     pigHeads: { A: 1, B: 1 },
@@ -284,31 +299,53 @@ export function settleRoundAfterDeal(
     loser: 'NONE',
     result: 'DRAW',
     reason: 'DEAL_LIMIT',
+    status,
   };
 }
 
 export interface MatchSettlement {
   readonly winner: Team | 'NONE';
   readonly loser: Team | 'NONE';
-  readonly basis: 'TOTAL_PIG_HEADS' | 'LAST_ROUND_PIG_HEADS' | 'LAST_ROUND_SMALL_SCORE' | 'DRAW';
+  readonly basis:
+    | 'WINS'
+    | 'TOTAL_PIG_HEADS'
+    | 'LAST_ROUND_PIG_HEADS'
+    | 'LAST_ROUND_SMALL_SCORE'
+    | 'DRAW';
+  readonly wins: TeamValues;
+  readonly totalPigHeads: TeamValues;
+  readonly lastRoundPigHeads: TeamValues;
+  readonly lastRoundScores: TeamValues;
 }
 
 export function settleMatch(
+  wins: TeamValues,
   totalPigHeads: TeamValues,
   lastRoundPigHeads: TeamValues,
   lastRoundScores: TeamValues,
 ): MatchSettlement {
+  const details = {
+    wins: { ...wins },
+    totalPigHeads: { ...totalPigHeads },
+    lastRoundPigHeads: { ...lastRoundPigHeads },
+    lastRoundScores: { ...lastRoundScores },
+  };
+  const pick = (winner: Team, basis: MatchSettlement['basis']): MatchSettlement => ({
+    winner,
+    loser: winner === 'A' ? 'B' : 'A',
+    basis,
+    ...details,
+  });
+
+  if (wins.A !== wins.B) return pick(wins.A > wins.B ? 'A' : 'B', 'WINS');
   if (totalPigHeads.A !== totalPigHeads.B) {
-    const winner = totalPigHeads.A < totalPigHeads.B ? 'A' : 'B';
-    return { winner, loser: winner === 'A' ? 'B' : 'A', basis: 'TOTAL_PIG_HEADS' };
+    return pick(totalPigHeads.A < totalPigHeads.B ? 'A' : 'B', 'TOTAL_PIG_HEADS');
   }
   if (lastRoundPigHeads.A !== lastRoundPigHeads.B) {
-    const winner = lastRoundPigHeads.A < lastRoundPigHeads.B ? 'A' : 'B';
-    return { winner, loser: winner === 'A' ? 'B' : 'A', basis: 'LAST_ROUND_PIG_HEADS' };
+    return pick(lastRoundPigHeads.A < lastRoundPigHeads.B ? 'A' : 'B', 'LAST_ROUND_PIG_HEADS');
   }
   if (lastRoundScores.A !== lastRoundScores.B) {
-    const winner = lastRoundScores.A > lastRoundScores.B ? 'A' : 'B';
-    return { winner, loser: winner === 'A' ? 'B' : 'A', basis: 'LAST_ROUND_SMALL_SCORE' };
+    return pick(lastRoundScores.A > lastRoundScores.B ? 'A' : 'B', 'LAST_ROUND_SMALL_SCORE');
   }
-  return { winner: 'NONE', loser: 'NONE', basis: 'DRAW' };
+  return { winner: 'NONE', loser: 'NONE', basis: 'DRAW', ...details };
 }

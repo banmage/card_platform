@@ -54,9 +54,10 @@ export function getLegalCards(
   const followingSuit = hand.filter((card) => cardSuit(card) === leadSuit);
   if (followingSuit.length === 0) return [...hand];
 
-  if (firstLedSuitStatus[leadSuit] === 'LED') return followingSuit;
-  const unrestricted = followingSuit.filter((card) => !lit.has(card));
-  return unrestricted.length > 0 ? unrestricted : followingSuit;
+  // R-28/R-30: the first-lead restriction only forbids actively leading a lit
+  // key card. Following suit is never restricted, so a lit card may be played
+  // whenever the player still holds the led suit.
+  return followingSuit;
 }
 
 /**

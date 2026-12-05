@@ -72,6 +72,8 @@ describe('projectMatchView information isolation', () => {
       dealNumber: controller.state.dealNumber,
       turnSeat: controller.state.turnSeat,
       teamScores: controller.state.teamScores,
+      totalPigHeads: controller.state.totalPigHeads,
+      wins: controller.state.wins,
       strategyId: controller.state.strategyId,
     });
     expect(observerView).toMatchObject({

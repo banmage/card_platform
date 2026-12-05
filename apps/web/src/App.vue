@@ -585,7 +585,7 @@ watch(singleLegalCardKey, () => {
 
     <section v-if="!gameState" class="welcome-panel" aria-labelledby="welcome-title">
       <div class="welcome-copy">
-        <p class="section-label">固定五局 · 本地对战</p>
+        <p class="section-label">五局三胜 · 本地对战</p>
         <h2 id="welcome-title">开始一场拱猪</h2>
         <p class="welcome-lede">
           南家真人与三家 AI 对战，或运行四家 AI 自动对局。规则引擎统一处理亮牌、合法出牌、计分和盘终。
@@ -870,12 +870,21 @@ watch(singleLegalCardKey, () => {
 
         <div v-if="gameState.phase === 'MATCH_END'" class="match-result-overlay">
           <div class="match-result-card">
-            <p class="match-result-kicker">MATCH RESULT · 五局结束</p>
+            <p class="match-result-kicker">MATCH RESULT · 整盘结束</p>
             <h3>{{ gameState.message }}</h3>
+            <p>胜局：A 队 {{ gameState.wins.A }} · B 队 {{ gameState.wins.B }}</p>
             <p>最终猪头：A 队 {{ gameState.totalPigHeads.A }} · B 队 {{ gameState.totalPigHeads.B }}</p>
+            <p v-if="gameState.lastRound">
+              最后一局新增猪头：A 队 {{ gameState.lastRound.pigHeads.A }} · B 队 {{ gameState.lastRound.pigHeads.B }}；
+              最后一局小分：A 队 {{ gameState.lastRound.scores.A }} · B 队 {{ gameState.lastRound.scores.B }}
+            </p>
+            <p v-if="gameState.matchResult">裁决依据：{{ gameState.matchResult.basis }}</p>
             <ol>
               <li v-for="round in gameState.rounds" :key="round.roundNumber">
                 第 {{ round.roundNumber }} 局：{{ round.result }} · 猪头 {{ round.pigHeads.A }} : {{ round.pigHeads.B }} · 小分 {{ round.scores.A }} : {{ round.scores.B }}
+                <span v-if="round.status.A || round.status.B">
+                  · 状态 A {{ round.status.A ?? '-' }} / B {{ round.status.B ?? '-' }}
+                </span>
               </li>
             </ol>
             <div class="match-result-actions">
@@ -896,7 +905,7 @@ watch(singleLegalCardKey, () => {
     <StrategyPanel v-if="!gameState" @update:binding="activeBinding = $event" />
 
     <footer v-if="!gameState" class="page-footer">
-      <span>单机规则基线 · 固定 5 局</span>
+      <span>单机规则基线 · 五局三胜</span>
       <span>单用户对局与四 AI 自动对弈共用规则核心</span>
     </footer>
 

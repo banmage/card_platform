@@ -85,8 +85,11 @@ describe('MatchRuntime multi-seat integration', () => {
 
     const final = await runToEnd(runtime);
     expect(final.phase).toBe('MATCH_END');
-    expect(final.rounds).toHaveLength(5);
-    expect(final.deals).toHaveLength(5);
+    expect(final.rounds.length).toBeLessThanOrEqual(5);
+    expect(final.deals).toHaveLength(final.rounds.length);
+    expect(
+      final.wins.A >= 3 || final.wins.B >= 3 || final.rounds.length === 5,
+    ).toBe(true);
   });
 
   it('rejects actions from the wrong principal, seat or phase', async () => {
@@ -314,7 +317,13 @@ describe('MatchRuntime multi-seat integration', () => {
     expect(runtime.humanSeats).toEqual([]);
     await runtime.advanceToHuman();
     expect(runtime.state.phase).toBe('MATCH_END');
-    expect(runtime.state.deals).toHaveLength(5);
+    expect(runtime.state.rounds.length).toBeLessThanOrEqual(5);
+    expect(runtime.state.deals).toHaveLength(runtime.state.rounds.length);
+    expect(
+      runtime.state.wins.A >= 3 ||
+        runtime.state.wins.B >= 3 ||
+        runtime.state.rounds.length === 5,
+    ).toBe(true);
   });
 
   it('restores a runtime snapshot and continues from the same decision point', async () => {

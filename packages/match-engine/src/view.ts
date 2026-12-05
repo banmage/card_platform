@@ -52,6 +52,7 @@ export interface MatchView {
   readonly trickNumber: number;
   readonly teamScores: MatchGameState['teamScores'];
   readonly totalPigHeads: MatchGameState['totalPigHeads'];
+  readonly wins: MatchGameState['wins'];
   readonly lastRound: MatchGameState['lastRound'];
   readonly rounds: MatchGameState['rounds'];
   readonly deals: readonly PublicDealView[];
@@ -121,6 +122,7 @@ export function projectMatchView(source: MatchViewSource, viewer: MatchViewer): 
     trickNumber: state.trickNumber,
     teamScores: state.teamScores,
     totalPigHeads: state.totalPigHeads,
+    wins: state.wins,
     lastRound: state.lastRound,
     rounds: state.rounds,
     deals: state.deals.map((deal) => projectDeal(deal, revealHands)),

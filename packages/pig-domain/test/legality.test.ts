@@ -35,6 +35,15 @@ describe('getLegalCards', () => {
     ]);
   });
 
+  it('allows following with a lit card on the suit’s first lead (R-30)', () => {
+    const pig = card('♠', 12);
+    const three = card('♠', 3);
+    const trick: TrickPlay[] = [{ seat: 'S', card: card('♠', 2) }];
+    expect(
+      getLegalCards([pig, three], trick, [pig], EMPTY_FIRST_LED_STATUS),
+    ).toEqual([pig, three]);
+  });
+
   it('requires following suit when possible and permits discards when void', () => {
     const trick: TrickPlay[] = [{ seat: 'S', card: card('♦', 2) }];
     expect(

@@ -21,10 +21,13 @@ import {
   calculateDealScore,
   settleMatch,
   settleRoundAfterDeal,
+  slamRoundScores,
+  teamStatuses,
   type DealScore,
   type MatchSettlement,
   type RoundSettlement,
   type Team,
+  type TeamStatuses,
   type TeamValues,
 } from './scoring';
 import {
@@ -60,6 +63,8 @@ export interface RoundRecord {
   readonly loser: Team | 'NONE';
   readonly result: 'A_WIN' | 'B_WIN' | 'DRAW';
   readonly reason: RoundSettlement['reason'];
+  /** 成仙/破产 status for this round; display-only (R-73). */
+  readonly status: TeamStatuses;
 }
 
 export interface MatchGameState {
@@ -80,6 +85,8 @@ export interface MatchGameState {
   readonly trickNumber: number;
   readonly teamScores: TeamValues;
   readonly totalPigHeads: TeamValues;
+  /** Best-of-five round wins: 1 for a win, 0.5 for a draw. */
+  readonly wins: TeamValues;
   readonly lastRound: RoundRecord | null;
   readonly rounds: readonly RoundRecord[];
   readonly deals: readonly DealRecord[];
@@ -125,6 +132,21 @@ export interface NewMatchOptions {
 }
 
 const EMPTY_TEAM_VALUES = (): TeamValues => ({ A: 0, B: 0 });
+const MATCH_ROUND_LIMIT = 5;
+const MATCH_WINS_NEEDED = 3;
+
+function addRoundWins(wins: TeamValues, result: RoundSettlement['result']): TeamValues {
+  if (result === 'A_WIN') return { A: wins.A + 1, B: wins.B };
+  if (result === 'B_WIN') return { A: wins.A, B: wins.B + 1 };
+  return { A: wins.A + 0.5, B: wins.B + 0.5 };
+}
+
+function winsFromRounds(rounds: readonly RoundRecord[]): TeamValues {
+  return rounds.reduce(
+    (wins, round) => addRoundWins(wins, round.result),
+    EMPTY_TEAM_VALUES(),
+  );
+}
 
 function isValidSeed(seed: string): boolean {
   return /^[\da-f]{64}$/i.test(seed);
@@ -205,6 +227,7 @@ function serializeRound(
     loser: settlement.loser,
     result: settlement.result,
     reason: settlement.reason,
+    status: { ...settlement.status },
   };
 }
 
@@ -277,6 +300,7 @@ export class MatchController {
       seed,
       primaryStrategy: strategies.S,
       totalPigHeads: EMPTY_TEAM_VALUES(),
+      wins: EMPTY_TEAM_VALUES(),
       rounds: [],
       deals: [],
       dealSeeds: [],
@@ -307,8 +331,24 @@ export class MatchController {
         throw new Error(`A strategy is required for seat ${seat} when restoring a match`);
       }
     }
+    // Version 1 snapshots created before best-of-five adoption have no `wins`
+    // and no per-round status; derive them so recovery stays backwards
+    // compatible instead of silently losing match progress.
+    const restored = structuredClone(snapshot.state) as unknown as InternalGameState & {
+      wins?: TeamValues;
+    };
+    const state: InternalGameState = {
+      ...restored,
+      wins: restored.wins ?? winsFromRounds(restored.rounds),
+      rounds: restored.rounds.map((round) => ({
+        ...round,
+        status:
+          (round as RoundRecord & { status?: TeamStatuses }).status ??
+          teamStatuses(round.scores),
+      })),
+    };
     return new MatchController(
-      structuredClone(snapshot.state),
+      state,
       options.strategies,
       new Set(snapshot.humanSeats),
       structuredClone(snapshot.lightingState),
@@ -527,6 +567,7 @@ export class MatchController {
     readonly leaderSeat?: Seat;
     readonly primaryStrategy: StrategySession;
     readonly totalPigHeads: TeamValues;
+    readonly wins: TeamValues;
     readonly rounds: readonly RoundRecord[];
     readonly deals: readonly DealRecord[];
     readonly dealSeeds: readonly string[];
@@ -560,6 +601,7 @@ export class MatchController {
       trickNumber: 1,
       teamScores: { ...(args.teamScores ?? EMPTY_TEAM_VALUES()) },
       totalPigHeads: { ...args.totalPigHeads },
+      wins: { ...args.wins },
       lastRound: args.lastRound ?? null,
       rounds: [...args.rounds],
       deals: [...args.deals],
@@ -638,7 +680,10 @@ export class MatchController {
       state.originalHands,
       state.litCards,
     );
-    const nextTeamScores = score.isSlam ? state.teamScores : addTeamValues(state.teamScores, score.teams);
+    if (score.isSlam && !score.slamSeat) throw new Error('Slam deal is missing its slam seat');
+    const nextTeamScores = score.isSlam
+      ? slamRoundScores(score.slamSeat as Seat, score.slamAllLit)
+      : addTeamValues(state.teamScores, score.teams);
     const roundSettlement = settleRoundAfterDeal(
       nextTeamScores,
       score.slamSeat,
@@ -679,6 +724,7 @@ export class MatchController {
         leaderSeat: pigOwner,
         primaryStrategy: this.primaryStrategy,
         totalPigHeads: state.totalPigHeads,
+        wins: state.wins,
         rounds: state.rounds,
         deals,
         dealSeeds: state.dealSeeds,
@@ -700,10 +746,16 @@ export class MatchController {
       roundSettlement,
     );
     const totalPigHeads = addTeamValues(state.totalPigHeads, roundSettlement.pigHeads);
+    const wins = addRoundWins(state.wins, roundSettlement.result);
     const rounds = [...state.rounds, roundRecord];
-    const isMatchEnd = state.roundNumber === 5;
+    // R-90: first to three round wins ends the match immediately; otherwise
+    // play the full five rounds before the R-93..R-97 tiebreakers.
+    const isMatchEnd =
+      wins.A >= MATCH_WINS_NEEDED ||
+      wins.B >= MATCH_WINS_NEEDED ||
+      state.roundNumber >= MATCH_ROUND_LIMIT;
     const matchResult = isMatchEnd
-      ? settleMatch(totalPigHeads, roundSettlement.pigHeads, nextTeamScores)
+      ? settleMatch(wins, totalPigHeads, roundSettlement.pigHeads, nextTeamScores)
       : null;
     if (isMatchEnd && !matchResult) throw new Error('Final match settlement was not produced');
     this.currentState = {
@@ -711,6 +763,7 @@ export class MatchController {
       phase: isMatchEnd ? 'MATCH_END' : 'LIGHTING',
       teamScores: isMatchEnd ? nextTeamScores : EMPTY_TEAM_VALUES(),
       totalPigHeads,
+      wins,
       rounds,
       deals,
       lastRound: roundRecord,
@@ -735,6 +788,7 @@ export class MatchController {
         seed: nextSeed,
         primaryStrategy: this.primaryStrategy,
         totalPigHeads,
+        wins,
         rounds,
         deals,
         dealSeeds: state.dealSeeds,
@@ -749,8 +803,11 @@ export class MatchController {
   }
 
   private matchResultMessage(result: MatchSettlement): string {
-    if (result.winner === 'NONE') return '五局结束：平局';
+    if (result.winner === 'NONE') return `整盘结束：平局（依据 ${result.basis}）`;
     const winningTeam = result.winner === 'A' ? '南北 A 队' : '东西 B 队';
-    return `五局结束：${winningTeam} 获胜（依据 ${result.basis}）`;
+    if (result.basis === 'WINS') {
+      return `整盘结束：${winningTeam} 以 ${result.wins[result.winner]} 胜获胜`;
+    }
+    return `整盘结束：${winningTeam} 获胜（依据 ${result.basis}）`;
   }
 }
