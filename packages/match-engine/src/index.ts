@@ -6,3 +6,4 @@ export * from './protocol';
 export * from './view';
 export * from './runtime';
 export * from './service';
+export * from './recovery';

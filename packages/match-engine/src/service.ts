@@ -23,6 +23,7 @@ import {
   type RoomEvent,
   type RoomSnapshot,
 } from './room';
+import type { RoomRecoveryStore } from './recovery';
 import { MatchRuntime, type MatchRuntimeSnapshot, type RuntimeSeat } from './runtime';
 import type { MatchView } from './view';
 
@@ -45,6 +46,8 @@ export interface RoomServiceOptions {
   readonly resolveStrategy?: (
     ref: StrategyRef | undefined,
   ) => StrategySession | undefined | Promise<StrategySession | undefined>;
+  /** Optional durable store; mutations are written through after each change. */
+  readonly recoveryStore?: RoomRecoveryStore;
 }
 
 interface RoomEntry {
@@ -52,6 +55,8 @@ interface RoomEntry {
   runtime: MatchRuntime | null;
   /** Number of runtime control events already mirrored into the room log. */
   controlEventSeq: number;
+  /** Room `stateVersion` already written to the recovery store. */
+  persistedVersion: number;
 }
 
 interface RoomRecoveryContent {
@@ -109,7 +114,11 @@ export class RoomService {
   > &
     Pick<
       RoomServiceOptions,
-      'controlConfig' | 'resolveStrategy' | 'lightingTimeoutMs' | 'playTimeoutMs'
+      | 'controlConfig'
+      | 'resolveStrategy'
+      | 'lightingTimeoutMs'
+      | 'playTimeoutMs'
+      | 'recoveryStore'
     >;
   private readonly rooms = new Map<string, RoomEntry>();
   private readonly ledger = new RequestLedger<ServerMessage>();
@@ -128,6 +137,7 @@ export class RoomService {
         ? { lightingTimeoutMs: options.lightingTimeoutMs }
         : {}),
       ...(options.playTimeoutMs !== undefined ? { playTimeoutMs: options.playTimeoutMs } : {}),
+      ...(options.recoveryStore ? { recoveryStore: options.recoveryStore } : {}),
     };
   }
 
@@ -208,8 +218,39 @@ export class RoomService {
       room,
       runtime,
       controlEventSeq: content.controlEventSeq,
+      persistedVersion: -1,
     });
     return room.snapshot;
+  }
+
+  /**
+   * Restore every room written to the configured recovery store. A corrupt or
+   * incompatible snapshot aborts startup instead of silently dropping a room.
+   */
+  async loadPersistedRooms(): Promise<number> {
+    const store = this.options.recoveryStore;
+    if (!store) return 0;
+    const snapshots = await store.loadAll();
+    let restored = 0;
+    for (const snapshot of snapshots) {
+      await this.restoreRoom(snapshot);
+      const entry = this.rooms.get(snapshot.room.room.roomId);
+      if (entry) entry.persistedVersion = snapshot.room.room.stateVersion;
+      restored += 1;
+    }
+    return restored;
+  }
+
+  /** Write the current room snapshot if it changed since the last save. */
+  private async persistRoom(roomId: string): Promise<void> {
+    const store = this.options.recoveryStore;
+    if (!store) return;
+    const entry = this.rooms.get(roomId);
+    if (!entry) return;
+    const version = entry.room.snapshot.stateVersion;
+    if (entry.persistedVersion === version) return;
+    await store.save(this.exportRoom(roomId));
+    entry.persistedVersion = version;
   }
 
   control(roomId: string): readonly SeatControlState[] | null {
@@ -248,6 +289,9 @@ export class RoomService {
       if (duplicate) return duplicate.result;
       const result = await this.dispatch(principalId, request);
       this.ledger.record(scope, request.requestId, result, this.options.now());
+      const affectedRoomId =
+        roomId ?? (result.type === 'RoomSnapshot' ? result.room.roomId : null);
+      if (affectedRoomId) await this.persistRoom(affectedRoomId);
       return result;
     });
   }
@@ -266,7 +310,9 @@ export class RoomService {
         current.runtime.markDisconnected(principalId, now);
       }
       this.syncControlEvents(current);
-      return snapshotMessage(current.room.snapshot);
+      const response = snapshotMessage(current.room.snapshot);
+      await this.persistRoom(roomId);
+      return response;
     });
   }
 
@@ -289,7 +335,9 @@ export class RoomService {
           },
         });
       }
-      return snapshotMessage(entry.room.snapshot);
+      const response = snapshotMessage(entry.room.snapshot);
+      await this.persistRoom(roomId);
+      return response;
     });
   }
 
@@ -515,7 +563,7 @@ export class RoomService {
       } satisfies RoomConfig,
       now: this.options.now(),
     });
-    this.rooms.set(roomId, { room, runtime: null, controlEventSeq: 0 });
+    this.rooms.set(roomId, { room, runtime: null, controlEventSeq: 0, persistedVersion: -1 });
     return snapshotMessage(room.snapshot);
   }
 

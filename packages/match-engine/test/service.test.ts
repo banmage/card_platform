@@ -3,6 +3,7 @@ import { createFallbackStrategySession, getLegalCards } from '@card-platform/pig
 import { canonicalJson, sha256Hex, type JsonValue } from '@card-platform/strategy-runtime';
 import {
   ControlError,
+  MemoryRoomRecoveryStore,
   PROTOCOL_VERSION,
   ProtocolError,
   RoomError,
@@ -819,5 +820,30 @@ describe('RoomService recovery', () => {
       () => new RoomService({ now: () => clock }).restoreRoom(rehash(withoutRuntime)),
       'INVALID_MESSAGE',
     );
+  });
+
+  it('loads persisted rooms and writes later changes through', async () => {
+    let clock = 1_000;
+    const store = new MemoryRoomRecoveryStore();
+    const service = new RoomService({ now: () => clock, recoveryStore: store });
+    const { roomId } = await createStartedRoom(service);
+
+    expect(store.size).toBe(1);
+    const exported = service.exportRoom(roomId);
+    expect((await store.loadAll())[0]).toEqual(exported);
+
+    const restarted = new RoomService({ now: () => clock, recoveryStore: store });
+    expect(await restarted.loadPersistedRooms()).toBe(1);
+    expect(restarted.room(roomId)).toEqual(service.room(roomId));
+
+    await restarted.handle('p2', request('LeaveRoom', { roomId }, 'leave-after-restart'));
+    const persisted = (await store.loadAll())[0];
+    if (!persisted) throw new Error('Expected a persisted snapshot');
+    expect(persisted.room.room.stateVersion).toBe(restarted.room(roomId).stateVersion);
+    expect(persisted.room.room.stateVersion).toBeGreaterThan(exported.room.room.stateVersion);
+
+    const again = new RoomService({ now: () => clock, recoveryStore: store });
+    expect(await again.loadPersistedRooms()).toBe(1);
+    expect(again.room(roomId)).toEqual(restarted.room(roomId));
   });
 });

@@ -1,6 +1,7 @@
 import process from 'node:process';
 import { RoomService } from '@card-platform/match-engine';
 import {
+  FileRoomRecoveryStore,
   TicketStore,
   TokenBucketRateLimiter,
   startMatchServer,
@@ -36,12 +37,21 @@ const lightingTimeoutMs = positiveNumberEnv('CARD_PLATFORM_LIGHTING_TIMEOUT_MS',
 const playTimeoutMs = positiveNumberEnv('CARD_PLATFORM_PLAY_TIMEOUT_MS', 20_000);
 const takeoverAiDelayMs = numberEnv('CARD_PLATFORM_TAKEOVER_DELAY_MS', 3_000);
 const reconnectWindowMs = numberEnv('CARD_PLATFORM_RECONNECT_WINDOW_MS', 60_000);
+const recoveryDirectory = process.env.CARD_PLATFORM_RECOVERY_DIR?.trim();
 
+const recoveryStore = recoveryDirectory
+  ? new FileRoomRecoveryStore(recoveryDirectory)
+  : undefined;
 const service = new RoomService({
   lightingTimeoutMs,
   playTimeoutMs,
   controlConfig: { takeoverAiDelayMs, reconnectWindowMs },
+  ...(recoveryStore ? { recoveryStore } : {}),
 });
+if (recoveryStore) {
+  const restored = await service.loadPersistedRooms();
+  console.log(`restored ${restored} room(s) from ${recoveryDirectory}`);
+}
 const tickets = new TicketStore({ ttlMs: ticketTtlMs });
 const rateLimiter = new TokenBucketRateLimiter({
   capacity: numberEnv('CARD_PLATFORM_RATE_CAPACITY', 30),
