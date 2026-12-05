@@ -26,6 +26,10 @@ export interface RoomServiceOptions {
     readonly takeoverAiDelayMs?: number;
     readonly reconnectWindowMs?: number;
   };
+  /** Beam lighting action deadline passed to each runtime. */
+  readonly lightingTimeoutMs?: number;
+  /** Card-play action deadline passed to each runtime. */
+  readonly playTimeoutMs?: number;
   /**
    * Server-side strategy resolver. The transport/server composes this with the
    * strategy registry; the room service only needs a per-seat session.
@@ -75,7 +79,10 @@ export class RoomService {
   private readonly options: Required<
     Pick<RoomServiceOptions, 'now' | 'generateRoomId' | 'generateRoomCode'>
   > &
-    Pick<RoomServiceOptions, 'controlConfig' | 'resolveStrategy'>;
+    Pick<
+      RoomServiceOptions,
+      'controlConfig' | 'resolveStrategy' | 'lightingTimeoutMs' | 'playTimeoutMs'
+    >;
   private readonly rooms = new Map<string, RoomEntry>();
   private readonly ledger = new RequestLedger<ServerMessage>();
   private seq = 0;
@@ -87,6 +94,10 @@ export class RoomService {
       generateRoomCode: options.generateRoomCode ?? defaultRoomCode,
       ...(options.controlConfig ? { controlConfig: options.controlConfig } : {}),
       ...(options.resolveStrategy ? { resolveStrategy: options.resolveStrategy } : {}),
+      ...(options.lightingTimeoutMs !== undefined
+        ? { lightingTimeoutMs: options.lightingTimeoutMs }
+        : {}),
+      ...(options.playTimeoutMs !== undefined ? { playTimeoutMs: options.playTimeoutMs } : {}),
     };
   }
 
@@ -148,12 +159,12 @@ export class RoomService {
     return snapshotMessage(this.rooms.get(roomId)!.room.snapshot);
   }
 
-  /** Server-side timer tick for owner transfer, takeover and permanent AI. */
-  tick(roomId: string): ServerMessage {
+  /** Server-side timer tick for owner transfer, action deadlines and takeover. */
+  async tick(roomId: string): Promise<ServerMessage> {
     const entry = this.requireEntry(roomId);
     const now = this.options.now();
     entry.room.tick({ now });
-    entry.runtime?.tick(now);
+    await entry.runtime?.tick(now);
     return snapshotMessage(entry.room.snapshot);
   }
 
@@ -306,6 +317,12 @@ export class RoomService {
       seats,
       seed,
       ...(this.options.controlConfig ? { controlConfig: this.options.controlConfig } : {}),
+      ...(this.options.lightingTimeoutMs !== undefined
+        ? { lightingTimeoutMs: this.options.lightingTimeoutMs }
+        : {}),
+      ...(this.options.playTimeoutMs !== undefined
+        ? { playTimeoutMs: this.options.playTimeoutMs }
+        : {}),
       now: this.options.now,
     });
   }

@@ -35,7 +35,11 @@ ws://127.0.0.1:8787/ws?ticket=<ticket>
 | `CARD_PLATFORM_MAX_MESSAGE_BYTES` | `65536` | 单帧大小上限 |
 | `CARD_PLATFORM_RATE_CAPACITY` | `30` | 每主体令牌桶容量 |
 | `CARD_PLATFORM_RATE_REFILL_PER_SECOND` | `10` | 每主体令牌补充速率 |
-| `CARD_PLATFORM_TICK_INTERVAL_MS` | `1000` | 房间/托管 tick 周期；`0` 关闭 |
+| `CARD_PLATFORM_TICK_INTERVAL_MS` | `1000` | 房间/托管/超时 tick 周期；`0` 关闭 |
+| `CARD_PLATFORM_LIGHTING_TIMEOUT_MS` | `30000` | 亮牌动作截止时间 |
+| `CARD_PLATFORM_PLAY_TIMEOUT_MS` | `20000` | 出牌动作截止时间 |
+| `CARD_PLATFORM_TAKEOVER_DELAY_MS` | `3000` | 断线后备用 AI 接管延迟 |
+| `CARD_PLATFORM_RECONNECT_WINDOW_MS` | `60000` | 真人重连窗口 |
 | `CARD_PLATFORM_ALLOWED_ORIGINS` | 未设置 | 逗号分隔的 WS/HTTP Origin 白名单 |
 
 ## 端点

@@ -73,10 +73,15 @@ export async function startMatchServer(options: MatchServerOptions): Promise<Run
   const host = options.host ?? '127.0.0.1';
 
   const tickIntervalMs = options.tickIntervalMs ?? DEFAULT_TICK_INTERVAL_MS;
+  let ticking = false;
   const timer =
     tickIntervalMs > 0
       ? setInterval(() => {
-          gameServer.tickAll();
+          if (ticking) return;
+          ticking = true;
+          void gameServer.tickAll().finally(() => {
+            ticking = false;
+          });
         }, tickIntervalMs)
       : null;
   timer?.unref();

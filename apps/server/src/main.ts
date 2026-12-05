@@ -17,6 +17,12 @@ function numberEnv(name: string, fallback: number): number {
   return parsed;
 }
 
+function positiveNumberEnv(name: string, fallback: number): number {
+  const value = numberEnv(name, fallback);
+  if (value <= 0) throw new Error(`${name} must be a positive number`);
+  return value;
+}
+
 const port = numberEnv('PORT', 8_787);
 const host = process.env.HOST ?? '127.0.0.1';
 const tickIntervalMs = numberEnv('CARD_PLATFORM_TICK_INTERVAL_MS', 1_000);
@@ -26,8 +32,16 @@ const allowedOrigins = process.env.CARD_PLATFORM_ALLOWED_ORIGINS?.split(',')
   .map((origin) => origin.trim())
   .filter(Boolean);
 const devTickets = process.env.CARD_PLATFORM_DEV_TICKETS === '1';
+const lightingTimeoutMs = positiveNumberEnv('CARD_PLATFORM_LIGHTING_TIMEOUT_MS', 30_000);
+const playTimeoutMs = positiveNumberEnv('CARD_PLATFORM_PLAY_TIMEOUT_MS', 20_000);
+const takeoverAiDelayMs = numberEnv('CARD_PLATFORM_TAKEOVER_DELAY_MS', 3_000);
+const reconnectWindowMs = numberEnv('CARD_PLATFORM_RECONNECT_WINDOW_MS', 60_000);
 
-const service = new RoomService();
+const service = new RoomService({
+  lightingTimeoutMs,
+  playTimeoutMs,
+  controlConfig: { takeoverAiDelayMs, reconnectWindowMs },
+});
 const tickets = new TicketStore({ ttlMs: ticketTtlMs });
 const rateLimiter = new TokenBucketRateLimiter({
   capacity: numberEnv('CARD_PLATFORM_RATE_CAPACITY', 30),

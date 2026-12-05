@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   createFallbackStrategySession,
   getLegalCards,
+  pickTimeoutCard,
   type MatchGameState,
   type Seat,
 } from '@card-platform/pig-domain';
@@ -120,7 +121,7 @@ describe('MatchRuntime multi-seat integration', () => {
       now: () => 1_000,
     });
     runtime.markDisconnected('p-e', 1_000);
-    runtime.tick(4_000);
+    await runtime.tick(4_000);
     expect(runtime.controlSnapshot.find((seat) => seat.seat === 'E')?.kind).toBe('HOSTED_AI');
 
     runtime.submitLighting('p-s', []);
@@ -143,11 +144,141 @@ describe('MatchRuntime multi-seat integration', () => {
       now: () => 1_000,
     });
     runtime.markDisconnected('p-e', 1_000);
-    runtime.tick(61_000);
+    await runtime.tick(61_000);
     expect(runtime.controlSnapshot.find((seat) => seat.seat === 'E')?.kind).toBe('PERMANENT_AI');
     const hand = runtime.viewForSeat('E').hand;
     await expect(runtime.playCard('p-e', hand![0]!)).rejects.toThrow(/permanently controlled/);
     expect(() => runtime.markConnected('p-e', 62_000)).toThrow(/permanently controlled/);
+  });
+
+  it('auto-plays the deterministic OPS-02 card when a human misses the deadline', async () => {
+    let clock = 1_000;
+    const runtime = await MatchRuntime.create({
+      matchId: 'match-timeout',
+      seats: seats(),
+      seed: SEED,
+      dealLimit: 1,
+      now: () => clock,
+    });
+    runtime.submitLighting('p-s', []);
+    runtime.submitLighting('p-e', []);
+    expect(runtime.state.phase).toBe('PLAYING');
+    await runtime.advanceToHuman(400, clock);
+
+    const state = runtime.state;
+    const seat = state.turnSeat;
+    const decision = runtime.controlSnapshot.find((entry) => entry.seat === seat)?.currentDecision;
+    expect(decision?.settledBy).toBeNull();
+    const hand = runtime.viewForSeat(seat).hand;
+    if (hand === null) throw new Error('Seat view must include a hand');
+    const legal = getLegalCards(
+      hand,
+      state.currentTrick,
+      state.litCards.map(({ card }) => card),
+      state.firstLedSuitStatus,
+    );
+    const expectedCard = pickTimeoutCard(legal);
+
+    clock = decision!.actionDeadline;
+    const before = runtime.state.playedCards.length;
+    await runtime.tick(clock);
+
+    const newPlays = runtime.state.playedCards.slice(before);
+    expect(newPlays[0]).toMatchObject({ seat, card: expectedCard });
+    expect(runtime.controlEvents).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          type: 'TIMEOUT_AUTO_PLAY',
+          seat,
+          payload: expect.objectContaining({ decisionId: decision!.decisionId, card: expectedCard }),
+        }),
+      ]),
+    );
+  });
+
+  it('auto-submits empty lighting when the lighting deadline expires', async () => {
+    let clock = 1_000;
+    const runtime = await MatchRuntime.create({
+      matchId: 'match-light-timeout',
+      seats: seats(),
+      seed: SEED,
+      dealLimit: 1,
+      now: () => clock,
+    });
+    const decision = runtime.controlSnapshot.find((entry) => entry.seat === 'S')?.currentDecision;
+    expect(decision?.settledBy).toBeNull();
+
+    clock = decision!.actionDeadline;
+    await runtime.tick(clock);
+
+    expect(runtime.state.lightingStatus.find((entry) => entry.seat === 'S')?.submitted).toBe(true);
+    expect(runtime.controlEvents).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          type: 'TIMEOUT_AUTO_PLAY',
+          seat: 'S',
+          payload: expect.objectContaining({ phase: 'LIGHTING', cards: [] }),
+        }),
+      ]),
+    );
+  });
+
+  it('rejects a human action after its action deadline', async () => {
+    let clock = 1_000;
+    const runtime = await MatchRuntime.create({
+      matchId: 'match-late',
+      seats: seats(),
+      seed: SEED,
+      dealLimit: 1,
+      now: () => clock,
+    });
+    runtime.submitLighting('p-s', []);
+    runtime.submitLighting('p-e', []);
+    await runtime.advanceToHuman(400, clock);
+
+    const seat = runtime.state.turnSeat;
+    const decision = runtime.controlSnapshot.find((entry) => entry.seat === seat)?.currentDecision;
+    expect(decision).not.toBeNull();
+    const hand = runtime.viewForSeat(seat).hand;
+    if (hand === null) throw new Error('Seat view must include a hand');
+
+    await expect(
+      runtime.playCard(principalOf(seat), hand[0]!, decision!.actionDeadline + 1),
+    ).rejects.toMatchObject({ code: 'ACTION_EXPIRED' });
+  });
+
+  it('applies the timeout action before AI takeover at the same instant', async () => {
+    let clock = 1_000;
+    const runtime = await MatchRuntime.create({
+      matchId: 'match-priority',
+      seats: seats(),
+      seed: SEED,
+      dealLimit: 1,
+      playTimeoutMs: 2_000,
+      controlConfig: { takeoverAiDelayMs: 2_000, reconnectWindowMs: 60_000 },
+      now: () => clock,
+    });
+    runtime.submitLighting('p-s', []);
+    runtime.submitLighting('p-e', []);
+    await runtime.advanceToHuman(400, clock);
+
+    const seat = runtime.state.turnSeat;
+    const decision = runtime.controlSnapshot.find((entry) => entry.seat === seat)?.currentDecision;
+    expect(decision?.actionDeadline).toBe(3_000);
+    runtime.markDisconnected(principalOf(seat), clock);
+
+    clock = decision!.actionDeadline;
+    await runtime.tick(clock);
+
+    const events = runtime.controlEvents;
+    const timeoutIndex = events.findIndex(
+      (event) => event.type === 'TIMEOUT_AUTO_PLAY' && event.seat === seat,
+    );
+    const takeoverIndex = events.findIndex(
+      (event) => event.type === 'AI_TAKEOVER_STARTED' && event.seat === seat,
+    );
+    expect(timeoutIndex).toBeGreaterThanOrEqual(0);
+    expect(takeoverIndex).toBeGreaterThan(timeoutIndex);
   });
 
   it('pauses AI scheduling when every human seat is disconnected', async () => {
@@ -160,7 +291,7 @@ describe('MatchRuntime multi-seat integration', () => {
     });
     runtime.markDisconnected('p-s', 1_000);
     runtime.markDisconnected('p-e', 1_000);
-    runtime.tick(4_000);
+    await runtime.tick(4_000);
     expect(runtime.aiSchedulingPaused).toBe(true);
     expect(await runtime.advanceOne(4_000)).toBe(false);
 

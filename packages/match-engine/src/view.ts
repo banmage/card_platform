@@ -12,6 +12,10 @@ export interface MatchViewSource {
    * directly; project it through `projectMatchView` first.
    */
   readonly hands?: Readonly<Record<Seat, readonly CardCode[]>>;
+  /** Open action deadline for the viewed seat, if any. */
+  readonly actionDeadline?: number | null;
+  /** Stable id of the open decision for the viewed seat, if any. */
+  readonly decisionId?: string | null;
 }
 
 /**
@@ -56,6 +60,10 @@ export interface MatchView {
   readonly strategyConfigurationHash: string;
   readonly lightingStatus: MatchGameState['lightingStatus'];
   readonly lastDecision: MatchGameState['lastDecision'];
+  /** Absolute deadline for this viewer's open decision, or null. */
+  readonly actionDeadline: number | null;
+  /** Open decision id for this viewer, or null. */
+  readonly decisionId: string | null;
   readonly message: string;
   readonly matchResult: MatchGameState['matchResult'];
 }
@@ -121,6 +129,8 @@ export function projectMatchView(source: MatchViewSource, viewer: MatchViewer): 
     strategyConfigurationHash: state.strategyConfigurationHash,
     lightingStatus: state.lightingStatus,
     lastDecision: state.lastDecision,
+    actionDeadline: source.actionDeadline ?? null,
+    decisionId: source.decisionId ?? null,
     message: state.message,
     matchResult: state.matchResult,
   };

@@ -1,6 +1,20 @@
-import { cardRank, cardSuit, type CardCode, type Seat, type Suit } from './cards';
+import {
+  cardRank,
+  cardSuit,
+  type CardCode,
+  type Seat,
+  type Suit,
+} from './cards';
+import { isScoringCard } from './scoring';
 
 export type FirstLedStatus = Record<Suit, 'NOT_LED' | 'LED'>;
+
+const TIMEOUT_SUIT_ORDER: Record<Suit, number> = {
+  '♠': 0,
+  '♥': 1,
+  '♦': 2,
+  '♣': 3,
+};
 
 export interface TrickPlay {
   seat: Seat;
@@ -43,6 +57,26 @@ export function getLegalCards(
   if (firstLedSuitStatus[leadSuit] === 'LED') return followingSuit;
   const unrestricted = followingSuit.filter((card) => !lit.has(card));
   return unrestricted.length > 0 ? unrestricted : followingSuit;
+}
+
+/**
+ * Deterministic OPS-02 timeout card: prefer non-scoring cards, then the
+ * smallest rank, with the fixed suit order ♠ < ♥ < ♦ < ♣ as the tie-breaker.
+ */
+export function pickTimeoutCard(legalCards: readonly CardCode[]): CardCode {
+  if (legalCards.length === 0) {
+    throw new Error('Cannot pick a timeout card from an empty legal set');
+  }
+  if (new Set(legalCards).size !== legalCards.length) {
+    throw new Error('Legal timeout card set contains duplicates');
+  }
+  return [...legalCards].sort((left, right) => {
+    const scoringDelta = Number(isScoringCard(left)) - Number(isScoringCard(right));
+    if (scoringDelta !== 0) return scoringDelta;
+    const rankDelta = cardRank(left) - cardRank(right);
+    if (rankDelta !== 0) return rankDelta;
+    return TIMEOUT_SUIT_ORDER[cardSuit(left)] - TIMEOUT_SUIT_ORDER[cardSuit(right)];
+  })[0] as CardCode;
 }
 
 export function resolveTrickWinner(trick: readonly TrickPlay[]): Seat {

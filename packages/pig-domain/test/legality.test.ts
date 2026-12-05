@@ -3,10 +3,12 @@ import { encodeCard, type CardCode, type Seat } from '../src/cards';
 import {
   EMPTY_FIRST_LED_STATUS,
   getLegalCards,
+  pickTimeoutCard,
   resolveTrickWinner,
   type FirstLedStatus,
   type TrickPlay,
 } from '../src/legality';
+import { isScoringCard } from '../src/scoring';
 
 const card = (suit: '♠' | '♥' | '♦' | '♣', rank: number) => encodeCard(suit, rank);
 
@@ -68,6 +70,36 @@ describe('getLegalCards', () => {
     expect(() => getLegalCards([card('♠', 6)], overfullTrick, [], EMPTY_FIRST_LED_STATUS)).toThrow(
       'more than three',
     );
+  });
+});
+
+describe('OPS-02 timeout cards', () => {
+  it('classifies scoring cards as pig, sheep, transformer and every heart', () => {
+    expect(isScoringCard(card('♠', 12))).toBe(true);
+    expect(isScoringCard(card('♦', 11))).toBe(true);
+    expect(isScoringCard(card('♣', 10))).toBe(true);
+    expect(isScoringCard(card('♥', 2))).toBe(true);
+    expect(isScoringCard(card('♠', 2))).toBe(false);
+    expect(isScoringCard(card('♦', 12))).toBe(false);
+  });
+
+  it('prefers a non-scoring card even when it outranks a scoring card', () => {
+    expect(pickTimeoutCard([card('♥', 2), card('♠', 14)])).toBe(card('♠', 14));
+    expect(pickTimeoutCard([card('♠', 12), card('♦', 3)])).toBe(card('♦', 3));
+  });
+
+  it('falls back to the smallest scoring card by rank and suit order', () => {
+    expect(pickTimeoutCard([card('♠', 12), card('♣', 10), card('♥', 2), card('♦', 11)])).toBe(
+      card('♥', 2),
+    );
+  });
+
+  it('uses ♠ < ♥ < ♦ < ♣ for equal ranks and rejects empty sets', () => {
+    expect(pickTimeoutCard([card('♣', 5), card('♥', 5), card('♦', 5), card('♠', 5)])).toBe(
+      card('♠', 5),
+    );
+    expect(() => pickTimeoutCard([])).toThrow('empty legal set');
+    expect(() => pickTimeoutCard([card('♠', 2), card('♠', 2)])).toThrow('duplicates');
   });
 });
 

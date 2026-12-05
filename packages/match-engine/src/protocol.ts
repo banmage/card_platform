@@ -22,6 +22,7 @@ export type ProtocolErrorCode =
   | 'TAKEOVER_ACTIVE'
   | 'PERMANENT_AI'
   | 'RECONNECT_WINDOW_EXPIRED'
+  | 'ACTION_EXPIRED'
   | 'INVALID_ACTION'
   | 'ILLEGAL_ACTION';
 

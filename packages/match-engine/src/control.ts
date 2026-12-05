@@ -37,7 +37,7 @@ export function failControl(
 export type SeatControlKind = 'HUMAN' | 'HOSTED_AI' | 'PERMANENT_AI' | 'AI';
 
 /** Who produced the action for a decision. */
-export type DecisionActor = 'HUMAN' | 'AI';
+export type DecisionActor = 'HUMAN' | 'AI' | 'SYSTEM';
 
 export type ControlEventType =
   | 'PLAYER_DISCONNECTED'
@@ -49,7 +49,8 @@ export type ControlEventType =
   | 'DECISION_OPENED'
   | 'DECISION_CLAIMED'
   | 'DECISION_SETTLED'
-  | 'DECISION_CANCELLED';
+  | 'DECISION_CANCELLED'
+  | 'TIMEOUT_AUTO_PLAY';
 
 export interface ControlConfig {
   /** Delay after disconnect before the fallback AI may act. Default: 3000 ms. */
@@ -402,6 +403,35 @@ export class ControlTracker {
     current.currentDecision = { ...decision, settledBy: actor };
     this.emit('DECISION_SETTLED', now, seat, { decisionId, actor });
     return true;
+  }
+
+  /**
+   * Settle an expired decision with the deterministic OPS-02 action. Timeout
+   * wins over a pending AI claim and bypasses the normal claim deadline check.
+   */
+  timeoutDecision(
+    seat: Seat,
+    decisionId: string,
+    now: number,
+    payload: Readonly<Record<string, unknown>> = {},
+  ): DecisionState {
+    const current = this.requireSeat(seat);
+    const decision = this.requireOpenDecision(current, decisionId);
+    if (decision.settledBy !== null) {
+      failControl('CONTROL_DECISION_SETTLED', `Decision ${decisionId} is already settled`, {
+        settledBy: decision.settledBy,
+      });
+    }
+    const previousActor = decision.claimedBy;
+    current.currentDecision = { ...decision, claimedBy: 'SYSTEM', settledBy: 'SYSTEM' };
+    this.emit('DECISION_CLAIMED', now, seat, {
+      decisionId,
+      actor: 'SYSTEM',
+      ...(previousActor ? { previousActor } : {}),
+    });
+    this.emit('DECISION_SETTLED', now, seat, { decisionId, actor: 'SYSTEM' });
+    this.emit('TIMEOUT_AUTO_PLAY', now, seat, { decisionId, ...payload });
+    return { ...(current.currentDecision as DecisionState) };
   }
 
   /** Explicit departure converts the seat to permanent AI and closes any open decision. */

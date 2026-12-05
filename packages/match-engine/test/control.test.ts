@@ -262,6 +262,36 @@ describe('ControlTracker decision arbitration', () => {
     expect(tracker.settle('N', 'd-1', 'AI', 3_000)).toBe(true);
   });
 
+  it('settles an expired decision by system action and emits a timeout event', () => {
+    const tracker = createTracker();
+    tracker.markDisconnected('S', 1_000);
+    tracker.tick(4_000);
+    tracker.openDecision('S', 'd-1', 4_500, 14_500);
+    tracker.claim('S', 'd-1', 'AI', 5_000);
+
+    const settled = tracker.timeoutDecision('S', 'd-1', 15_000, { card: 7 });
+    expect(settled).toMatchObject({
+      decisionId: 'd-1',
+      actionDeadline: 14_500,
+      claimedBy: 'SYSTEM',
+      settledBy: 'SYSTEM',
+    });
+    expect(tracker.events).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          type: 'TIMEOUT_AUTO_PLAY',
+          seat: 'S',
+          at: 15_000,
+          payload: expect.objectContaining({ decisionId: 'd-1', card: 7 }),
+        }),
+      ]),
+    );
+    expectControlError(
+      () => tracker.timeoutDecision('S', 'd-1', 16_000),
+      'CONTROL_DECISION_SETTLED',
+    );
+  });
+
   it('converts an explicit departure to permanent AI and cancels an open decision', () => {
     const tracker = createTracker();
     tracker.openDecision('S', 'd-1', 1_000, 11_000);

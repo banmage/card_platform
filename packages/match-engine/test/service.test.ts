@@ -271,7 +271,7 @@ describe('RoomService control and lifecycle', () => {
     });
 
     clock = 8_000;
-    service.tick(roomId);
+    await service.tick(roomId);
     expect(service.control(roomId)?.find((seat) => seat.seat === 'E')?.kind).toBe('HOSTED_AI');
 
     clock = 9_000;
@@ -290,7 +290,7 @@ describe('RoomService control and lifecycle', () => {
     clock = 5_000;
     service.disconnect('p2');
     clock = 65_000;
-    service.tick(roomId);
+    await service.tick(roomId);
     expect(service.control(roomId)?.find((seat) => seat.seat === 'E')?.kind).toBe('PERMANENT_AI');
 
     try {
@@ -383,6 +383,52 @@ describe('RoomService control and lifecycle', () => {
     expect(played.phase).toBe('PLAYING');
     expect(played.playedCards.length).toBeGreaterThanOrEqual(1);
     expect(played.turnSeat === 'S' || played.turnSeat === 'E').toBe(true);
+  });
+
+  it('auto-plays on tick after the action deadline and exposes the deadline', async () => {
+    let clock = 1_000;
+    const service = new RoomService({ now: () => clock });
+    const { roomId, started } = await createStartedRoom(service);
+    const matchId = started.matchId;
+    if (matchId === null) throw new Error('Expected a match id');
+
+    await service.handle(
+      'p1',
+      actionRequest(roomId, matchId, 'S', 'light-s', { kind: 'LIGHTING', cards: [] }, 'light-s'),
+    );
+    const eastView = matchViewOf(
+      await service.handle(
+        'p2',
+        actionRequest(roomId, matchId, 'E', 'light-e', { kind: 'LIGHTING', cards: [] }, 'light-e'),
+      ),
+    );
+    expect(eastView.phase).toBe('PLAYING');
+
+    const runtime = service.matchRuntime(roomId);
+    if (!runtime) throw new Error('Expected a runtime');
+    const seat = runtime.state.turnSeat;
+    expect(runtime.humanSeats).toContain(seat);
+    const decision = service.control(roomId)?.find((entry) => entry.seat === seat)?.currentDecision;
+    expect(decision?.actionDeadline).toBe(21_000);
+    const viewer = seat === 'S' ? 'p1' : 'p2';
+    expect(service.matchView(roomId, viewer).view).toMatchObject({
+      decisionId: decision?.decisionId,
+      actionDeadline: decision?.actionDeadline,
+    });
+
+    clock = decision!.actionDeadline;
+    await service.tick(roomId);
+
+    expect(runtime.state.playedCards.length).toBeGreaterThan(0);
+    expect(runtime.controlEvents).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          type: 'TIMEOUT_AUTO_PLAY',
+          seat,
+          payload: expect.objectContaining({ decisionId: decision!.decisionId }),
+        }),
+      ]),
+    );
   });
 
   it('rejects wrong-seat and observer actions through the runtime', async () => {

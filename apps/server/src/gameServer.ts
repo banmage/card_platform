@@ -88,18 +88,18 @@ export class GameServer {
     return connection;
   }
 
-  tick(roomId: string): void {
+  async tick(roomId: string): Promise<void> {
     try {
-      this.service.tick(roomId);
+      await this.service.tick(roomId);
     } catch {
       return;
     }
     this.broadcastRoom(roomId, {});
   }
 
-  tickAll(): void {
+  async tickAll(): Promise<void> {
     this.tickets.sweep(this.now());
-    for (const roomId of this.service.roomIds) this.tick(roomId);
+    await Promise.all(this.service.roomIds.map((roomId) => this.tick(roomId)));
   }
 
   shutdown(): void {

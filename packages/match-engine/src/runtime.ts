@@ -1,13 +1,23 @@
 import {
   MatchController,
   createFallbackStrategySession,
+  getLegalCards,
+  pickTimeoutCard,
   type CardCode,
   type MatchGameState,
   type Seat,
   type StrategySession,
 } from '@card-platform/pig-domain';
-import { ControlTracker, type ControlConfig, type SeatControlState } from './control';
-import { failProtocol } from './protocol';
+import {
+  ControlError,
+  ControlTracker,
+  type ControlConfig,
+  type ControlEvent,
+  type DecisionActor,
+  type DecisionState,
+  type SeatControlState,
+} from './control';
+import { ProtocolError, failProtocol } from './protocol';
 import { projectMatchView, type MatchView, type MatchViewer } from './view';
 
 export interface RuntimeSeat {
@@ -23,8 +33,15 @@ export interface MatchRuntimeOptions {
   readonly seed: string;
   readonly dealLimit?: number;
   readonly controlConfig?: ControlConfig;
+  /** Beam lighting action deadline. Default: 30000 ms. */
+  readonly lightingTimeoutMs?: number;
+  /** Card-play action deadline. Default: 20000 ms. */
+  readonly playTimeoutMs?: number;
   readonly now?: () => number;
 }
+
+const DEFAULT_LIGHTING_TIMEOUT_MS = 30_000;
+const DEFAULT_PLAY_TIMEOUT_MS = 20_000;
 
 /**
  * Server-side multi-seat match runtime for phase 1B.
@@ -38,6 +55,9 @@ export class MatchRuntime {
   private readonly controller: MatchController;
   private readonly control: ControlTracker;
   private readonly principalSeats = new Map<string, Seat>();
+  private readonly decisionKeys = new Map<Seat, string>();
+  private readonly lightingTimeoutMs: number;
+  private readonly playTimeoutMs: number;
   private readonly now: () => number;
 
   private constructor(
@@ -45,11 +65,15 @@ export class MatchRuntime {
     controller: MatchController,
     control: ControlTracker,
     principalSeats: ReadonlyMap<string, Seat>,
+    lightingTimeoutMs: number,
+    playTimeoutMs: number,
     now: () => number,
   ) {
     this.matchId = matchId;
     this.controller = controller;
     this.control = control;
+    this.lightingTimeoutMs = lightingTimeoutMs;
+    this.playTimeoutMs = playTimeoutMs;
     this.now = now;
     for (const [principalId, seat] of principalSeats) this.principalSeats.set(principalId, seat);
   }
@@ -78,13 +102,28 @@ export class MatchRuntime {
     for (const seat of options.seats) {
       if (seat.principalId) principalSeats.set(seat.principalId, seat.seat);
     }
-    return new MatchRuntime(
+    const lightingTimeoutMs = options.lightingTimeoutMs ?? DEFAULT_LIGHTING_TIMEOUT_MS;
+    const playTimeoutMs = options.playTimeoutMs ?? DEFAULT_PLAY_TIMEOUT_MS;
+    for (const [label, value] of [
+      ['lightingTimeoutMs', lightingTimeoutMs],
+      ['playTimeoutMs', playTimeoutMs],
+    ] as const) {
+      if (!Number.isInteger(value) || value <= 0) {
+        throw new RangeError(`${label} must be a positive integer`);
+      }
+    }
+    const now = options.now ?? (() => Date.now());
+    const runtime = new MatchRuntime(
       options.matchId,
       controller,
       control,
       principalSeats,
-      options.now ?? (() => Date.now()),
+      lightingTimeoutMs,
+      playTimeoutMs,
+      now,
     );
+    runtime.syncDecisions(now());
+    return runtime;
   }
 
   get state(): MatchGameState {
@@ -97,6 +136,10 @@ export class MatchRuntime {
 
   get controlSnapshot(): readonly SeatControlState[] {
     return this.control.snapshot;
+  }
+
+  get controlEvents(): readonly ControlEvent[] {
+    return this.control.events;
   }
 
   get aiSchedulingPaused(): boolean {
@@ -114,8 +157,13 @@ export class MatchRuntime {
   }
 
   viewForSeat(seat: Seat): MatchView {
+    const decision = this.openDecisionFor(seat);
     return projectMatchView(
-      { state: this.controller.state, hands: this.controller.authoritativeHands() },
+      {
+        state: this.controller.state,
+        hands: this.controller.authoritativeHands(),
+        ...(decision ? { actionDeadline: decision.actionDeadline, decisionId: decision.decisionId } : {}),
+      },
       { kind: 'SEAT', seat },
     );
   }
@@ -133,7 +181,11 @@ export class MatchRuntime {
     if (this.controller.state.phase !== 'LIGHTING') {
       failProtocol('INVALID_ACTION', 'Lighting is only accepted in the lighting phase');
     }
+    const decision = this.ensureDecision(seat, now);
+    if (!decision) failProtocol('INVALID_ACTION', `No lighting decision is open for seat ${seat}`);
+    this.claimDecision(seat, decision, 'HUMAN', now);
     this.controller.submitLighting(seat, cards);
+    this.settleDecision(seat, decision, 'HUMAN', now);
     this.control.tick(now);
     return this.viewForSeat(seat);
   }
@@ -148,7 +200,11 @@ export class MatchRuntime {
     if (state.turnSeat !== seat) {
       failProtocol('ILLEGAL_ACTION', `It is not seat ${seat}'s turn`);
     }
+    const decision = this.ensureDecision(seat, now);
+    if (!decision) failProtocol('INVALID_ACTION', `No play decision is open for seat ${seat}`);
+    this.claimDecision(seat, decision, 'HUMAN', now);
     await this.controller.playCard(seat, card);
+    this.settleDecision(seat, decision, 'HUMAN', now);
     this.control.tick(now);
     return this.viewForSeat(seat);
   }
@@ -168,36 +224,64 @@ export class MatchRuntime {
     return this.control.leave(seat, now);
   }
 
-  tick(now = this.now()): readonly SeatControlState[] {
-    return this.control.tick(now);
+  /**
+   * Advance server timers and the timeout/hosted-AI pipeline. Expired action
+   * deadlines are settled with the deterministic OPS-02 action before takeover
+   * timers are consulted, so one decision never gets two formal actions.
+   */
+  async tick(now = this.now()): Promise<readonly SeatControlState[]> {
+    if (this.controller.state.phase === 'MATCH_END') {
+      this.control.tick(now);
+      return this.control.snapshot;
+    }
+    this.syncDecisions(now);
+    if (this.control.aiSchedulingPaused) {
+      this.control.tick(now);
+      return this.control.snapshot;
+    }
+    await this.applyExpiredDecisions(now);
+    this.control.tick(now);
+    await this.advanceToHuman(400, now);
+    return this.control.snapshot;
   }
 
   /**
    * Advance one server-controlled step: hosted lighting, trick settlement or an
    * AI/hosted play. Returns false when the next decision belongs to a connected
-   * human or AI scheduling is paused.
+   * human, AI scheduling is paused, or the match has ended.
    */
   async advanceOne(now = this.now()): Promise<boolean> {
     if (this.control.aiSchedulingPaused) return false;
-    const state = this.controller.state;
 
-    if (state.phase === 'LIGHTING') {
+    if (this.controller.state.phase === 'LIGHTING') {
       let changed = false;
       for (const seat of this.controller.humanSeatList) {
-        const control = this.control.stateOf(seat);
-        if (control.kind === 'HUMAN') continue;
-        const submitted = state.lightingStatus.find((entry) => entry.seat === seat)?.submitted;
+        if (this.controller.state.phase !== 'LIGHTING') break;
+        const submitted = this.controller.state.lightingStatus.find(
+          (entry) => entry.seat === seat,
+        )?.submitted;
         if (submitted) continue;
-        const decision = this.controller
+        const decision = this.ensureDecision(seat, now);
+        if (!decision || decision.settledBy !== null) continue;
+        if (now >= decision.actionDeadline) {
+          await this.applyTimeoutAction(seat, decision, now);
+          changed = true;
+          continue;
+        }
+        if (this.control.stateOf(seat).kind === 'HUMAN') continue;
+        this.claimDecision(seat, decision, 'AI', now);
+        const choice = this.controller
           .strategyFor(seat)
           .chooseLighting(this.controller.handFor(seat));
-        this.controller.submitLighting(seat, decision.cards);
+        this.controller.submitLighting(seat, choice.cards);
+        this.settleDecision(seat, decision, 'AI', now);
         changed = true;
       }
       this.control.tick(now);
       return changed;
     }
 
+    const state = this.controller.state;
     if (state.phase !== 'PLAYING') return false;
     if (state.currentTrick.length === 4) {
       await this.controller.settleCurrentTrick();
@@ -207,12 +291,23 @@ export class MatchRuntime {
 
     const seat = state.turnSeat;
     const isHumanSeat = this.controller.humanSeatList.includes(seat);
-    if (isHumanSeat && this.control.stateOf(seat).kind === 'HUMAN') return false;
-
     if (isHumanSeat) {
+      const decision = this.ensureDecision(seat, now);
+      if (!decision || decision.settledBy !== null) return false;
+      if (now >= decision.actionDeadline) {
+        await this.applyTimeoutAction(seat, decision, now);
+        this.control.tick(now);
+        return true;
+      }
+      if (this.control.stateOf(seat).kind === 'HUMAN') {
+        this.control.tick(now);
+        return false;
+      }
       const card = this.controller.recommendCard(seat);
       if (card === null) return false;
+      this.claimDecision(seat, decision, 'AI', now);
       await this.controller.playCard(seat, card);
+      this.settleDecision(seat, decision, 'AI', now);
     } else {
       await this.controller.advanceAi();
     }
@@ -227,6 +322,146 @@ export class MatchRuntime {
       if (!(await this.advanceOne(now))) return;
     }
     failProtocol('INVALID_ACTION', 'Match did not reach a human decision point');
+  }
+
+  private syncDecisions(now: number): void {
+    if (this.controller.state.phase === 'MATCH_END') return;
+    for (const seat of this.controller.humanSeatList) this.ensureDecision(seat, now);
+  }
+
+  private decisionSpecFor(seat: Seat): { key: string; timeoutMs: number } | null {
+    const state = this.controller.state;
+    if (!this.controller.humanSeatList.includes(seat)) return null;
+    if (state.phase === 'LIGHTING') {
+      const submitted = state.lightingStatus.find((entry) => entry.seat === seat)?.submitted;
+      if (submitted) return null;
+      return {
+        key: `light:${state.roundNumber}:${state.dealNumber}:${seat}`,
+        timeoutMs: this.lightingTimeoutMs,
+      };
+    }
+    if (state.phase === 'PLAYING') {
+      if (state.currentTrick.length >= 4 || state.turnSeat !== seat) return null;
+      return {
+        key: `play:${state.roundNumber}:${state.dealNumber}:${state.trickNumber}:${state.playedCards.length}:${seat}`,
+        timeoutMs: this.playTimeoutMs,
+      };
+    }
+    return null;
+  }
+
+  private ensureDecision(seat: Seat, now: number): DecisionState | null {
+    const spec = this.decisionSpecFor(seat);
+    if (!spec) return null;
+    const current = this.control.stateOf(seat).currentDecision;
+    if (current && current.decisionId === spec.key) return current;
+    try {
+      const opened = this.control.openDecision(seat, spec.key, now, now + spec.timeoutMs);
+      this.decisionKeys.set(seat, spec.key);
+      return opened;
+    } catch (error) {
+      throw mapControlError(error);
+    }
+  }
+
+  private openDecisionFor(seat: Seat): DecisionState | null {
+    const current = this.control.stateOf(seat).currentDecision;
+    if (!current || current.settledBy !== null) return null;
+    const key = this.decisionKeys.get(seat);
+    if (key !== undefined && current.decisionId !== key) return null;
+    return current;
+  }
+
+  private claimDecision(
+    seat: Seat,
+    decision: DecisionState,
+    actor: DecisionActor,
+    now: number,
+  ): void {
+    if (now > decision.actionDeadline) {
+      failProtocol('ACTION_EXPIRED', `Decision ${decision.decisionId} has expired`, {
+        actionDeadline: decision.actionDeadline,
+      });
+    }
+    try {
+      this.control.claim(seat, decision.decisionId, actor, now);
+    } catch (error) {
+      throw mapControlError(error);
+    }
+  }
+
+  private settleDecision(
+    seat: Seat,
+    decision: DecisionState,
+    actor: DecisionActor,
+    now: number,
+  ): void {
+    try {
+      this.control.settle(seat, decision.decisionId, actor, now);
+    } catch (error) {
+      throw mapControlError(error);
+    }
+  }
+
+  private async applyExpiredDecisions(now: number): Promise<void> {
+    for (let step = 0; step < 16; step += 1) {
+      this.syncDecisions(now);
+      let target: { seat: Seat; decision: DecisionState } | undefined;
+      for (const seat of this.controller.humanSeatList) {
+        const decision = this.openDecisionFor(seat);
+        if (decision && now >= decision.actionDeadline) {
+          target = { seat, decision };
+          break;
+        }
+      }
+      if (!target) return;
+      await this.applyTimeoutAction(target.seat, target.decision, now);
+    }
+  }
+
+  private async applyTimeoutAction(
+    seat: Seat,
+    decision: DecisionState,
+    now: number,
+  ): Promise<void> {
+    const state = this.controller.state;
+    if (state.phase === 'LIGHTING') {
+      const submitted = state.lightingStatus.find((entry) => entry.seat === seat)?.submitted;
+      if (submitted) {
+        this.control.timeoutDecision(seat, decision.decisionId, now, {
+          phase: 'LIGHTING',
+          applied: false,
+        });
+        return;
+      }
+      this.control.timeoutDecision(seat, decision.decisionId, now, {
+        phase: 'LIGHTING',
+        cards: [],
+      });
+      this.controller.submitLighting(seat, []);
+      return;
+    }
+    if (state.phase === 'PLAYING' && state.turnSeat === seat && state.currentTrick.length < 4) {
+      const legal = getLegalCards(
+        this.controller.handFor(seat),
+        state.currentTrick,
+        state.litCards.map(({ card }) => card),
+        state.firstLedSuitStatus,
+      );
+      const card = pickTimeoutCard(legal);
+      this.control.timeoutDecision(seat, decision.decisionId, now, {
+        phase: 'PLAYING',
+        card,
+      });
+      await this.controller.playCard(seat, card);
+      return;
+    }
+    // The state moved on before this decision could act; close it without an
+    // action so a fresh decision can open at the next boundary.
+    this.control.timeoutDecision(seat, decision.decisionId, now, {
+      phase: state.phase,
+      applied: false,
+    });
   }
 
   private requireHumanSeat(principalId: string): Seat {
@@ -247,4 +482,17 @@ export class MatchRuntime {
       failProtocol('TAKEOVER_ACTIVE', `Seat ${seat} is temporarily controlled by AI`);
     }
   }
+}
+
+function mapControlError(error: unknown): unknown {
+  if (!(error instanceof ControlError)) return error;
+  const code =
+    error.code === 'CONTROL_ACTION_EXPIRED'
+      ? 'ACTION_EXPIRED'
+      : error.code === 'CONTROL_PERMANENT_AI'
+        ? 'PERMANENT_AI'
+        : error.code === 'CONTROL_SEAT_NOT_HUMAN'
+          ? 'TAKEOVER_ACTIVE'
+          : 'INVALID_ACTION';
+  return new ProtocolError(code, error.message, error.details);
 }

@@ -225,7 +225,7 @@ describe('GameServer transport', () => {
     );
 
     fixture.clock.value = 9_000;
-    fixture.server.tick(roomId);
+    await fixture.server.tick(roomId);
     expect(fixture.service.control(roomId)?.find((seat) => seat.seat === 'E')?.kind).toBe(
       'HOSTED_AI',
     );
