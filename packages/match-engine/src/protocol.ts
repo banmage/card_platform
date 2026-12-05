@@ -61,6 +61,7 @@ export type ClientMessageType =
   | 'SetReady'
   | 'StartMatch'
   | 'ActionRequest'
+  | 'RequestRecommendation'
   | 'AdvanceMatch'
   | 'FinishMatch'
   | 'ReturnToLobby'
@@ -133,6 +134,13 @@ export interface ActionRequestPayload {
   readonly action: MatchAction;
 }
 
+export interface RequestRecommendationPayload {
+  readonly roomId: string;
+  readonly matchId?: string;
+  /** Bind the suggestion to the decision the client is looking at. */
+  readonly decisionId?: string;
+}
+
 export interface AdvanceMatchPayload {
   readonly roomId: string;
 }
@@ -179,6 +187,10 @@ export type ClientRequest =
   | (ClientRequestBase & { readonly type: 'SetReady'; readonly payload: SetReadyPayload })
   | (ClientRequestBase & { readonly type: 'StartMatch'; readonly payload: StartMatchPayload })
   | (ClientRequestBase & { readonly type: 'ActionRequest'; readonly payload: ActionRequestPayload })
+  | (ClientRequestBase & {
+      readonly type: 'RequestRecommendation';
+      readonly payload: RequestRecommendationPayload;
+    })
   | (ClientRequestBase & { readonly type: 'AdvanceMatch'; readonly payload: AdvanceMatchPayload })
   | (ClientRequestBase & { readonly type: 'FinishMatch'; readonly payload: FinishMatchPayload })
   | (ClientRequestBase & { readonly type: 'ReturnToLobby'; readonly payload: ReturnToLobbyPayload })
@@ -205,6 +217,26 @@ export interface MatchViewMessage {
   readonly eventSeq: number;
   readonly matchId: string;
   readonly view: MatchView;
+}
+
+export interface RecommendationMessage {
+  readonly type: 'Recommendation';
+  readonly requestId: string;
+  readonly stateVersion: number;
+  readonly eventSeq: number;
+  readonly recommendation: {
+    readonly seat: Seat;
+    readonly decisionId: string;
+    readonly action:
+      | { readonly kind: 'LIGHTING'; readonly cards: readonly CardCode[] }
+      | { readonly kind: 'PLAY_CARD'; readonly card: CardCode };
+    readonly reasons: readonly string[];
+    readonly strategy: {
+      readonly id: string;
+      readonly version: string;
+      readonly configurationHash: string;
+    };
+  };
 }
 
 export interface ActionAcceptedMessage {
@@ -256,6 +288,7 @@ export interface ErrorMessage {
 export type ServerMessage =
   | RoomSnapshotMessage
   | MatchViewMessage
+  | RecommendationMessage
   | ActionAcceptedMessage
   | ActionRejectedMessage
   | ControlChangedMessage
@@ -467,6 +500,20 @@ export function parseClientRequest(
           seat: requireSeat(payload.seat),
           decisionPoint: requireString(payload.decisionPoint, 'decisionPoint', 128),
           action: parseMatchAction(payload.action),
+        },
+      };
+    case 'RequestRecommendation':
+      return {
+        ...base,
+        type,
+        payload: {
+          roomId: requireString(payload.roomId, 'roomId'),
+          ...(payload.matchId !== undefined
+            ? { matchId: requireString(payload.matchId, 'matchId') }
+            : {}),
+          ...(payload.decisionId !== undefined
+            ? { decisionId: requireString(payload.decisionId, 'decisionId', 128) }
+            : {}),
         },
       };
     case 'AdvanceMatch':

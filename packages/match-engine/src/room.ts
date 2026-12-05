@@ -30,6 +30,7 @@ export type RoomEventType =
   | 'MATCH_STARTED'
   | 'MATCH_ACTION'
   | 'MATCH_TICK'
+  | 'RECOMMENDATION_ISSUED'
   | 'FORCED_START'
   | 'MATCH_ENDED'
   | 'RETURNED_TO_LOBBY'
@@ -433,6 +434,20 @@ export class RoomController {
   ): RoomEvent {
     this.assertNotClosed();
     return this.emit(type, data);
+  }
+
+  /** Record an audit-only recommendation response for one seat decision. */
+  recordRecommendation(data: {
+    at: number;
+    actorId: string;
+    seat: Seat;
+    payload: Readonly<Record<string, unknown>>;
+  }): RoomEvent {
+    this.assertNotClosed();
+    return this.emit('RECOMMENDATION_ISSUED', {
+      ...data,
+      visibility: 'AUDIT_ONLY',
+    });
   }
 
   /** Record a public control-history event mirrored from the match runtime. */

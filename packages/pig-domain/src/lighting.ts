@@ -74,6 +74,23 @@ export function createLightingState(
   };
 }
 
+/**
+ * Validate a lighting choice against the seat's private hand. Exported so the
+ * server can also vet recommendations without mutating the lighting state.
+ */
+export function assertLightingDecisionIsLegal(
+  hand: readonly CardCode[],
+  cards: readonly CardCode[],
+): void {
+  const seen = new Set<CardCode>();
+  for (const card of cards) {
+    if (seen.has(card)) throw new Error('Duplicate card in lighting submission');
+    seen.add(card);
+    if (!LIGHTABLE_SET.has(card)) throw new Error(`Card ${card} is not lightable`);
+    if (!hand.includes(card)) throw new Error(`Seat does not hold card ${card}`);
+  }
+}
+
 export function submitLighting(
   state: LightingState,
   seat: Seat,

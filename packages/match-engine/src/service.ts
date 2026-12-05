@@ -534,6 +534,35 @@ export class RoomService {
         }
         return this.matchViewMessage(entry, principalId);
       }
+      case 'RequestRecommendation': {
+        const runtime = this.requireRunningRuntime(entry);
+        const { matchId, decisionId } = request.payload;
+        if (matchId !== undefined && matchId !== runtime.matchId) {
+          failProtocol('INVALID_ACTION', 'matchId does not match the active match');
+        }
+        const recommendation = runtime.recommend(principalId, {
+          ...(decisionId !== undefined ? { decisionId } : {}),
+          now,
+        });
+        entry.room.recordRecommendation({
+          at: now,
+          actorId: principalId,
+          seat: recommendation.seat,
+          payload: {
+            matchId: runtime.matchId,
+            decisionId: recommendation.decisionId,
+            action: recommendation.action,
+            strategy: recommendation.strategy,
+          },
+        });
+        return {
+          type: 'Recommendation',
+          requestId: request.requestId,
+          stateVersion: entry.room.snapshot.stateVersion,
+          eventSeq: entry.room.snapshot.eventSeq,
+          recommendation,
+        };
+      }
     }
   }
 
@@ -649,11 +678,17 @@ export class RoomService {
     const seats: RuntimeSeat[] = [];
     for (const seat of frozen) {
       const binding = seat.kind === 'HUMAN' ? seat.fallbackAiBinding : seat.aiBinding;
+      const strategy = await this.resolveStrategy(binding);
+      const recommendationStrategy =
+        seat.kind === 'HUMAN' && seat.recommendationBinding
+          ? await this.resolveStrategy(seat.recommendationBinding)
+          : undefined;
       seats.push({
         seat: seat.seat,
         kind: seat.kind,
         principalId: seat.principalId,
-        strategy: await this.resolveStrategy(binding),
+        strategy,
+        ...(recommendationStrategy ? { recommendationStrategy } : {}),
       });
     }
     return seats;

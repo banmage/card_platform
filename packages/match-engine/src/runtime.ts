@@ -1,6 +1,9 @@
 import {
+  HEART_A,
   MatchController,
   SEATS,
+  assertDecisionIsLegal,
+  assertLightingDecisionIsLegal,
   createFallbackStrategySession,
   getLegalCards,
   pickTimeoutCard,
@@ -28,7 +31,35 @@ export interface RuntimeSeat {
   readonly seat: Seat;
   readonly kind: 'HUMAN' | 'AI';
   readonly principalId: string | null;
+  /** Strategy used for AI control and fallback takeover. */
   readonly strategy?: StrategySession;
+  /** Strategy used only to answer a human seat's recommendation requests. */
+  readonly recommendationStrategy?: StrategySession;
+}
+
+export interface RecommendationStrategy {
+  readonly id: string;
+  readonly version: string;
+  readonly configurationHash: string;
+}
+
+export type RecommendationAction =
+  | { readonly kind: 'LIGHTING'; readonly cards: readonly CardCode[] }
+  | { readonly kind: 'PLAY_CARD'; readonly card: CardCode };
+
+/** A server-side suggestion for one open human decision. */
+export interface Recommendation {
+  readonly seat: Seat;
+  readonly decisionId: string;
+  readonly action: RecommendationAction;
+  readonly reasons: readonly string[];
+  readonly strategy: RecommendationStrategy;
+}
+
+export interface RecommendationOptions {
+  /** Reject the request unless it still targets this open decision. */
+  readonly decisionId?: string;
+  readonly now?: number;
 }
 
 export interface MatchRuntimeOptions {
@@ -69,6 +100,17 @@ function runtimeSnapshotHash(content: MatchRuntimeSnapshotContent): string {
   return sha256Hex(canonicalJson(content as unknown as JsonValue));
 }
 
+function collectRecommendationStrategies(
+  seats: readonly RuntimeSeat[],
+): Map<Seat, StrategySession> {
+  const strategies = new Map<Seat, StrategySession>();
+  for (const seat of seats) {
+    if (seat.kind !== 'HUMAN') continue;
+    if (seat.recommendationStrategy) strategies.set(seat.seat, seat.recommendationStrategy);
+  }
+  return strategies;
+}
+
 const DEFAULT_LIGHTING_TIMEOUT_MS = 30_000;
 const DEFAULT_PLAY_TIMEOUT_MS = 20_000;
 
@@ -84,6 +126,7 @@ export class MatchRuntime {
   private readonly controller: MatchController;
   private readonly control: ControlTracker;
   private readonly principalSeats = new Map<string, Seat>();
+  private readonly recommendationStrategies: ReadonlyMap<Seat, StrategySession>;
   private readonly decisionKeys = new Map<Seat, string>();
   private readonly lightingTimeoutMs: number;
   private readonly playTimeoutMs: number;
@@ -95,6 +138,7 @@ export class MatchRuntime {
     controller: MatchController,
     control: ControlTracker,
     principalSeats: ReadonlyMap<string, Seat>,
+    recommendationStrategies: ReadonlyMap<Seat, StrategySession>,
     lightingTimeoutMs: number,
     playTimeoutMs: number,
     now: () => number,
@@ -102,6 +146,7 @@ export class MatchRuntime {
     this.matchId = matchId;
     this.controller = controller;
     this.control = control;
+    this.recommendationStrategies = recommendationStrategies;
     this.lightingTimeoutMs = lightingTimeoutMs;
     this.playTimeoutMs = playTimeoutMs;
     this.now = now;
@@ -148,6 +193,7 @@ export class MatchRuntime {
       controller,
       control,
       principalSeats,
+      collectRecommendationStrategies(options.seats),
       lightingTimeoutMs,
       playTimeoutMs,
       now,
@@ -226,6 +272,7 @@ export class MatchRuntime {
       controller,
       control,
       principalSeats,
+      collectRecommendationStrategies(options.seats),
       content.lightingTimeoutMs,
       content.playTimeoutMs,
       now,
@@ -302,6 +349,97 @@ export class MatchRuntime {
       { state: this.controller.state, hands: this.controller.authoritativeHands() },
       { kind: 'OBSERVER' },
     );
+  }
+
+  /**
+   * Produce a suggestion for the principal's open decision. Only the seat's
+   * own hand and public table state reach the recommendation strategy, and the
+   * result is validated against the same legal sets as a real action.
+   */
+  recommend(principalId: string, options: RecommendationOptions = {}): Recommendation {
+    const seat = this.requireHumanSeat(principalId);
+    this.requireHumanControl(seat);
+    const now = options.now ?? this.now();
+    const decision = this.openDecisionFor(seat);
+    if (!decision) {
+      failProtocol('INVALID_ACTION', `No decision is open for seat ${seat}`);
+    }
+    if (options.decisionId !== undefined && options.decisionId !== decision.decisionId) {
+      failProtocol('INVALID_ACTION', 'decisionId does not match the open decision', {
+        expected: decision.decisionId,
+        received: options.decisionId,
+      });
+    }
+    if (now > decision.actionDeadline) {
+      failProtocol('ACTION_EXPIRED', `Decision ${decision.decisionId} has expired`, {
+        actionDeadline: decision.actionDeadline,
+      });
+    }
+
+    const strategy = this.recommendationStrategies.get(seat);
+    if (!strategy) {
+      failProtocol('FORBIDDEN', `Recommendation is not enabled for seat ${seat}`);
+    }
+    const strategyInfo: RecommendationStrategy = {
+      id: strategy.strategyId,
+      version: strategy.strategyVersion,
+      configurationHash: strategy.configurationHash,
+    };
+    const state = this.controller.state;
+    const hand = this.controller.handFor(seat);
+    const litCards = state.litCards.map(({ card }) => card);
+
+    try {
+      if (state.phase === 'LIGHTING') {
+        const submitted = state.lightingStatus.find((entry) => entry.seat === seat)?.submitted;
+        if (submitted) {
+          failProtocol('INVALID_ACTION', `Seat ${seat} has already submitted lighting`);
+        }
+        const choice = strategy.chooseLighting(hand);
+        assertLightingDecisionIsLegal(hand, choice.cards);
+        return {
+          seat,
+          decisionId: decision.decisionId,
+          action: { kind: 'LIGHTING', cards: [...choice.cards] },
+          reasons: [...choice.reasons],
+          strategy: strategyInfo,
+        };
+      }
+      if (
+        state.phase === 'PLAYING' &&
+        state.turnSeat === seat &&
+        state.currentTrick.length < 4
+      ) {
+        const legalCards = getLegalCards(
+          hand,
+          state.currentTrick,
+          litCards,
+          state.firstLedSuitStatus,
+        );
+        const choice = strategy.choosePlay({
+          seat,
+          hand,
+          legalCards,
+          currentTrick: state.currentTrick,
+          capturedCards: state.capturedCards,
+          litCards,
+          redDoubled: litCards.includes(HEART_A),
+        });
+        assertDecisionIsLegal(choice, legalCards);
+        return {
+          seat,
+          decisionId: decision.decisionId,
+          action: { kind: 'PLAY_CARD', card: choice.card },
+          reasons: [choice.reason],
+          strategy: strategyInfo,
+        };
+      }
+    } catch (error) {
+      if (error instanceof ProtocolError) throw error;
+      failProtocol('INVALID_ACTION', 'Recommendation strategy produced an illegal decision');
+    }
+
+    failProtocol('INVALID_ACTION', `Seat ${seat} does not have a recommendable decision`);
   }
 
   submitLighting(principalId: string, cards: readonly CardCode[], now = this.now()): MatchView {
