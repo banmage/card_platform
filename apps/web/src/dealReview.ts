@@ -7,6 +7,7 @@ import {
   resolveTrickWinner,
   slamRoundScores,
   type CardCode,
+  type RevealedLight,
   type Seat,
   type TeamValues,
   type TrickPlay,
@@ -135,6 +136,103 @@ export function buildDealRoundScore(
     before = after;
   }
   return null;
+}
+
+export interface DealExportSource extends DealRoundScoreSource {
+  readonly litCards: readonly RevealedLight[];
+  readonly playedCards: readonly TrickPlay[];
+}
+
+export type DealExportScope =
+  | { readonly kind: 'deal'; readonly roundNumber: number; readonly dealNumber: number }
+  | { readonly kind: 'round'; readonly roundNumber: number }
+  | { readonly kind: 'all' };
+
+export interface ExportedDeal {
+  readonly roundNumber: number;
+  readonly dealNumber: number;
+  /** 本副亮牌前的本局累计小分。 */
+  readonly scoresBefore: TeamValues;
+  readonly litCards: ReadonlyArray<Pick<RevealedLight, 'seat' | 'card' | 'isAuto'>>;
+  readonly playedCards: ReadonlyArray<Pick<TrickPlay, 'seat' | 'card'>>;
+}
+
+export interface DealExportData {
+  /** Seat display names, team names and control type are declared first. */
+  readonly seats: Readonly<
+    Record<Seat, { readonly name: string; readonly team: string }>
+  >;
+  readonly scope: DealExportScope['kind'];
+  readonly roundNumber?: number;
+  readonly deals: readonly ExportedDeal[];
+}
+
+export interface DealExportOptions {
+  /** Seats controlled by a human in the current match. */
+  readonly humanSeats?: readonly Seat[];
+}
+
+const EXPORT_SEAT_NAMES: Readonly<Record<Seat, string>> = {
+  E: '东家',
+  S: '南家',
+  W: '西家',
+  N: '北家',
+};
+
+const EXPORT_SEAT_TEAMS: Readonly<Record<Seat, string>> = {
+  E: 'B队',
+  S: 'A队',
+  W: 'B队',
+  N: 'A队',
+};
+
+function exportSeat(seat: Seat, humanSeats: readonly Seat[]): { name: string; team: string } {
+  return {
+    name: `${EXPORT_SEAT_NAMES[seat]}（${humanSeats.includes(seat) ? '真人' : 'AI'}）`,
+    team: EXPORT_SEAT_TEAMS[seat],
+  };
+}
+
+/**
+ * Build the raw play-data export for one deal, one round, or every completed
+ * deal. The payload intentionally omits strategy recommendations, scores after
+ * the deal, captured cards and hand breakdowns.
+ */
+export function buildDealExportData(
+  deals: readonly DealExportSource[] | null | undefined,
+  scope: DealExportScope,
+  options: DealExportOptions = {},
+): DealExportData {
+  const humanSeats = options.humanSeats ?? [];
+  const sorted = [...(deals ?? [])].sort(
+    (left, right) =>
+      left.roundNumber - right.roundNumber || left.dealNumber - right.dealNumber,
+  );
+  const selected = sorted.filter((deal) => {
+    if (scope.kind === 'all') return true;
+    if (deal.roundNumber !== scope.roundNumber) return false;
+    return scope.kind === 'round' || deal.dealNumber === scope.dealNumber;
+  });
+  return {
+    seats: {
+      E: exportSeat('E', humanSeats),
+      S: exportSeat('S', humanSeats),
+      W: exportSeat('W', humanSeats),
+      N: exportSeat('N', humanSeats),
+    },
+    scope: scope.kind,
+    ...(scope.kind === 'all' ? {} : { roundNumber: scope.roundNumber }),
+    deals: selected.map((deal) => {
+      const roundScore = buildDealRoundScore(sorted, deal);
+      return {
+        roundNumber: deal.roundNumber,
+        dealNumber: deal.dealNumber,
+        scoresBefore: { ...(roundScore?.before ?? { A: 0, B: 0 }) },
+        litCards: deal.litCards.map(({ seat, card, isAuto }) => ({ seat, card, isAuto })),
+        playedCards: deal.playedCards.map(({ seat, card }) => ({ seat, card })),
+      };
+    }),
+  };
 }
 
 export interface CapturedCardsSource {

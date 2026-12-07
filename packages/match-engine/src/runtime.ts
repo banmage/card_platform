@@ -560,6 +560,13 @@ export class MatchRuntime {
   async advanceOne(now = this.now()): Promise<boolean> {
     if (this.control.aiSchedulingPaused) return false;
 
+    if (this.controller.state.phase === 'DEAL_END') {
+      await this.controller.advanceToNextDeal();
+      this.revision += 1;
+      this.control.tick(now);
+      return true;
+    }
+
     if (this.controller.state.phase === 'LIGHTING') {
       let changed = false;
       for (const seat of this.controller.humanSeatList) {

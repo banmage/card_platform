@@ -28,6 +28,10 @@ async function runToEnd(runtime: MatchRuntime): Promise<MatchGameState> {
   while (runtime.state.phase !== 'MATCH_END') {
     if (guard++ > 4_000) throw new Error('runtime match did not terminate');
     const state = runtime.state;
+    if (state.phase === 'DEAL_END') {
+      await runtime.advanceOne();
+      continue;
+    }
     if (state.phase === 'LIGHTING') {
       for (const seat of runtime.humanSeats) {
         const submitted = state.lightingStatus.find((entry) => entry.seat === seat)?.submitted;

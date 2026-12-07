@@ -2,9 +2,11 @@ import { describe, expect, it } from 'vitest';
 import { encodeCard, type CardCode, type Seat, type TrickPlay } from '@card-platform/pig-domain';
 import {
   PLAY_COLUMNS,
+  buildDealExportData,
   buildDealRoundScore,
   buildPlayRows,
   buildSeatGoods,
+  type DealExportSource,
 } from './dealReview';
 
 const C = encodeCard;
@@ -168,6 +170,111 @@ describe('deal round score progression', () => {
   it('returns null when the selected deal is not available', () => {
     expect(buildDealRoundScore([deal1], { roundNumber: 1, dealNumber: 2 })).toBeNull();
     expect(buildDealRoundScore([], deal1)).toBeNull();
+  });
+});
+
+describe('deal play-data export', () => {
+  const played = [
+    { seat: 'S' as const, card: C('♠', 2) },
+    { seat: 'W' as const, card: C('♠', 3) },
+    { seat: 'N' as const, card: C('♠', 4) },
+    { seat: 'E' as const, card: C('♠', 5) },
+  ];
+  const deal1: DealExportSource = {
+    roundNumber: 1,
+    dealNumber: 1,
+    score: {
+      teams: { A: 100, B: -100 },
+      isSlam: false,
+      slamSeat: null,
+      slamAllLit: false,
+    },
+    litCards: [{ seat: 'S', card: C('♠', 12), isAuto: false }],
+    playedCards: played,
+  };
+  const deal2: DealExportSource = {
+    roundNumber: 1,
+    dealNumber: 2,
+    score: {
+      teams: { A: -50, B: 50 },
+      isSlam: false,
+      slamSeat: null,
+      slamAllLit: false,
+    },
+    litCards: [{ seat: 'E', card: C('♥', 14), isAuto: true }],
+    playedCards: played,
+  };
+  const round2Deal1: DealExportSource = {
+    roundNumber: 2,
+    dealNumber: 1,
+    score: {
+      teams: { A: 30, B: -30 },
+      isSlam: false,
+      slamSeat: null,
+      slamAllLit: false,
+    },
+    litCards: [],
+    playedCards: played,
+  };
+
+  it('declares seat player names and team names first', () => {
+    const data = buildDealExportData(
+      [deal1],
+      { kind: 'deal', roundNumber: 1, dealNumber: 1 },
+      { humanSeats: ['S'] },
+    );
+
+    expect(data.seats).toEqual({
+      E: { name: '东家（AI）', team: 'B队' },
+      S: { name: '南家（真人）', team: 'A队' },
+      W: { name: '西家（AI）', team: 'B队' },
+      N: { name: '北家（AI）', team: 'A队' },
+    });
+  });
+
+  it('exports one deal with the pre-deal score and raw light/play data only', () => {
+    const data = buildDealExportData([deal1, deal2], {
+      kind: 'deal',
+      roundNumber: 1,
+      dealNumber: 2,
+    });
+
+    expect(data.scope).toBe('deal');
+    expect(data.roundNumber).toBe(1);
+    expect(data.deals).toEqual([
+      {
+        roundNumber: 1,
+        dealNumber: 2,
+        scoresBefore: { A: 100, B: -100 },
+        litCards: [{ seat: 'E', card: C('♥', 14), isAuto: true }],
+        playedCards: played,
+      },
+    ]);
+    expect(Object.keys(data.deals[0]!)).toEqual([
+      'roundNumber',
+      'dealNumber',
+      'scoresBefore',
+      'litCards',
+      'playedCards',
+    ]);
+  });
+
+  it('exports a whole round or all completed rounds in order', () => {
+    const round = buildDealExportData([round2Deal1, deal2, deal1], {
+      kind: 'round',
+      roundNumber: 1,
+    });
+    expect(round.deals.map(({ dealNumber }) => dealNumber)).toEqual([1, 2]);
+    expect(round.deals[1]?.scoresBefore).toEqual({ A: 100, B: -100 });
+
+    const all = buildDealExportData([round2Deal1, deal2, deal1], { kind: 'all' });
+    expect(all.scope).toBe('all');
+    expect(all.deals.map(({ roundNumber, dealNumber }) => `${roundNumber}-${dealNumber}`)).toEqual([
+      '1-1',
+      '1-2',
+      '2-1',
+    ]);
+    expect(all.deals[2]?.scoresBefore).toEqual({ A: 0, B: 0 });
   });
 });
 

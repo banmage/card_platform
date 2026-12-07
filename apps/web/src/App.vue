@@ -196,6 +196,7 @@ const phaseLabel = computed(
     ({
       LIGHTING: '亮牌阶段',
       PLAYING: '出牌阶段',
+      DEAL_END: '本副结束',
       MATCH_END: '盘终结算',
     })[gameState.value?.phase ?? 'LIGHTING'],
 );
@@ -280,7 +281,18 @@ async function advanceCpuUntilHuman(controller: MatchController): Promise<void> 
       }
 
       const state = gameState.value;
-      if (!state || state.phase !== 'PLAYING' || state.currentTrick.length >= 4) break;
+      if (!state) break;
+      if (state.phase === 'DEAL_END') {
+        // Four-AI and auto-pilot keep flowing; a human table pauses here and
+        // waits for the explicit「下一副」button.
+        if (state.mode !== 'FOUR_AI' && !autoPilot.value) break;
+        await wait(AI_PLAY_DELAY_MS);
+        if (matchController.value !== controller) break;
+        await controller.advanceToNextDeal();
+        refreshGameState();
+        continue;
+      }
+      if (state.phase !== 'PLAYING' || state.currentTrick.length >= 4) break;
       if (state.mode === 'HUMAN_SOUTH' && state.turnSeat === 'S' && !autoPilot.value) break;
 
       await wait(AI_PLAY_DELAY_MS);
@@ -567,6 +579,32 @@ async function playCard(card: CardCode): Promise<void> {
     gameError.value = error instanceof Error ? error.message : String(error);
   } finally {
     gameBusy.value = false;
+  }
+}
+
+async function continueToNextDeal(): Promise<void> {
+  const controller = matchController.value;
+  const state = gameState.value;
+  if (!controller || !state || state.phase !== 'DEAL_END' || gameBusy.value) return;
+  gameError.value = '';
+  gameBusy.value = true;
+  selectedPlayCard.value = null;
+  selectedLighting.value = [];
+  prefilledLightingDeal.value = null;
+  try {
+    await controller.advanceToNextDeal();
+    refreshGameState();
+  } catch (error) {
+    gameError.value = error instanceof Error ? error.message : String(error);
+    return;
+  } finally {
+    gameBusy.value = false;
+  }
+  if (controller === matchController.value && gameState.value) {
+    startDealAnimation();
+    if (gameState.value.phase === 'PLAYING') {
+      await advanceCpuUntilHuman(controller);
+    }
   }
 }
 
@@ -966,29 +1004,43 @@ watch(singleLegalCardKey, () => {
               <span v-else-if="gameState.phase === 'PLAYING'" class="muted-light">
                 等待 {{ gameState.turnSeat }} 家行动
               </span>
+              <span v-else-if="gameState.phase === 'DEAL_END'" class="turn-hint">
+                本副结束，点击右下方「下一副」继续
+              </span>
             </div>
-            <div
-              class="previous-deal-widget"
-              @mouseenter="previousPreviewOpen = true"
-              @mouseleave="previousPreviewOpen = false"
-            >
+            <div class="south-meta-actions">
               <button
-                class="previous-deal-button"
+                v-if="gameState.phase === 'DEAL_END'"
+                class="next-deal-button"
                 type="button"
-                :disabled="!previousTrick"
-                @focus="previousPreviewOpen = true"
-                @blur="previousPreviewOpen = false"
+                :disabled="gameBusy || dealing"
+                @click="continueToNextDeal"
               >
-                查看上墩牌
+                下一副
               </button>
-              <div v-if="previousPreviewOpen && previousTrick" class="previous-deal-popover">
-                <PreviousTrickPreview
-                  :trick="previousTrick"
-                  :lit-cards="gameState?.litCards ?? []"
-                  :round-number="gameState?.roundNumber ?? 0"
-                  :deal-number="gameState?.dealNumber ?? 0"
-                  :trick-number="previousTrickNumber"
-                />
+              <div
+                class="previous-deal-widget"
+                @mouseenter="previousPreviewOpen = true"
+                @mouseleave="previousPreviewOpen = false"
+              >
+                <button
+                  class="previous-deal-button"
+                  type="button"
+                  :disabled="!previousTrick"
+                  @focus="previousPreviewOpen = true"
+                  @blur="previousPreviewOpen = false"
+                >
+                  查看上墩牌
+                </button>
+                <div v-if="previousPreviewOpen && previousTrick" class="previous-deal-popover">
+                  <PreviousTrickPreview
+                    :trick="previousTrick"
+                    :lit-cards="gameState?.litCards ?? []"
+                    :round-number="gameState?.roundNumber ?? 0"
+                    :deal-number="gameState?.dealNumber ?? 0"
+                    :trick-number="previousTrickNumber"
+                  />
+                </div>
               </div>
             </div>
           </div>
@@ -1040,6 +1092,7 @@ watch(singleLegalCardKey, () => {
       :deals="gameState?.deals ?? []"
       :current-round-number="gameState?.roundNumber ?? null"
       :current-deal-number="gameState?.dealNumber ?? null"
+      :human-seats="matchController?.humanSeatList ?? []"
     />
   </main>
 </template>

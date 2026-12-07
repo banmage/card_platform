@@ -12,19 +12,34 @@ import {
   type Suit,
 } from '@card-platform/pig-domain';
 import type { DealRecord } from '@card-platform/pig-domain';
-import { PLAY_COLUMNS, buildDealRoundScore, buildPlayRows, buildSeatGoods } from '../dealReview';
+import {
+  PLAY_COLUMNS,
+  buildDealExportData,
+  buildDealRoundScore,
+  buildPlayRows,
+  buildSeatGoods,
+  type DealExportScope,
+} from '../dealReview';
 
 const props = defineProps<{
   modelValue: boolean;
   deals: readonly DealRecord[];
   currentRoundNumber?: number | null;
   currentDealNumber?: number | null;
+  /** Seats controlled by the local human; defaults to AI for all seats. */
+  humanSeats?: readonly Seat[];
 }>();
 
 const emit = defineEmits<{ (e: 'update:modelValue', value: boolean): void }>();
 
 const SEAT_NAMES: Record<Seat, string> = { S: '南', E: '东', N: '北', W: '西' };
 const HAND_COLUMNS: readonly Seat[] = ['N', 'W', 'S', 'E'];
+const GOODS_CORNERS: ReadonlyArray<{ seat: Seat; arrow: string }> = [
+  { seat: 'N', arrow: '→' },
+  { seat: 'E', arrow: '↓' },
+  { seat: 'S', arrow: '←' },
+  { seat: 'W', arrow: '↑' },
+];
 const RANK_LABELS: Record<number, string> = { 11: 'J', 12: 'Q', 13: 'K', 14: 'A' };
 const SUIT_ROWS: ReadonlyArray<{ suit: Suit; label: string; red: boolean }> = HAND_SUIT_ORDER.map(
   (suit) => ({
@@ -41,6 +56,7 @@ interface DealOption {
 
 const selectedRoundNumber = ref<number | null>(null);
 const selectedDealNumber = ref<number | null>(null);
+const exportMenuOpen = ref(false);
 
 /**
  * The live deal is not part of `deals` until it settles. Keep it selectable so
@@ -191,7 +207,46 @@ function isPigLighter(seat: Seat, card: CardCode): boolean {
 }
 
 function close(): void {
+  exportMenuOpen.value = false;
   emit('update:modelValue', false);
+}
+
+function exportDealData(kind: DealExportScope['kind']): void {
+  const roundNumber = selectedRoundNumber.value;
+  const dealNumber = selectedDealNumber.value;
+  let scope: DealExportScope;
+  if (kind === 'all') {
+    scope = { kind: 'all' };
+  } else if (roundNumber === null) {
+    return;
+  } else if (kind === 'round') {
+    scope = { kind: 'round', roundNumber };
+  } else if (dealNumber !== null) {
+    scope = { kind: 'deal', roundNumber, dealNumber };
+  } else {
+    return;
+  }
+
+  const data = buildDealExportData(props.deals, scope, {
+    humanSeats: props.humanSeats ?? [],
+  });
+  if (data.deals.length === 0) return;
+  const fileName =
+    kind === 'deal'
+      ? `gongzhu-round-${roundNumber}-deal-${dealNumber}.json`
+      : kind === 'round'
+        ? `gongzhu-round-${roundNumber}.json`
+        : 'gongzhu-all-rounds.json';
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = fileName;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  URL.revokeObjectURL(url);
+  exportMenuOpen.value = false;
 }
 
 function onKeydown(event: KeyboardEvent): void {
@@ -205,6 +260,7 @@ watch(
       selectLatestDeal();
       window.addEventListener('keydown', onKeydown);
     } else {
+      exportMenuOpen.value = false;
       window.removeEventListener('keydown', onKeydown);
     }
   },
@@ -229,12 +285,52 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
         role="dialog"
         aria-modal="true"
         aria-label="已出牌牌副复盘"
+        @click="exportMenuOpen = false"
       >
         <header class="deal-dialog-header">
           <div>
             <p class="deal-dialog-kicker">牌副复盘</p>
           </div>
-          <button type="button" class="deal-dialog-close" aria-label="关闭" @click="close">×</button>
+          <div class="deal-dialog-header-actions">
+            <div class="export-menu-wrap" @click.stop>
+              <button
+                type="button"
+                class="deal-dialog-export"
+                aria-haspopup="menu"
+                :aria-expanded="exportMenuOpen"
+                @click="exportMenuOpen = !exportMenuOpen"
+              >
+                导出打牌数据
+              </button>
+              <div v-if="exportMenuOpen" class="export-menu" role="menu">
+                <button
+                  type="button"
+                  role="menuitem"
+                  :disabled="currentDeal === null"
+                  @click="exportDealData('deal')"
+                >
+                  导出第 {{ selectedRoundNumber }} 局第 {{ selectedDealNumber }} 副
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  :disabled="selectedRoundNumber === null"
+                  @click="exportDealData('round')"
+                >
+                  导出第 {{ selectedRoundNumber }} 局全部副
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  :disabled="deals.length === 0"
+                  @click="exportDealData('all')"
+                >
+                  导出当前所有局
+                </button>
+              </div>
+            </div>
+            <button type="button" class="deal-dialog-close" aria-label="关闭" @click="close">×</button>
+          </div>
         </header>
 
         <div v-if="roundOptions.length === 0" class="deal-dialog-empty">
@@ -276,130 +372,117 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
           </div>
 
           <template v-else>
-            <section class="deal-section">
-              <h3>
-                本副计分
-                <span>本副前局总分 + 本副小分 = 本副后局总分</span>
-              </h3>
-              <div class="deal-score-table">
-                <div class="deal-score-row deal-score-head">
-                  <span></span>
-                  <span>A 队</span>
-                  <span>B 队</span>
-                </div>
-                <div class="deal-score-row">
-                  <span>本副前局总分</span>
-                  <strong :class="scoreClass(roundScore.before.A)">{{ formatSigned(roundScore.before.A) }}</strong>
-                  <strong :class="scoreClass(roundScore.before.B)">{{ formatSigned(roundScore.before.B) }}</strong>
-                </div>
-                <div class="deal-score-row deal-score-current">
-                  <span>本副小分</span>
-                  <strong :class="scoreClass(roundScore.deal.A)">{{ formatSigned(roundScore.deal.A) }}</strong>
-                  <strong :class="scoreClass(roundScore.deal.B)">{{ formatSigned(roundScore.deal.B) }}</strong>
-                </div>
-                <div class="deal-score-row">
-                  <span>本副后局总分</span>
-                  <strong :class="scoreClass(roundScore.after.A)">{{ formatSigned(roundScore.after.A) }}</strong>
-                  <strong :class="scoreClass(roundScore.after.B)">{{ formatSigned(roundScore.after.B) }}</strong>
-                </div>
-              </div>
-            </section>
+            <div class="review-layout">
+              <div class="review-left">
+                <section class="deal-section deal-section-score">
+                  <div class="deal-score-table">
+                    <div class="deal-score-row deal-score-head">
+                      <span>计分</span>
+                      <span>A 队（南/北）</span>
+                      <span>B 队（东/西）</span>
+                    </div>
+                    <div class="deal-score-row deal-score-current">
+                      <span>本副小分</span>
+                      <strong :class="scoreClass(roundScore.deal.A)">{{ formatSigned(roundScore.deal.A) }}</strong>
+                      <strong :class="scoreClass(roundScore.deal.B)">{{ formatSigned(roundScore.deal.B) }}</strong>
+                    </div>
+                    <div class="deal-score-row">
+                      <span>副前总分</span>
+                      <strong :class="scoreClass(roundScore.before.A)">{{ formatSigned(roundScore.before.A) }}</strong>
+                      <strong :class="scoreClass(roundScore.before.B)">{{ formatSigned(roundScore.before.B) }}</strong>
+                    </div>
+                    <div class="deal-score-row">
+                      <span>副后总分</span>
+                      <strong :class="scoreClass(roundScore.after.A)">{{ formatSigned(roundScore.after.A) }}</strong>
+                      <strong :class="scoreClass(roundScore.after.B)">{{ formatSigned(roundScore.after.B) }}</strong>
+                    </div>
+                  </div>
+                </section>
 
-            <section class="deal-section">
-              <h3>
-                四家持牌
-                <span>亮牌为金色底 · 被迫自动亮牌加方括号</span>
-              </h3>
-              <div class="hands-grid">
-                <article v-for="seat in HAND_COLUMNS" :key="`hand-${seat}`" class="hand-card">
-                  <header>
-                    <strong>{{ SEAT_NAMES[seat] }}家</strong>
-                    <span>{{ seat === 'S' || seat === 'N' ? 'A 队' : 'B 队' }}</span>
-                  </header>
-                  <div v-for="row in SUIT_ROWS" :key="`hand-${seat}-${row.suit}`" class="suit-line">
-                    <span class="suit" :class="{ red: row.red }">{{ row.label }}</span>
-                    <span class="hand-ranks" :class="{ red: row.red }">
+                <section class="deal-section deal-section-play">
+                  <div class="play-table">
+                    <div class="play-row play-header">
+                      <span class="play-trick-no">墩</span>
                       <span
-                        v-for="card in cardsOf(seat, row.suit)"
-                        :key="`hand-${seat}-${card}`"
-                        class="hand-rank"
-                        :class="{ lit: litSet.has(card), key: isKeyCard(card) }"
-                        :title="isKeyCard(card) ? cardLabel(card) : undefined"
-                      >{{ markedRank(card) }}</span>
-                      <span v-if="cardsOf(seat, row.suit).length === 0" class="void">—</span>
-                    </span>
+                        v-for="(position, columnIndex) in PLAY_COLUMNS"
+                        :key="`head-${columnIndex}`"
+                        class="play-cell play-seat-head"
+                      >{{ SEAT_NAMES[position] }}</span>
+                    </div>
+                    <div v-for="row in playRows" :key="`trick-${row.index}`" class="play-row">
+                      <span class="play-trick-no">{{ row.index + 1 }}</span>
+                      <span
+                        v-for="(cell, columnIndex) in row.cells"
+                        :key="`trick-${row.index}-${columnIndex}`"
+                        class="play-cell"
+                        :class="{ winner: cell.card !== null && row.winner === cell.position }"
+                      >
+                        <span
+                          v-if="cell.card !== null"
+                          class="play-card-text"
+                          :class="{ red: isRed(cell.card) }"
+                        >{{ cardLabel(cell.card) }}</span>
+                      </span>
+                    </div>
                   </div>
-                </article>
+                </section>
               </div>
-            </section>
 
-            <section class="deal-section">
-              <h3>
-                四家所得货
-                <span>只列猪、羊、变与红桃；普通计分无关牌不列</span>
-              </h3>
-              <div class="goods-grid">
-                <article v-for="seat in HAND_COLUMNS" :key="`goods-${seat}`" class="goods-card">
-                  <header>
-                    <strong>{{ SEAT_NAMES[seat] }}家</strong>
-                    <span>{{ seat === 'S' || seat === 'N' ? 'A 队' : 'B 队' }}</span>
-                    <em>{{ seatGoods[seat].length }} 张</em>
-                  </header>
-                  <div v-if="seatGoods[seat].length > 0" class="goods-list">
-                    <span
-                      v-for="card in seatGoods[seat]"
-                      :key="`goods-${seat}-${card}`"
-                      class="goods-chip"
-                      :class="{
-                        red: isRed(card),
-                        key: isKeyCard(card),
-                        lit: litSet.has(card),
-                      }"
-                      :title="cardLabel(card)"
-                    >{{ markedCardLabel(card) }}<i
-                        v-if="isPigLighter(seat, card)"
-                        class="pig-lighter-tag"
-                      >窝猪</i></span>
-                  </div>
-                  <span v-else class="goods-empty">无货</span>
-                </article>
-              </div>
-            </section>
-
-            <section class="deal-section">
-              <h3>
-                全部出牌过程
-                <span>
-                  表头按北→西→南→东循环 ·
-                  每墩从领出座位起按出牌顺序占位，空位留空 · 金框为该墩赢家
-                </span>
-              </h3>
-              <div class="play-table">
-                <div class="play-row play-header">
-                  <span class="play-trick-no">墩</span>
-                  <span
-                    v-for="(position, columnIndex) in PLAY_COLUMNS"
-                    :key="`head-${columnIndex}`"
-                    class="play-cell play-seat-head"
-                  >{{ SEAT_NAMES[position] }}</span>
-                </div>
-                <div v-for="row in playRows" :key="`trick-${row.index}`" class="play-row">
-                  <span class="play-trick-no">{{ row.index + 1 }}</span>
-                  <span
-                    v-for="(cell, columnIndex) in row.cells"
-                    :key="`trick-${row.index}-${columnIndex}`"
-                    class="play-cell"
-                    :class="{ winner: cell.card !== null && row.winner === cell.position }"
+              <section class="deal-section deal-section-hands">
+                <div class="hands-compass">
+                  <article
+                    v-for="seat in HAND_COLUMNS"
+                    :key="`hand-${seat}`"
+                    class="hand-card"
+                    :class="`hand-pos-${seat}`"
                   >
-                    <span
-                      v-if="cell.card !== null"
-                      class="play-card-text"
-                      :class="{ red: isRed(cell.card) }"
-                    >{{ cardLabel(cell.card) }}</span>
-                  </span>
+                    <span class="hand-compass-mark" aria-hidden="true">{{ SEAT_NAMES[seat] }}</span>
+                    <div v-for="row in SUIT_ROWS" :key="`hand-${seat}-${row.suit}`" class="suit-line">
+                      <span class="suit" :class="{ red: row.red }">{{ row.label }}</span>
+                      <span class="hand-ranks" :class="{ red: row.red }">
+                        <span
+                          v-for="card in cardsOf(seat, row.suit)"
+                          :key="`hand-${seat}-${card}`"
+                          class="hand-rank"
+                          :class="{ lit: litSet.has(card), key: isKeyCard(card) }"
+                          :title="isKeyCard(card) ? cardLabel(card) : undefined"
+                        >{{ markedRank(card) }}</span>
+                        <span v-if="cardsOf(seat, row.suit).length === 0" class="void">—</span>
+                      </span>
+                    </div>
+                  </article>
+
+                  <div class="compass-note">注：亮牌为金色底</div>
+
+                  <div
+                    v-for="corner in GOODS_CORNERS"
+                    :key="`goods-${corner.seat}`"
+                    class="goods-corner"
+                    :class="`goods-pos-${corner.seat}`"
+                  >
+                    <p class="goods-corner-title">{{ SEAT_NAMES[corner.seat] }}(收获):</p>
+                    <div v-if="seatGoods[corner.seat].length > 0" class="goods-list">
+                      <span
+                        v-for="card in seatGoods[corner.seat]"
+                        :key="`goods-${corner.seat}-${card}`"
+                        class="goods-chip"
+                        :class="{
+                          red: isRed(card),
+                          key: isKeyCard(card),
+                          lit: litSet.has(card),
+                        }"
+                        :title="cardLabel(card)"
+                      >{{ markedCardLabel(card) }}<i
+                          v-if="isPigLighter(corner.seat, card)"
+                          class="pig-lighter-tag"
+                        >窝猪</i></span>
+                    </div>
+                    <span v-else class="goods-empty">无货</span>
+                    <span class="goods-arrow" aria-hidden="true">{{ corner.arrow }}</span>
+                  </div>
                 </div>
-              </div>
-            </section>
+              </section>
+            </div>
           </template>
         </template>
       </section>
@@ -421,6 +504,8 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
 }
 
 .deal-dialog {
+  --card-symbol-font: 'Segoe UI', 'Helvetica Neue', 'Arial Narrow', 'Noto Sans',
+    sans-serif;
   display: flex;
   width: min(1120px, 96vw);
   max-height: 90vh;
@@ -451,6 +536,72 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
   font-size: 11px;
   font-weight: 800;
   letter-spacing: 0.16em;
+}
+
+.deal-dialog-header-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 10px;
+}
+
+.export-menu-wrap {
+  position: relative;
+}
+
+.deal-dialog-export {
+  min-height: 34px;
+  border: 1px solid #c9dccd;
+  border-radius: 8px;
+  background: #fff;
+  color: #1d6b45;
+  padding: 0 12px;
+  font-size: 12px;
+  font-weight: 800;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.deal-dialog-export:hover {
+  border-color: #2f7d57;
+  background: #f2f8f0;
+}
+
+.export-menu {
+  position: absolute;
+  z-index: 30;
+  top: calc(100% + 6px);
+  right: 0;
+  display: grid;
+  min-width: 218px;
+  gap: 2px;
+  padding: 6px;
+  border: 1px solid #d7e2d6;
+  border-radius: 10px;
+  background: #fff;
+  box-shadow: 0 14px 30px rgba(12, 40, 24, 0.22);
+}
+
+.export-menu button {
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #23382c;
+  padding: 8px 10px;
+  font-size: 12px;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.export-menu button:hover:not(:disabled) {
+  background: #eef6ea;
+  color: #1d6b45;
+}
+
+.export-menu button:disabled {
+  color: #a6b3aa;
+  cursor: not-allowed;
 }
 
 .deal-dialog-close {
@@ -652,6 +803,12 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
   font-weight: 800;
 }
 
+.deal-score-head > span:first-child {
+  color: #8a9a90;
+  font-size: 11px;
+  font-weight: 800;
+}
+
 .deal-score-head span:nth-child(2) {
   color: #9a7422;
 }
@@ -661,45 +818,160 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
 }
 
 .deal-score-current {
+  padding: 11px 14px;
   background: #fff8e5;
 }
 
-.hands-grid {
+.deal-score-current > span:first-child {
+  font-size: 18px;
+}
+
+.deal-score-current strong {
+  font-size: 22px;
+}
+
+/* Card suit/rank glyphs use a lighter face than the surrounding UI text. */
+.suit-line .suit,
+.hand-rank,
+.goods-chip,
+.play-card-text,
+.lit-chip {
+  font-family: var(--card-symbol-font);
+  font-weight: 500;
+}
+
+.review-layout {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 8px;
+  grid-template-columns: minmax(0, 430px) minmax(0, 1fr);
+  align-items: start;
+  gap: 16px 18px;
+  padding: 14px 22px 12px;
+}
+
+.review-left {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.review-layout .deal-section {
+  padding: 0;
+}
+
+.hands-compass {
+  display: grid;
+  grid-template-columns: minmax(0, 0.72fr) minmax(0, 1fr) minmax(0, 0.72fr);
+  grid-template-areas:
+    'goodsN north goodsE'
+    'west note east'
+    'goodsW south goodsS';
+  gap: 6px;
+  align-items: stretch;
+}
+
+.goods-pos-N {
+  grid-area: goodsN;
+}
+
+.goods-pos-E {
+  grid-area: goodsE;
+}
+
+.goods-pos-S {
+  grid-area: goodsS;
+}
+
+.goods-pos-W {
+  grid-area: goodsW;
+}
+
+.compass-note {
+  display: flex;
+  grid-area: note;
+  align-items: center;
+  justify-content: center;
+  padding: 0 4px;
+  color: #9aa89f;
+  font-size: 10px;
+  font-weight: 600;
+  text-align: center;
 }
 
 .hand-card {
+  position: relative;
   min-width: 0;
-  padding: 8px 10px;
+  padding: 7px 8px;
   border: 1px solid #dfe7e2;
   border-radius: 9px;
   background: #fff;
 }
 
-.hand-card header {
+.hand-pos-N {
+  grid-area: north;
+  padding-bottom: 20px;
+}
+
+.hand-pos-W {
+  grid-area: west;
+  padding-right: 22px;
+}
+
+.hand-pos-S {
+  grid-area: south;
+  padding-top: 20px;
+}
+
+.hand-pos-E {
+  grid-area: east;
+  padding-left: 22px;
+}
+
+.hand-compass-mark {
+  position: absolute;
   display: flex;
-  align-items: baseline;
-  gap: 6px;
-  margin-bottom: 4px;
-  color: #14563a;
-}
-
-.hand-card header strong {
-  font-size: 13px;
-}
-
-.hand-card header span {
-  color: #8a9a90;
+  align-items: center;
+  justify-content: center;
+  width: 17px;
+  height: 17px;
+  border: 1px solid #cfe0d4;
+  border-radius: 50%;
+  background: #eef6ea;
+  color: #2f7d57;
   font-size: 10px;
+  font-weight: 800;
+  line-height: 1;
+}
+
+.hand-pos-N .hand-compass-mark {
+  bottom: 2px;
+  left: 50%;
+  transform: translateX(-50%);
+}
+
+.hand-pos-S .hand-compass-mark {
+  top: 2px;
+  left: 50%;
+  transform: translateX(-50%);
+}
+
+.hand-pos-W .hand-compass-mark {
+  top: 50%;
+  right: 2px;
+  transform: translateY(-50%);
+}
+
+.hand-pos-E .hand-compass-mark {
+  top: 50%;
+  left: 2px;
+  transform: translateY(-50%);
 }
 
 .suit-line {
   display: flex;
   align-items: baseline;
-  gap: 8px;
-  min-height: 23px;
+  gap: 6px;
+  min-height: 21px;
 }
 
 .suit-line .suit {
@@ -719,7 +991,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
-  gap: 2px 7px;
+  gap: 1px 5px;
   min-width: 0;
 }
 
@@ -727,7 +999,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
   min-width: 18px;
   border-radius: 4px;
   color: #23382c;
-  font-size: 17px;
+  font-size: 16px;
   font-weight: 800;
   line-height: 1.35;
   text-align: center;
@@ -750,43 +1022,82 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
   font-size: 12px;
 }
 
-.goods-grid {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 8px;
-}
-
-.goods-card {
+.goods-corner {
+  position: relative;
+  align-self: center;
   min-width: 0;
-  padding: 8px 10px;
-  border: 1px solid #dfe7e2;
-  border-radius: 9px;
-  background: #fff;
+  padding: 6px 8px;
+  border: 1px solid #b9ded8;
+  border-radius: 8px;
+  background: #e6f6f3;
 }
 
-.goods-card header {
-  display: flex;
-  align-items: baseline;
-  gap: 6px;
-  margin-bottom: 6px;
-  color: #14563a;
+.goods-corner-title {
+  margin: 0 0 4px;
+  color: #2f6f66;
+  font-size: 11px;
+  font-weight: 800;
+  white-space: nowrap;
 }
 
-.goods-card header strong {
+.goods-corner .goods-list {
+  gap: 2px;
+}
+
+.goods-corner .goods-chip {
   font-size: 13px;
 }
 
-.goods-card header span {
-  color: #8a9a90;
-  font-size: 10px;
+.goods-arrow {
+  position: absolute;
+  color: #4a9c90;
+  font-size: 13px;
+  font-weight: 900;
+  line-height: 1;
 }
 
-.goods-card header em {
-  margin-left: auto;
-  color: #9aa89f;
-  font-size: 10px;
-  font-style: normal;
-  font-weight: 700;
+.goods-pos-N {
+  align-self: start;
+  padding-right: 16px;
+}
+
+.goods-pos-N .goods-arrow {
+  top: 50%;
+  right: 4px;
+  transform: translateY(-50%);
+}
+
+.goods-pos-E {
+  align-self: end;
+  padding-bottom: 15px;
+}
+
+.goods-pos-E .goods-arrow {
+  bottom: 2px;
+  left: 50%;
+  transform: translateX(-50%);
+}
+
+.goods-pos-S {
+  align-self: end;
+  padding-left: 16px;
+}
+
+.goods-pos-S .goods-arrow {
+  top: 50%;
+  left: 4px;
+  transform: translateY(-50%);
+}
+
+.goods-pos-W {
+  align-self: start;
+  padding-top: 15px;
+}
+
+.goods-pos-W .goods-arrow {
+  top: 2px;
+  left: 50%;
+  transform: translateX(-50%);
 }
 
 .goods-list {
@@ -840,6 +1151,8 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
 
 .play-table {
   display: flex;
+  width: fit-content;
+  max-width: 100%;
   max-height: 420px;
   flex-direction: column;
   gap: 2px;
@@ -852,11 +1165,11 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
 
 .play-row {
   display: grid;
-  min-width: 620px;
-  grid-template-columns: 56px repeat(7, minmax(0, 1fr));
-  gap: 4px;
+  min-width: 0;
+  grid-template-columns: 36px repeat(7, 46px);
+  gap: 2px;
   align-items: center;
-  padding: 3px 8px;
+  padding: 1px 5px;
   border-top: 1px solid #eef2ec;
   background: #fbfcf8;
 }
@@ -883,7 +1196,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
   display: flex;
   justify-content: center;
   color: #5c6c62;
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 800;
   text-align: center;
 }
@@ -895,7 +1208,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
   justify-content: center;
   gap: 3px;
   min-width: 0;
-  padding: 3px 4px;
+  padding: 1px 2px;
   border-radius: 5px;
 }
 
@@ -906,7 +1219,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
 
 .play-seat-head {
   color: #5c6c62;
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 800;
 }
 
@@ -918,9 +1231,9 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
 .play-card-text {
   overflow: hidden;
   color: #23382c;
-  font-size: 18px;
+  font-size: 15px;
   font-weight: 900;
-  line-height: 1.3;
+  line-height: 1.15;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -991,20 +1304,16 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
     padding: 5px 9px;
   }
 
-  .hands-grid,
-  .goods-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+  .deal-score-current {
+    padding: 9px 10px;
   }
 
-  .play-row {
-    min-width: 560px;
-    grid-template-columns: 46px repeat(7, minmax(0, 1fr));
-    gap: 2px;
-    padding: 2px 5px;
+  .review-layout {
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .play-card-text {
-    font-size: 15px;
+    font-size: 13px;
   }
 
   .play-seat-head {

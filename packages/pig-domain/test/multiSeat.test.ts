@@ -14,6 +14,10 @@ async function playHumanSeatsToEnd(match: MatchController): Promise<void> {
   while (match.state.phase !== 'MATCH_END') {
     if (guard++ > 4_000) throw new Error('multi-seat match did not terminate');
     const state = match.state;
+    if (state.phase === 'DEAL_END') {
+      await match.advanceToNextDeal();
+      continue;
+    }
     if (state.phase === 'LIGHTING') {
       for (const seat of match.humanSeatList) {
         const submitted = state.lightingStatus.find((entry) => entry.seat === seat)?.submitted;

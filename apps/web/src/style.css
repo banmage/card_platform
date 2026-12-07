@@ -1059,11 +1059,42 @@ h2 {
   gap: 10px;
 }
 
-.previous-deal-widget {
+.south-meta-actions {
   position: absolute;
   right: 0;
   bottom: 0;
   z-index: 8;
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.previous-deal-widget {
+  position: relative;
+}
+
+.next-deal-button {
+  min-height: 34px;
+  border: 1px solid rgba(255, 214, 102, 0.85);
+  border-radius: 8px;
+  background: linear-gradient(180deg, #ffe6a3, #f6c651);
+  color: #263d17;
+  padding: 7px 16px;
+  font-size: 12px;
+  font-weight: 900;
+  letter-spacing: 0.06em;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: 0 0 14px rgba(255, 214, 102, 0.45);
+}
+
+.next-deal-button:hover:not(:disabled) {
+  background: linear-gradient(180deg, #fff1c4, #ffd76e);
+}
+
+.next-deal-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
 }
 
 .previous-deal-button {
@@ -1443,7 +1474,7 @@ h2 {
     justify-content: flex-start;
   }
 
-  .previous-deal-widget {
+  .south-meta-actions {
     position: static;
     flex: none;
     margin-left: auto;
@@ -1452,6 +1483,12 @@ h2 {
   .previous-deal-button {
     padding: 4px 7px;
     font-size: 10px;
+  }
+
+  .next-deal-button {
+    min-height: 30px;
+    padding: 5px 10px;
+    font-size: 11px;
   }
 
   .seat-north .seat-hand-row {

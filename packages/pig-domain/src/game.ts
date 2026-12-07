@@ -51,7 +51,7 @@ import {
 } from './strategy';
 
 export type ControlMode = 'HUMAN_SOUTH' | 'FOUR_AI' | 'MULTI_SEAT';
-export type GamePhase = 'LIGHTING' | 'PLAYING' | 'MATCH_END';
+export type GamePhase = 'LIGHTING' | 'PLAYING' | 'DEAL_END' | 'MATCH_END';
 
 export interface DealRecord {
   readonly roundNumber: number;
@@ -124,10 +124,26 @@ export interface MatchGameState {
   readonly fastFinish: FastFinishState | null;
 }
 
+interface PendingDeal {
+  readonly roundNumber: number;
+  readonly dealNumber: number;
+  readonly seed: string;
+  readonly leaderSeat?: Seat;
+  readonly totalPigHeads: TeamValues;
+  readonly wins: TeamValues;
+  readonly rounds: readonly RoundRecord[];
+  readonly deals: readonly DealRecord[];
+  readonly dealSeeds: readonly string[];
+  readonly teamScores: TeamValues;
+  readonly lastRound: RoundRecord | null;
+}
+
 interface InternalGameState extends Omit<MatchGameState, 'hand' | 'handCounts' | 'fastFinish'> {
   readonly hands: Readonly<Record<Seat, readonly CardCode[]>>;
   readonly originalHands: Readonly<Record<Seat, readonly CardCode[]>>;
   readonly dealSeeds: readonly string[];
+  /** Set while paused at DEAL_END; never exposed to players or observers. */
+  readonly pendingDeal: PendingDeal | null;
 }
 
 /** Server-only match state including hidden hands and seed history. */
@@ -379,7 +395,7 @@ function assertMatchControllerSnapshot(snapshot: MatchControllerSnapshot): void 
     if (!SEATS.includes(seat)) throw new Error(`Match snapshot has invalid human seat: ${String(seat)}`);
   }
   const state = snapshot.state;
-  if (!['LIGHTING', 'PLAYING', 'MATCH_END'].includes(state.phase)) {
+  if (!['LIGHTING', 'PLAYING', 'DEAL_END', 'MATCH_END'].includes(state.phase)) {
     throw new Error(`Match snapshot has invalid phase: ${String(state.phase)}`);
   }
   assertDeckComplete(SEATS.flatMap((seat) => [...state.originalHands[seat]]));
@@ -477,6 +493,7 @@ export class MatchController {
     const state: InternalGameState = {
       ...restored,
       fastFinishEnabled: restored.fastFinishEnabled ?? true,
+      pendingDeal: restored.pendingDeal ?? null,
       wins: restored.wins ?? winsFromRounds(restored.rounds),
       rounds: restored.rounds.map((round) => ({
         ...round,
@@ -498,6 +515,7 @@ export class MatchController {
       hands,
       originalHands: _originalHands,
       dealSeeds: _dealSeeds,
+      pendingDeal: _pendingDeal,
       ...publicState
     } = this.currentState;
     return {
@@ -730,11 +748,50 @@ export class MatchController {
     return this.state;
   }
 
+  /**
+   * 从本副结算暂停状态开始下一副（或下一局的首副）。
+   *
+   * 由牌桌「下一副」按钮显式调用；托管、四 AI 和整盘自动对弈会自动调用。
+   */
+  async advanceToNextDeal(): Promise<MatchGameState> {
+    const state = this.currentState;
+    const pending = state.pendingDeal;
+    if (state.phase !== 'DEAL_END' || !pending) {
+      throw new Error('Next deal can only be started after a deal has ended');
+    }
+    const { state: nextState, lightingState } = await MatchController.createDealState({
+      mode: state.mode,
+      dealLimit: state.dealLimit,
+      fastFinishEnabled: state.fastFinishEnabled,
+      roundNumber: pending.roundNumber,
+      dealNumber: pending.dealNumber,
+      seed: pending.seed,
+      ...(pending.leaderSeat === undefined ? {} : { leaderSeat: pending.leaderSeat }),
+      primaryStrategy: this.primaryStrategy,
+      totalPigHeads: pending.totalPigHeads,
+      wins: pending.wins,
+      rounds: pending.rounds,
+      deals: pending.deals,
+      dealSeeds: pending.dealSeeds,
+      teamScores: pending.teamScores,
+      lastRound: pending.lastRound,
+    });
+    this.lightingState = lightingState;
+    this.currentState = nextState;
+    this.submitAiLighting();
+    this.maybeRevealLighting();
+    return this.state;
+  }
+
   async automateMatch(): Promise<MatchGameState> {
     if (this.humanSeats.size > 0) {
       throw new Error('Automatic full-match mode is only available when all seats are AI');
     }
     while (this.currentState.phase !== 'MATCH_END') {
+      if (this.currentState.phase === 'DEAL_END') {
+        await this.advanceToNextDeal();
+        continue;
+      }
       if (this.currentState.phase === 'LIGHTING') {
         this.submitAiLighting();
         this.maybeRevealLighting();
@@ -803,6 +860,7 @@ export class MatchController {
       rounds: [...args.rounds],
       deals: [...args.deals],
       dealSeeds: [...args.dealSeeds, args.seed],
+      pendingDeal: null,
       strategyId: args.primaryStrategy.strategyId,
       strategyVersion: args.primaryStrategy.strategyVersion,
       strategyConfigurationHash: args.primaryStrategy.configurationHash,
@@ -919,28 +977,30 @@ export class MatchController {
     if (!roundSettlement) {
       const pigOwner = SEATS.find((seat) => state.capturedCards[seat].includes(encodeCard('♠', 12)));
       if (!pigOwner) throw new Error('Completed deal has no owner for the spade queen');
-      const nextStateArgs = {
-        mode: state.mode,
-        dealLimit: state.dealLimit,
-        fastFinishEnabled: state.fastFinishEnabled,
-        roundNumber: state.roundNumber,
-        dealNumber: state.dealNumber + 1,
-        seed: await deriveDealSeed(state.dealSeeds[0] as string, state.roundNumber, state.dealNumber + 1),
-        leaderSeat: pigOwner,
-        primaryStrategy: this.primaryStrategy,
-        totalPigHeads: state.totalPigHeads,
-        wins: state.wins,
-        rounds: state.rounds,
+      this.currentState = {
+        ...state,
+        phase: 'DEAL_END',
         deals,
-        dealSeeds: state.dealSeeds,
         teamScores: nextTeamScores,
-        lastRound: state.lastRound,
+        pendingDeal: {
+          roundNumber: state.roundNumber,
+          dealNumber: state.dealNumber + 1,
+          seed: await deriveDealSeed(
+            state.dealSeeds[0] as string,
+            state.roundNumber,
+            state.dealNumber + 1,
+          ),
+          leaderSeat: pigOwner,
+          totalPigHeads: state.totalPigHeads,
+          wins: state.wins,
+          rounds: state.rounds,
+          deals,
+          dealSeeds: state.dealSeeds,
+          teamScores: nextTeamScores,
+          lastRound: state.lastRound,
+        },
+        message: `第 ${state.roundNumber} 局 · 第 ${state.dealNumber} 副结束：点击「下一副」继续`,
       };
-      const { state: nextState, lightingState } = await MatchController.createDealState(nextStateArgs);
-      this.lightingState = lightingState;
-      this.currentState = nextState;
-      this.submitAiLighting();
-      this.maybeRevealLighting();
       return;
     }
 
@@ -960,36 +1020,41 @@ export class MatchController {
       ? settleMatch(wins, totalPigHeads, roundSettlement.pigHeads, nextTeamScores)
       : null;
     if (isMatchEnd && !matchResult) throw new Error('Final match settlement was not produced');
+    if (isMatchEnd) {
+      this.currentState = {
+        ...state,
+        phase: 'MATCH_END',
+        teamScores: nextTeamScores,
+        totalPigHeads,
+        wins,
+        rounds,
+        deals,
+        lastRound: roundRecord,
+        matchResult,
+        pendingDeal: null,
+        message: this.matchResultMessage(matchResult!),
+      };
+      return;
+    }
+
     this.currentState = {
       ...state,
-      phase: isMatchEnd ? 'MATCH_END' : 'LIGHTING',
-      teamScores: isMatchEnd ? nextTeamScores : EMPTY_TEAM_VALUES(),
+      phase: 'DEAL_END',
+      teamScores: nextTeamScores,
       totalPigHeads,
       wins,
       rounds,
       deals,
       lastRound: roundRecord,
-      roundNumber: isMatchEnd ? state.roundNumber : state.roundNumber + 1,
-      dealNumber: isMatchEnd ? state.dealNumber : 1,
-      matchResult,
-      message: isMatchEnd
-        ? this.matchResultMessage(matchResult!)
-        : `第 ${state.roundNumber} 局结束（${roundSettlement.reason}），开始第 ${state.roundNumber + 1} 局`,
-    };
-    if (!isMatchEnd) {
-      const nextSeed = await deriveDealSeed(
-        state.dealSeeds[0] as string,
-        state.roundNumber + 1,
-        1,
-      );
-      const { state: nextState, lightingState } = await MatchController.createDealState({
-        mode: state.mode,
-        dealLimit: state.dealLimit,
-        fastFinishEnabled: state.fastFinishEnabled,
+      matchResult: null,
+      pendingDeal: {
         roundNumber: state.roundNumber + 1,
         dealNumber: 1,
-        seed: nextSeed,
-        primaryStrategy: this.primaryStrategy,
+        seed: await deriveDealSeed(
+          state.dealSeeds[0] as string,
+          state.roundNumber + 1,
+          1,
+        ),
         totalPigHeads,
         wins,
         rounds,
@@ -997,12 +1062,9 @@ export class MatchController {
         dealSeeds: state.dealSeeds,
         teamScores: EMPTY_TEAM_VALUES(),
         lastRound: roundRecord,
-      });
-      this.lightingState = lightingState;
-      this.currentState = nextState;
-      this.submitAiLighting();
-      this.maybeRevealLighting();
-    }
+      },
+      message: `第 ${state.roundNumber} 局结束（${roundSettlement.reason}）：点击「下一副」继续第 ${state.roundNumber + 1} 局`,
+    };
   }
 
   private matchResultMessage(result: MatchSettlement): string {

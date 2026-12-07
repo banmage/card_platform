@@ -45,9 +45,14 @@ describe('match controller', () => {
     let guard = 0;
     while (match.state.rounds.length < 4) {
       if (guard++ > 2_000) throw new Error('match did not reach four rounds');
+      if (match.state.phase === 'DEAL_END') {
+        await match.advanceToNextDeal();
+        continue;
+      }
       if (match.state.currentTrick.length === 4) await match.settleCurrentTrick();
       else await match.advanceAi();
     }
+    if (match.state.phase === 'DEAL_END') await match.advanceToNextDeal();
 
     expect(match.state.rounds).toHaveLength(4);
     expect(match.state.phase).toBe('PLAYING');
