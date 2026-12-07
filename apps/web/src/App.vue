@@ -37,6 +37,7 @@ const autoPilot = ref(false);
 const showRecommendation = ref(true);
 const detailsVisible = ref(false);
 const previousPreviewOpen = ref(false);
+const matchKey = ref<string | null>(null);
 let advancingCpu = false;
 let advancePending = false;
 const AI_PLAY_DELAY_MS = 500;
@@ -470,6 +471,15 @@ function refreshGameState(): void {
   gameState.value = matchController.value?.state ?? null;
 }
 
+/** Scope human annotations to one match; seeded matches stay recoverable after reload. */
+function createMatchKey(): string {
+  if (requestedSeed) return `seed:${requestedSeed}`;
+  const randomId =
+    globalThis.crypto?.randomUUID?.() ??
+    `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  return `local:${randomId}`;
+}
+
 async function startMatch(): Promise<void> {
   gameError.value = '';
   gameBusy.value = true;
@@ -484,6 +494,7 @@ async function startMatch(): Promise<void> {
       ...(requestedSeed ? { seed: requestedSeed } : {}),
     });
     matchController.value = controller;
+    matchKey.value = createMatchKey();
     selectedLighting.value = [];
     prefilledLightingDeal.value = null;
     selectedPlayCard.value = null;
@@ -506,6 +517,7 @@ function returnToStart(): void {
   stopSingleCardAutoPlay();
   matchController.value = null;
   gameState.value = null;
+  matchKey.value = null;
   selectedLighting.value = [];
   prefilledLightingDeal.value = null;
   selectedPlayCard.value = null;
@@ -1093,6 +1105,7 @@ watch(singleLegalCardKey, () => {
       :current-round-number="gameState?.roundNumber ?? null"
       :current-deal-number="gameState?.dealNumber ?? null"
       :human-seats="matchController?.humanSeatList ?? []"
+      :match-key="matchKey"
     />
   </main>
 </template>

@@ -12,6 +12,7 @@ import {
   type TeamValues,
   type TrickPlay,
 } from '@card-platform/pig-domain';
+import type { DealCorrection } from './dealAnnotations';
 
 /**
  * Replay table header used by the deal-review dialog.
@@ -25,6 +26,8 @@ export const PLAY_COLUMNS: readonly Seat[] = ['N', 'W', 'S', 'E', 'N', 'W', 'S']
 export interface PlayRowCell {
   readonly position: Seat;
   readonly card: CardCode | null;
+  /** Zero-based index into the deal's `playedCards`; null for empty columns. */
+  readonly playIndex: number | null;
 }
 
 export interface PlayRow {
@@ -56,11 +59,12 @@ export function buildPlayRows(deal: PlayedCardsSource | null | undefined): PlayR
     const cells: PlayRowCell[] = PLAY_COLUMNS.map((position) => ({
       position,
       card: null,
+      playIndex: null,
     }));
     trickPlays.forEach((play, playIndex) => {
       const column = start + playIndex;
       if (column < cells.length) {
-        cells[column] = { position: PLAY_COLUMNS[column], card: play.card };
+        cells[column] = { position: PLAY_COLUMNS[column], card: play.card, playIndex: offset + playIndex };
       }
     });
     rows.push({
@@ -155,6 +159,24 @@ export interface ExportedDeal {
   readonly scoresBefore: TeamValues;
   readonly litCards: ReadonlyArray<Pick<RevealedLight, 'seat' | 'card' | 'isAuto'>>;
   readonly playedCards: ReadonlyArray<Pick<TrickPlay, 'seat' | 'card'>>;
+  /** Human correction annotations for this deal, ordered by play index. */
+  readonly corrections: readonly ExportedCorrection[];
+}
+
+/**
+ * A single human correction in the play-data export. The payload stays
+ * self-describing so a training pipeline can use it without loading the UI
+ * storage format.
+ */
+export interface ExportedCorrection {
+  readonly playIndex: number;
+  readonly trickNumber: number;
+  readonly playInTrick: number;
+  readonly seat: Seat;
+  readonly originalCard: CardCode;
+  readonly correctedCard: CardCode;
+  readonly errorReason: string;
+  readonly recommendationReason: string;
 }
 
 export interface DealExportData {
@@ -170,6 +192,8 @@ export interface DealExportData {
 export interface DealExportOptions {
   /** Seats controlled by a human in the current match. */
   readonly humanSeats?: readonly Seat[];
+  /** Human correction annotations loaded for the current match. */
+  readonly corrections?: readonly DealCorrection[];
 }
 
 const EXPORT_SEAT_NAMES: Readonly<Record<Seat, string>> = {
@@ -204,6 +228,7 @@ export function buildDealExportData(
   options: DealExportOptions = {},
 ): DealExportData {
   const humanSeats = options.humanSeats ?? [];
+  const corrections = options.corrections ?? [];
   const sorted = [...(deals ?? [])].sort(
     (left, right) =>
       left.roundNumber - right.roundNumber || left.dealNumber - right.dealNumber,
@@ -230,6 +255,23 @@ export function buildDealExportData(
         scoresBefore: { ...(roundScore?.before ?? { A: 0, B: 0 }) },
         litCards: deal.litCards.map(({ seat, card, isAuto }) => ({ seat, card, isAuto })),
         playedCards: deal.playedCards.map(({ seat, card }) => ({ seat, card })),
+        corrections: corrections
+          .filter(
+            (correction) =>
+              correction.roundNumber === deal.roundNumber &&
+              correction.dealNumber === deal.dealNumber,
+          )
+          .sort((left, right) => left.playIndex - right.playIndex)
+          .map((correction) => ({
+            playIndex: correction.playIndex,
+            trickNumber: correction.trickNumber,
+            playInTrick: correction.playInTrick,
+            seat: correction.seat,
+            originalCard: correction.originalCard,
+            correctedCard: correction.correctedCard,
+            errorReason: correction.errorReason,
+            recommendationReason: correction.recommendationReason,
+          })),
       };
     }),
   };

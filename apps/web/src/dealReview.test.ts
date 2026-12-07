@@ -59,6 +59,9 @@ describe('deal review replay matrix', () => {
       null,
     ]);
     expect(rows[0]?.cells.map((cell) => cell.position)).toEqual([...PLAY_COLUMNS]);
+    expect(rows[0]?.cells.map((cell) => cell.playIndex)).toEqual([0, 1, 2, 3, null, null, null]);
+    expect(rows[1]?.cells.map((cell) => cell.playIndex)).toEqual([null, null, null, 4, 5, 6, 7]);
+    expect(rows[2]?.cells.map((cell) => cell.playIndex)).toEqual([null, 8, 9, 10, 11, null, null]);
 
     expect(rows[1]?.leader).toBe('E');
     expect(rows[1]?.winner).toBe('S');
@@ -248,6 +251,7 @@ describe('deal play-data export', () => {
         scoresBefore: { A: 100, B: -100 },
         litCards: [{ seat: 'E', card: C('♥', 14), isAuto: true }],
         playedCards: played,
+        corrections: [],
       },
     ]);
     expect(Object.keys(data.deals[0]!)).toEqual([
@@ -256,6 +260,55 @@ describe('deal play-data export', () => {
       'scoresBefore',
       'litCards',
       'playedCards',
+      'corrections',
+    ]);
+  });
+
+  it('exports human corrections with the selected deal only', () => {
+    const data = buildDealExportData(
+      [deal1, deal2],
+      { kind: 'deal', roundNumber: 1, dealNumber: 2 },
+      {
+        corrections: [
+          {
+            roundNumber: 1,
+            dealNumber: 2,
+            playIndex: 1,
+            trickNumber: 1,
+            playInTrick: 1,
+            seat: 'W',
+            originalCard: C('♠', 3),
+            correctedCard: C('♠', 2),
+            errorReason: '不该顶队友的牌',
+            recommendationReason: '先出小牌保留控制',
+          },
+          {
+            roundNumber: 1,
+            dealNumber: 1,
+            playIndex: 0,
+            trickNumber: 1,
+            playInTrick: 0,
+            seat: 'S',
+            originalCard: C('♠', 2),
+            correctedCard: C('♠', 4),
+            errorReason: '另一副的标注',
+            recommendationReason: '',
+          },
+        ],
+      },
+    );
+
+    expect(data.deals[0]?.corrections).toEqual([
+      {
+        playIndex: 1,
+        trickNumber: 1,
+        playInTrick: 1,
+        seat: 'W',
+        originalCard: C('♠', 3),
+        correctedCard: C('♠', 2),
+        errorReason: '不该顶队友的牌',
+        recommendationReason: '先出小牌保留控制',
+      },
     ]);
   });
 

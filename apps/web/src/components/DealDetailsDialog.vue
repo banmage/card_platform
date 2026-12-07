@@ -20,6 +20,15 @@ import {
   buildSeatGoods,
   type DealExportScope,
 } from '../dealReview';
+import {
+  buildPlayChoices,
+  findDealCorrection,
+  loadDealCorrections,
+  saveDealCorrections,
+  upsertDealCorrection,
+  type DealCorrection,
+  type PlayChoice,
+} from '../dealAnnotations';
 
 const props = defineProps<{
   modelValue: boolean;
@@ -28,6 +37,8 @@ const props = defineProps<{
   currentDealNumber?: number | null;
   /** Seats controlled by the local human; defaults to AI for all seats. */
   humanSeats?: readonly Seat[];
+  /** Stable key for the current match so annotations survive reloads with a seed. */
+  matchKey?: string | null;
 }>();
 
 const emit = defineEmits<{ (e: 'update:modelValue', value: boolean): void }>();
@@ -106,6 +117,59 @@ const currentOption = computed(
 const currentDeal = computed(() => currentOption.value?.deal ?? null);
 
 const playRows = computed(() => buildPlayRows(currentDeal.value));
+const playChoices = computed(() => buildPlayChoices(currentDeal.value));
+
+/** Annotations stored for the whole match; the dialog filters by deal below. */
+const corrections = ref<DealCorrection[]>([]);
+const correctionOpen = ref(false);
+const correctionStep = ref<'select' | 'reason'>('select');
+const correctionPlay = ref<PlayChoice | null>(null);
+const correctionCard = ref<CardCode | null>(null);
+const correctionErrorReason = ref('');
+const correctionRecommendationReason = ref('');
+const correctionError = ref('');
+
+const dealCorrections = computed(() => {
+  const deal = currentDeal.value;
+  if (!deal) return [];
+  return corrections.value
+    .filter(
+      (correction) =>
+        correction.roundNumber === deal.roundNumber &&
+        correction.dealNumber === deal.dealNumber,
+    )
+    .sort((left, right) => left.playIndex - right.playIndex);
+});
+
+const correctionsByPlay = computed(
+  () => new Map(dealCorrections.value.map((correction) => [correction.playIndex, correction])),
+);
+
+const correctionAlternatives = computed(() => correctionPlay.value?.alternatives ?? []);
+const correctionContext = computed(() => {
+  const play = correctionPlay.value;
+  const deal = currentDeal.value;
+  if (!play || !deal) return null;
+  return {
+    roundNumber: deal.roundNumber,
+    dealNumber: deal.dealNumber,
+    trickNumber: play.trickNumber,
+    playInTrick: play.playInTrick + 1,
+    seat: play.seat,
+    card: play.card,
+  };
+});
+const editingCorrection = computed(() => {
+  const deal = currentDeal.value;
+  const play = correctionPlay.value;
+  if (!deal || !play) return null;
+  return findDealCorrection(
+    corrections.value,
+    deal.roundNumber,
+    deal.dealNumber,
+    play.playIndex,
+  );
+});
 
 function selectLatestDeal(): void {
   const rounds = roundOptions.value;
@@ -208,6 +272,7 @@ function isPigLighter(seat: Seat, card: CardCode): boolean {
 
 function close(): void {
   exportMenuOpen.value = false;
+  cancelCorrection();
   emit('update:modelValue', false);
 }
 
@@ -229,6 +294,7 @@ function exportDealData(kind: DealExportScope['kind']): void {
 
   const data = buildDealExportData(props.deals, scope, {
     humanSeats: props.humanSeats ?? [],
+    corrections: corrections.value,
   });
   if (data.deals.length === 0) return;
   const fileName =
@@ -249,23 +315,135 @@ function exportDealData(kind: DealExportScope['kind']): void {
   exportMenuOpen.value = false;
 }
 
+function reloadCorrections(): void {
+  corrections.value = loadDealCorrections(props.matchKey);
+}
+
+function openCorrection(playIndex: number | null): void {
+  const deal = currentDeal.value;
+  if (!deal || playIndex === null) return;
+  const play = playChoices.value.find((choice) => choice.playIndex === playIndex);
+  if (!play) return;
+  const existing = findDealCorrection(
+    corrections.value,
+    deal.roundNumber,
+    deal.dealNumber,
+    play.playIndex,
+  );
+  correctionPlay.value = play;
+  correctionCard.value =
+    existing && play.alternatives.includes(existing.correctedCard)
+      ? existing.correctedCard
+      : null;
+  correctionErrorReason.value = existing?.errorReason ?? '';
+  correctionRecommendationReason.value = existing?.recommendationReason ?? '';
+  correctionStep.value = 'select';
+  correctionError.value = '';
+  correctionOpen.value = true;
+}
+
+function cancelCorrection(): void {
+  correctionOpen.value = false;
+  correctionStep.value = 'select';
+  correctionPlay.value = null;
+  correctionCard.value = null;
+  correctionErrorReason.value = '';
+  correctionRecommendationReason.value = '';
+  correctionError.value = '';
+}
+
+function selectCorrectionCard(card: CardCode): void {
+  correctionCard.value = card;
+  correctionError.value = '';
+}
+
+function confirmCorrectionCard(): void {
+  if (correctionCard.value === null) {
+    correctionError.value = '请先选择一张当时可出的其他牌。';
+    return;
+  }
+  if (!correctionAlternatives.value.includes(correctionCard.value)) {
+    correctionError.value = '纠错牌张不在当时可出的牌张中，请重新选择。';
+    return;
+  }
+  correctionError.value = '';
+  correctionStep.value = 'reason';
+}
+
+function backToCorrectionCards(): void {
+  correctionStep.value = 'select';
+  correctionError.value = '';
+}
+
+function submitCorrection(): void {
+  const deal = currentDeal.value;
+  const play = correctionPlay.value;
+  const correctedCard = correctionCard.value;
+  if (!deal || !play || correctedCard === null) {
+    correctionError.value = '请先选择纠错牌张。';
+    return;
+  }
+  if (!play.alternatives.includes(correctedCard)) {
+    correctionError.value = '纠错牌张不在当时可出的牌张中，请重新选择。';
+    return;
+  }
+  const errorReason = correctionErrorReason.value.trim();
+  if (errorReason.length === 0) {
+    correctionError.value = '请填写原出牌的错误理由。';
+    return;
+  }
+  const correction: DealCorrection = {
+    roundNumber: deal.roundNumber,
+    dealNumber: deal.dealNumber,
+    playIndex: play.playIndex,
+    trickNumber: play.trickNumber,
+    playInTrick: play.playInTrick,
+    seat: play.seat,
+    originalCard: play.card,
+    correctedCard,
+    errorReason,
+    recommendationReason: correctionRecommendationReason.value.trim(),
+  };
+  corrections.value = upsertDealCorrection(corrections.value, correction);
+  saveDealCorrections(props.matchKey, corrections.value);
+  cancelCorrection();
+}
+
 function onKeydown(event: KeyboardEvent): void {
-  if (event.key === 'Escape') close();
+  if (event.key !== 'Escape') return;
+  if (correctionOpen.value) {
+    cancelCorrection();
+    return;
+  }
+  close();
 }
 
 watch(
   () => props.modelValue,
   (visible) => {
     if (visible) {
+      reloadCorrections();
       selectLatestDeal();
       window.addEventListener('keydown', onKeydown);
     } else {
       exportMenuOpen.value = false;
+      cancelCorrection();
       window.removeEventListener('keydown', onKeydown);
     }
   },
   { immediate: true },
 );
+
+watch(
+  () => props.matchKey,
+  () => {
+    if (props.modelValue) reloadCorrections();
+  },
+);
+
+watch([selectedRoundNumber, selectedDealNumber], () => {
+  if (correctionOpen.value) cancelCorrection();
+});
 
 watch(
   () => props.deals,
@@ -364,6 +542,10 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
                   </span>
                 </strong>
               </div>
+              <div v-if="dealCorrections.length > 0" class="summary-item correction-summary">
+                <span>纠错标注</span>
+                <strong>{{ dealCorrections.length }} 处</strong>
+              </div>
             </div>
           </div>
 
@@ -415,13 +597,28 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
                         v-for="(cell, columnIndex) in row.cells"
                         :key="`trick-${row.index}-${columnIndex}`"
                         class="play-cell"
-                        :class="{ winner: cell.card !== null && row.winner === cell.position }"
+                        :class="{
+                          winner: cell.card !== null && row.winner === cell.position,
+                          corrected: cell.playIndex !== null && correctionsByPlay.has(cell.playIndex),
+                        }"
                       >
-                        <span
-                          v-if="cell.card !== null"
+                        <button
+                          v-if="cell.card !== null && cell.playIndex !== null"
+                          type="button"
                           class="play-card-text"
                           :class="{ red: isRed(cell.card) }"
-                        >{{ cardLabel(cell.card) }}</span>
+                          :aria-label="`标记 ${SEAT_NAMES[cell.position]}家 ${cardLabel(cell.card)} 的纠错`"
+                          :title="
+                            correctionsByPlay.has(cell.playIndex)
+                              ? `已标记纠错，点击查看或修改：${cardLabel(cell.card)}`
+                              : `点击标记纠错：${cardLabel(cell.card)}`
+                          "
+                          @click="openCorrection(cell.playIndex)"
+                        >{{ cardLabel(cell.card) }}<i
+                            v-if="correctionsByPlay.has(cell.playIndex)"
+                            class="play-correction-mark"
+                            aria-hidden="true"
+                          >✎</i></button>
                       </span>
                     </div>
                   </div>
@@ -481,6 +678,117 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
                     <span class="goods-arrow" aria-hidden="true">{{ corner.arrow }}</span>
                   </div>
                 </div>
+              </section>
+            </div>
+
+            <div
+              v-if="correctionOpen && correctionContext"
+              class="correction-backdrop"
+              @click.self="cancelCorrection"
+            >
+              <section
+                class="correction-dialog"
+                role="dialog"
+                aria-modal="true"
+                aria-label="纠错标记"
+              >
+                <header class="correction-header">
+                  <div>
+                    <p class="correction-kicker">人工纠错标注</p>
+                    <h3>纠错标记</h3>
+                  </div>
+                  <button
+                    type="button"
+                    class="deal-dialog-close"
+                    aria-label="放弃纠错标记"
+                    @click="cancelCorrection"
+                  >×</button>
+                </header>
+
+                <div class="correction-context">
+                  <span>第 {{ correctionContext.roundNumber }} 局 · 第 {{ correctionContext.dealNumber }} 副</span>
+                  <span>第 {{ correctionContext.trickNumber }} 墩 · 第 {{ correctionContext.playInTrick }} 手</span>
+                  <span>{{ SEAT_NAMES[correctionContext.seat] }}家</span>
+                  <strong :class="{ red: isRed(correctionContext.card) }">
+                    原出牌 {{ cardLabel(correctionContext.card) }}
+                  </strong>
+                  <span v-if="editingCorrection" class="correction-existing">已有标记，提交后将覆盖</span>
+                </div>
+
+                <div v-if="correctionStep === 'select'" class="correction-body">
+                  <p class="correction-label">选择当时可出的其他牌张</p>
+                  <p v-if="correctionAlternatives.length === 0" class="correction-empty">
+                    当时只有这一张合法牌，无法标记纠错。
+                  </p>
+                  <div v-else class="correction-cards">
+                    <button
+                      v-for="card in correctionAlternatives"
+                      :key="`alt-${card}`"
+                      type="button"
+                      class="correction-card"
+                      :class="{ selected: correctionCard === card, red: isRed(card) }"
+                      :aria-pressed="correctionCard === card"
+                      @click="selectCorrectionCard(card)"
+                    >
+                      {{ cardLabel(card) }}
+                      <span v-if="isKeyCard(card)" class="correction-key">关键牌</span>
+                    </button>
+                  </div>
+                  <p v-if="correctionError" class="correction-error" role="alert">{{ correctionError }}</p>
+                </div>
+
+                <div v-else class="correction-body">
+                  <div class="correction-selected">
+                    <span>已选纠错牌</span>
+                    <strong :class="{ red: correctionCard !== null && isRed(correctionCard) }">
+                      {{ correctionCard === null ? '—' : cardLabel(correctionCard) }}
+                    </strong>
+                    <button type="button" class="correction-link" @click="backToCorrectionCards">
+                      重新选择
+                    </button>
+                  </div>
+
+                  <label class="correction-field">
+                    <span>原出牌错误理由 <i>必填</i></span>
+                    <textarea
+                      v-model="correctionErrorReason"
+                      rows="3"
+                      placeholder="例如：目测对手已缺门，领出该花色等于送猪；应先脱手小牌。"
+                    ></textarea>
+                  </label>
+                  <label class="correction-field">
+                    <span>新推荐理由 <i>可选</i></span>
+                    <textarea
+                      v-model="correctionRecommendationReason"
+                      rows="3"
+                      placeholder="例如：改出红桃小牌保留黑桃控制，等待队友接应。"
+                    ></textarea>
+                  </label>
+                  <p v-if="correctionError" class="correction-error" role="alert">{{ correctionError }}</p>
+                </div>
+
+                <footer class="correction-footer">
+                  <button type="button" class="correction-abandon" @click="cancelCorrection">
+                    放弃
+                  </button>
+                  <button
+                    v-if="correctionStep === 'select'"
+                    type="button"
+                    class="correction-submit"
+                    :disabled="correctionAlternatives.length === 0"
+                    @click="confirmCorrectionCard"
+                  >
+                    确定
+                  </button>
+                  <button
+                    v-else
+                    type="button"
+                    class="correction-submit"
+                    @click="submitCorrection"
+                  >
+                    {{ editingCorrection ? '更新标记' : '提交标记' }}
+                  </button>
+                </footer>
               </section>
             </div>
           </template>
@@ -1230,16 +1538,322 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
 
 .play-card-text {
   overflow: hidden;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  padding: 0 2px;
   color: #23382c;
+  font: inherit;
+  font-family: var(--card-symbol-font);
   font-size: 15px;
   font-weight: 900;
   line-height: 1.15;
   text-overflow: ellipsis;
   white-space: nowrap;
+  cursor: pointer;
+}
+
+.play-card-text:hover,
+.play-card-text:focus-visible {
+  background: #eef6ea;
+  outline: 1px solid #48a770;
+  outline-offset: 1px;
+}
+
+.play-cell.corrected {
+  background: #fff1e3;
+  box-shadow: inset 0 0 0 1px #df8b3d;
+}
+
+.play-correction-mark {
+  margin-left: 2px;
+  color: #b25a12;
+  font-size: 10px;
+  font-style: normal;
+  font-weight: 900;
+  vertical-align: super;
 }
 
 .play-card-text.red {
   color: #c0392b;
+}
+
+/* Human correction dialog, layered inside the deal-review dialog. */
+.correction-backdrop {
+  position: fixed;
+  z-index: 2100;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+  background: rgba(3, 18, 12, 0.55);
+  backdrop-filter: blur(2px);
+}
+
+.correction-dialog {
+  display: flex;
+  width: min(560px, 94vw);
+  max-height: 88vh;
+  flex-direction: column;
+  overflow-y: auto;
+  border: 1px solid #d7e2d6;
+  border-radius: 14px;
+  background: #fbfcf8;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.42);
+  color: #23382c;
+}
+
+.correction-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 18px 10px;
+  border-bottom: 1px solid #e2e9df;
+  background: #f7faf4;
+}
+
+.correction-kicker {
+  margin: 0 0 3px;
+  color: #b25a12;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.14em;
+}
+
+.correction-header h3 {
+  margin: 0;
+  font-size: 17px;
+}
+
+.correction-context {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 5px 12px;
+  padding: 10px 18px;
+  border-bottom: 1px solid #eef2ec;
+  background: #fff;
+  color: #5c6c62;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.correction-context strong {
+  color: #23382c;
+  font-size: 15px;
+  font-weight: 900;
+}
+
+.correction-context strong.red {
+  color: #c0392b;
+}
+
+.correction-existing {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #fff1e3;
+  color: #9a4c0c;
+  font-size: 10px;
+  font-weight: 800;
+}
+
+.correction-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 18px;
+}
+
+.correction-label {
+  margin: 0;
+  color: #3b5143;
+  font-size: 13px;
+  font-weight: 800;
+}
+
+.correction-empty {
+  margin: 0;
+  padding: 12px;
+  border: 1px dashed #d7e2d6;
+  border-radius: 8px;
+  color: #7a8a80;
+  font-size: 12px;
+  text-align: center;
+}
+
+.correction-cards {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.correction-card {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  min-width: 66px;
+  justify-content: center;
+  padding: 10px 12px;
+  border: 1px solid #cfdcd2;
+  border-radius: 9px;
+  background: #fff;
+  color: #23382c;
+  font-family: var(--card-symbol-font);
+  font-size: 20px;
+  font-weight: 900;
+  cursor: pointer;
+}
+
+.correction-card:hover {
+  border-color: #48a770;
+  background: #f2f8f0;
+}
+
+.correction-card.selected {
+  border-color: #d9852d;
+  background: #fff1e3;
+  box-shadow: 0 0 0 2px rgba(217, 133, 45, 0.25);
+}
+
+.correction-card.red {
+  color: #c0392b;
+}
+
+.correction-key {
+  font-family: inherit;
+  font-size: 9px;
+  font-weight: 800;
+  color: #9a7422;
+}
+
+.correction-selected {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid #e5d6a8;
+  border-radius: 8px;
+  background: #fff8e5;
+  color: #7a5b12;
+  font-size: 12px;
+}
+
+.correction-selected strong {
+  color: #23382c;
+  font-family: var(--card-symbol-font);
+  font-size: 20px;
+  font-weight: 900;
+}
+
+.correction-selected strong.red {
+  color: #c0392b;
+}
+
+.correction-link {
+  margin-left: auto;
+  border: 0;
+  background: transparent;
+  color: #1d6b45;
+  font-size: 12px;
+  font-weight: 800;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.correction-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  color: #3b5143;
+  font-size: 12px;
+  font-weight: 800;
+}
+
+.correction-field span i {
+  margin-left: 4px;
+  color: #8a9a90;
+  font-size: 10px;
+  font-style: normal;
+  font-weight: 600;
+}
+
+.correction-field textarea {
+  width: 100%;
+  resize: vertical;
+  border: 1px solid #cfdcd2;
+  border-radius: 8px;
+  background: #fff;
+  color: #23382c;
+  padding: 8px 10px;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.45;
+}
+
+.correction-field textarea:focus {
+  outline: 2px solid #48a770;
+  outline-offset: 1px;
+}
+
+.correction-error {
+  margin: 0;
+  color: #b23b2e;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.correction-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px 18px 16px;
+  border-top: 1px solid #eef2ec;
+  background: #fff;
+}
+
+.correction-abandon,
+.correction-submit {
+  min-height: 34px;
+  padding: 0 16px;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.correction-abandon {
+  border: 1px solid #d2dfd1;
+  background: #fff;
+  color: #5c6c62;
+}
+
+.correction-abandon:hover {
+  border-color: #b9c8bd;
+  background: #f7faf4;
+}
+
+.correction-submit {
+  border: 1px solid #1d6b45;
+  background: #2f7d57;
+  color: #fff;
+}
+
+.correction-submit:hover:not(:disabled) {
+  background: #1d6b45;
+}
+
+.correction-submit:disabled {
+  border-color: #c9dccd;
+  background: #e8efe7;
+  color: #9aa89f;
+  cursor: not-allowed;
+}
+
+.correction-summary strong {
+  color: #b25a12;
 }
 
 .score-positive {
