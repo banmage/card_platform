@@ -35,6 +35,7 @@ const dealing = ref(false);
 const dealProgress = ref(0);
 const autoPilot = ref(false);
 const autoContinue = ref(false);
+const fastFinishRunning = ref(false);
 const showRecommendation = ref(true);
 const detailsVisible = ref(false);
 const previousPreviewOpen = ref(false);
@@ -42,6 +43,7 @@ const matchKey = ref<string | null>(null);
 let advancingCpu = false;
 let advancePending = false;
 const AI_PLAY_DELAY_MS = 500;
+const FAST_FINISH_CARD_DELAY_MS = 200;
 const TRICK_DISPLAY_MS = 1_000;
 const SINGLE_CARD_AUTO_MS = 300;
 let dealTimer: number | undefined;
@@ -126,6 +128,8 @@ const legalHumanCards = computed(() => {
   if (
     !state ||
     dealing.value ||
+    fastFinishRunning.value ||
+    state.fastFinish !== null ||
     state.phase !== 'PLAYING' ||
     state.mode !== 'HUMAN_SOUTH' ||
     state.turnSeat !== 'S' ||
@@ -156,7 +160,15 @@ const humanLightingPending = computed(() => {
 });
 const humanHandInteractive = computed(() => {
   const state = gameState.value;
-  if (!state || dealing.value || gameBusy.value || autoPilot.value || state.mode !== 'HUMAN_SOUTH') {
+  if (
+    !state ||
+    dealing.value ||
+    gameBusy.value ||
+    autoPilot.value ||
+    fastFinishRunning.value ||
+    state.fastFinish !== null ||
+    state.mode !== 'HUMAN_SOUTH'
+  ) {
     return false;
   }
   if (state.phase === 'LIGHTING') return humanLightableCards.value.length > 0;
@@ -282,6 +294,26 @@ async function settleDisplayedTrick(controller: MatchController): Promise<void> 
   refreshGameState();
 }
 
+async function playFastFinishTrick(controller: MatchController): Promise<void> {
+  fastFinishRunning.value = true;
+  for (let index = 0; index < 4; index += 1) {
+    if (matchController.value !== controller) return;
+    const state = gameState.value;
+    if (!state || state.phase !== 'PLAYING' || state.currentTrick.length >= 4) return;
+    await wait(prefersReducedMotion() ? 80 : FAST_FINISH_CARD_DELAY_MS);
+    if (matchController.value !== controller) return;
+    await controller.advanceFastFinishCard();
+    refreshGameState();
+  }
+  // Keep the fourth card visible for the same duration as a normal trick.
+  await wait(prefersReducedMotion() ? 120 : TRICK_DISPLAY_MS);
+  if (matchController.value !== controller) return;
+  const state = gameState.value;
+  if (!state || state.phase !== 'PLAYING' || state.currentTrick.length !== 4) return;
+  await controller.settleCurrentTrick();
+  refreshGameState();
+}
+
 async function advanceCpuUntilHuman(controller: MatchController): Promise<void> {
   if (advancingCpu) {
     advancePending = true;
@@ -306,6 +338,14 @@ async function advanceCpuUntilHuman(controller: MatchController): Promise<void> 
         if (gameState.value?.phase === 'DEAL_END' && !autoAdvanceDeal.value) break;
         await controller.advanceToNextDeal();
         refreshGameState();
+        continue;
+      }
+      if (state.phase === 'PLAYING' && state.currentTrick.length === 0 && state.fastFinish !== null) {
+        await playFastFinishTrick(controller);
+        const after = gameState.value;
+        if (!after || after.phase !== 'PLAYING' || after.fastFinish === null) {
+          fastFinishRunning.value = false;
+        }
         continue;
       }
       if (state.phase !== 'PLAYING' || state.currentTrick.length >= 4) break;
@@ -507,6 +547,7 @@ function createMatchKey(): string {
 async function startMatch(): Promise<void> {
   gameError.value = '';
   gameBusy.value = true;
+  fastFinishRunning.value = false;
   let controller: MatchController | null = null;
   try {
     const strategy = activeBinding.value
@@ -515,6 +556,7 @@ async function startMatch(): Promise<void> {
     controller = await MatchController.create({
       mode: gameMode.value,
       strategy,
+      autoCompleteFastFinish: false,
       ...(requestedSeed ? { seed: requestedSeed } : {}),
     });
     matchController.value = controller;
@@ -548,6 +590,7 @@ function returnToStart(): void {
   gameError.value = '';
   autoPilot.value = false;
   autoContinue.value = false;
+  fastFinishRunning.value = false;
   detailsVisible.value = false;
   previousPreviewOpen.value = false;
 }

@@ -110,7 +110,7 @@ describe('fast finish', () => {
     expect(match.state.fastFinish).toBeNull();
   });
 
-  it('can complete an AUTO_PLAY window explicitly after restoring a snapshot', async () => {
+  it('can advance an AUTO_PLAY window explicitly after restoring a snapshot', async () => {
     const seed = seedFor(1);
     const original = await MatchController.create({
       mode: 'FOUR_AI',
@@ -137,5 +137,73 @@ describe('fast finish', () => {
 
     const normalState = await original.automateMatch();
     expect(outcome(restoredState)).toEqual(outcome(normalState));
+  });
+
+  it('can step through a fast-finish trick without auto-completing the deal', async () => {
+    const seed = seedFor(1);
+    const original = await MatchController.create({
+      mode: 'FOUR_AI',
+      seed,
+      dealLimit: 1,
+      fastFinish: false,
+    });
+    await advanceUntilFastFinishWindow(original);
+
+    const snapshot = original.snapshot();
+    (snapshot.state as { fastFinishEnabled?: boolean }).fastFinishEnabled = true;
+    const stepped = MatchController.restore(snapshot, {
+      strategies: strategies(),
+      autoCompleteFastFinish: false,
+    });
+
+    expect(stepped.state.fastFinish).not.toBeNull();
+    const playedBefore = stepped.state.playedCards.length;
+
+    for (let index = 0; index < 4; index += 1) {
+      await stepped.advanceFastFinishCard();
+      expect(stepped.state.playedCards.length).toBe(playedBefore + index + 1);
+      expect(stepped.state.currentTrick).toHaveLength(index + 1);
+    }
+
+    await stepped.settleCurrentTrick();
+
+    expect(stepped.state.playedCards.length).toBe(playedBefore + 4);
+    expect(stepped.state.currentTrick).toHaveLength(0);
+    if (stepped.state.playedCards.length < 52) {
+      expect(stepped.state.phase).toBe('PLAYING');
+    }
+  });
+
+  it('stepping the whole fast-finish window matches one-shot completion', async () => {
+    const seed = seedFor(1);
+    const original = await MatchController.create({
+      mode: 'FOUR_AI',
+      seed,
+      dealLimit: 1,
+      fastFinish: false,
+    });
+    await advanceUntilFastFinishWindow(original);
+
+    const snapshot = original.snapshot();
+    (snapshot.state as { fastFinishEnabled?: boolean }).fastFinishEnabled = true;
+    const stepped = MatchController.restore(structuredClone(snapshot), {
+      strategies: strategies(),
+      autoCompleteFastFinish: false,
+    });
+    const completed = MatchController.restore(structuredClone(snapshot), {
+      strategies: strategies(),
+    });
+
+    let guard = 0;
+    while (stepped.state.phase === 'PLAYING') {
+      if (guard++ > 20) throw new Error('stepped fast finish did not terminate');
+      expect(stepped.state.fastFinish).not.toBeNull();
+      for (let index = 0; index < 4; index += 1) await stepped.advanceFastFinishCard();
+      expect(stepped.state.currentTrick).toHaveLength(4);
+      await stepped.settleCurrentTrick();
+    }
+
+    await completed.completeFastFinish();
+    expect(outcome(stepped.state)).toEqual(outcome(completed.state));
   });
 });

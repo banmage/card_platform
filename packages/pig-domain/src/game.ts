@@ -159,6 +159,12 @@ export interface MatchControllerSnapshot {
 
 export interface RestoreMatchOptions {
   readonly strategies: Readonly<Record<Seat, StrategySession>>;
+  /**
+   * When true (default), settling a trick that opens a fast-finish window
+   * completes all remaining tricks immediately. Set false to drive the
+   * remaining plays one card at a time for an animated review.
+   */
+  readonly autoCompleteFastFinish?: boolean;
 }
 
 export interface NewMatchOptions {
@@ -167,6 +173,11 @@ export interface NewMatchOptions {
   readonly dealLimit?: number;
   /** Engine-detected fast finish; defaults to on (CFG-06). */
   readonly fastFinish?: boolean;
+  /**
+   * Whether a fast-finish window auto-completes when a trick settles. Defaults
+   * to true; the Web table disables it to show each remaining play.
+   */
+  readonly autoCompleteFastFinish?: boolean;
   readonly strategy?: StrategySession;
   /** Required for MULTI_SEAT; 1-4 unique human seats. */
   readonly humanSeats?: readonly Seat[];
@@ -420,6 +431,8 @@ export class MatchController {
   private readonly strategies: Readonly<Record<Seat, StrategySession>>;
   private readonly humanSeats: ReadonlySet<Seat>;
   private readonly primaryStrategy: StrategySession;
+  private readonly autoCompleteFastFinish: boolean;
+  private fastFinishInProgress = false;
   private lightingState: LightingState;
 
   private constructor(
@@ -427,12 +440,14 @@ export class MatchController {
     strategies: Readonly<Record<Seat, StrategySession>>,
     humanSeats: ReadonlySet<Seat>,
     lightingState: LightingState,
+    autoCompleteFastFinish: boolean,
   ) {
     this.currentState = state;
     this.strategies = strategies;
     this.humanSeats = humanSeats;
     this.primaryStrategy = strategies.S;
     this.lightingState = lightingState;
+    this.autoCompleteFastFinish = autoCompleteFastFinish;
   }
 
   static async create(options: NewMatchOptions): Promise<MatchController> {
@@ -458,7 +473,13 @@ export class MatchController {
       deals: [],
       dealSeeds: [],
     });
-    const controller = new MatchController(state, strategies, humanSeats, lightingState);
+    const controller = new MatchController(
+      state,
+      strategies,
+      humanSeats,
+      lightingState,
+      options.autoCompleteFastFinish ?? true,
+    );
     controller.submitAiLighting();
     controller.maybeRevealLighting();
     return controller;
@@ -507,6 +528,7 @@ export class MatchController {
       options.strategies,
       new Set(snapshot.humanSeats),
       structuredClone(snapshot.lightingState),
+      options.autoCompleteFastFinish ?? true,
     );
   }
 
@@ -721,15 +743,47 @@ export class MatchController {
       throw new Error('A trick can only be settled after all four cards are played');
     }
 
+    this.fastFinishInProgress = false;
     const trickState = buildSettledTrickState(state);
     if (state.playedCards.length === 52) {
       await this.finishDeal(trickState);
     } else {
       this.currentState = trickState;
-      if (this.currentState.fastFinishEnabled && detectFastFinish(trickState)) {
+      if (
+        this.autoCompleteFastFinish &&
+        this.currentState.fastFinishEnabled &&
+        detectFastFinish(trickState)
+      ) {
         await this.completeFastFinish();
       }
     }
+    return this.state;
+  }
+
+  /**
+   * 快速收尾窗口内按固定牌序打出一张牌。
+   *
+   * Web 牌桌用它逐张展示剩余出牌：每次只推进一张，第四张后由调用方停留展示
+   * 再调用 `settleCurrentTrick()`。这样快速收尾不会跳过出牌过程。
+   */
+  async advanceFastFinishCard(): Promise<MatchGameState> {
+    const state = this.currentState;
+    if (state.phase !== 'PLAYING' || state.currentTrick.length >= 4) return this.state;
+    if (state.currentTrick.length === 0) {
+      if (!state.fastFinishEnabled || !detectFastFinish(state)) return this.state;
+      this.fastFinishInProgress = true;
+    } else if (!this.fastFinishInProgress) {
+      return this.state;
+    }
+
+    const seat = state.turnSeat;
+    const legalCards = getLegalCards(
+      state.hands[seat],
+      state.currentTrick,
+      state.litCards.map(({ card }) => card),
+      state.firstLedSuitStatus,
+    );
+    this.currentState = applySimulatedPlay(state, seat, chooseFastFinishCard(legalCards));
     return this.state;
   }
 
@@ -743,6 +797,7 @@ export class MatchController {
     if (this.currentState.phase !== 'PLAYING') return this.state;
     if (!this.currentState.fastFinishEnabled) return this.state;
     if (!detectFastFinish(this.currentState)) return this.state;
+    this.fastFinishInProgress = false;
     const completed = simulateRemainingPlay(this.currentState);
     await this.finishDeal(completed);
     return this.state;
@@ -759,6 +814,7 @@ export class MatchController {
     if (state.phase !== 'DEAL_END' || !pending) {
       throw new Error('Next deal can only be started after a deal has ended');
     }
+    this.fastFinishInProgress = false;
     const { state: nextState, lightingState } = await MatchController.createDealState({
       mode: state.mode,
       dealLimit: state.dealLimit,
