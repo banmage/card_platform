@@ -267,6 +267,60 @@ describe('V1.5 task planner', () => {
     expect(decision.reason).toContain('缺门垫猪');
   });
 
+  it('sells the pig when partner leads the lowest heart into our void', () => {
+    /*
+     * Regression from `gongzhu-round-2-deal-2.json` T7. South leads ♥3 (the
+     * smallest remaining heart) into North's heart void. West is still to act
+     * and holds four of the five unseen hearts (North is void, East discarded
+     * ♠4). The old core treated South as the final winner because it only
+     * looked at the partial trick, so it scored ♠Q as "our side captures the
+     * pig" and discarded ♠J (the sheep) instead. The projected winner must be
+     * West, making ♠Q the clear dump.
+     */
+    const hand = [C('♦', 11), C('♣', 2), C('♦', 14), C('♣', 8), C('♠', 2), C('♠', 3), PIG];
+    const completed: readonly TrickPlay[] = [
+      { seat: 'E', card: C('♠', 9) }, { seat: 'N', card: C('♠', 10) },
+      { seat: 'W', card: C('♠', 8) }, { seat: 'S', card: C('♠', 13) },
+      { seat: 'S', card: C('♠', 6) }, { seat: 'E', card: C('♠', 7) },
+      { seat: 'N', card: C('♠', 5) }, { seat: 'W', card: C('♠', 11) },
+      { seat: 'W', card: C('♥', 2) }, { seat: 'S', card: C('♥', 6) },
+      { seat: 'E', card: C('♥', 4) }, { seat: 'N', card: C('♥', 7) },
+      { seat: 'N', card: C('♥', 13) }, { seat: 'W', card: C('♥', 12) },
+      { seat: 'S', card: C('♥', 10) }, { seat: 'E', card: C('♥', 14) },
+      { seat: 'E', card: C('♣', 12) }, { seat: 'N', card: C('♣', 14) },
+      { seat: 'W', card: C('♣', 6) }, { seat: 'S', card: C('♣', 7) },
+      { seat: 'N', card: C('♣', 9) }, { seat: 'W', card: C('♣', 4) },
+      { seat: 'S', card: C('♣', 10) }, { seat: 'E', card: C('♣', 5) },
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand,
+      legalCards: hand,
+      currentTrick: [
+        { seat: 'S', card: C('♥', 3) },
+        { seat: 'E', card: C('♠', 4) },
+      ],
+      playedCards: completed,
+      capturedCards: {
+        N: [C('♥', 2), C('♥', 6), C('♥', 4), C('♥', 7),
+          C('♣', 12), C('♣', 14), C('♣', 6), C('♣', 7)],
+        S: [C('♠', 9), C('♠', 10), C('♠', 8), C('♠', 13),
+          C('♣', 9), C('♣', 4), C('♣', 10), C('♣', 5)],
+        E: [C('♥', 13), C('♥', 12), C('♥', 10), C('♥', 14)],
+        W: [C('♠', 6), C('♠', 7), C('♠', 5), C('♠', 11)],
+      },
+      trickNumber: 7,
+      handCounts: { S: 6, E: 6, N: 7, W: 7 },
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'NOT_LED', '♣': 'LED' },
+      roundNumber: 2,
+      dealNumber: 2,
+      teamScores: { A: -20, B: -210 },
+      leaderSeat: 'S',
+    }));
+    expect(decision.card).toBe(PIG);
+    expect(decision.reason).toContain('把猪垫给敌方');
+  });
+
   it('switches to breaking a slam after the opponent has completed full-red', () => {
     const plan = buildTaskPlan(context({
       seat: 'W',

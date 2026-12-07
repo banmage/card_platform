@@ -12,6 +12,7 @@ import {
 } from '@card-platform/pig-domain';
 import { createStrategySession } from '../src/strategySession';
 import { choosePlayV15 } from '../src/v15/play';
+import { projectTrickWinner } from '../src/v15/evaluate';
 
 const C = encodeCard;
 
@@ -46,6 +47,34 @@ function context(overrides: Partial<PlayDecisionContext> & {
 }
 
 describe('V1.5-lite play core', () => {
+  it('projects the pending opponent as winner when partner leads a low card', () => {
+    /*
+     * Third seat of four. Partner South leads ♥3, East discards ♠4 (void), we
+     * have no hearts, and West is still to act. The partial-trick winner is
+     * South, but West owns the remaining hearts and will almost certainly beat
+     * ♥3. The projection must not freeze the temporary leader as final.
+     */
+    const ctx = context({
+      seat: 'N',
+      hand: [C('♦', 11), C('♣', 2), C('♦', 14), C('♣', 8), C('♠', 2), C('♠', 3), PIG],
+      legalCards: [C('♦', 11), C('♣', 2), C('♦', 14), C('♣', 8), C('♠', 2), C('♠', 3), PIG],
+      currentTrick: [
+        { seat: 'S', card: C('♥', 3) },
+        { seat: 'E', card: C('♠', 4) },
+      ],
+      trickNumber: 7,
+      handCounts: { S: 6, E: 6, N: 7, W: 7 },
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'NOT_LED', '♣': 'LED' },
+    });
+    const projection = projectTrickWinner(
+      ctx,
+      [...ctx.currentTrick, { seat: 'N', card: PIG }],
+      new Set(ctx.currentTrick.map((play) => play.card)),
+    );
+    expect(projection.winner).toBe('W');
+    expect(projection.probability).toBeGreaterThan(0.9);
+  });
+
   it('returns the only legal card without ranking', () => {
     const hand = [C('♠', 4)];
     const decision = choosePlayV15(context({ seat: 'S', hand, legalCards: hand }));

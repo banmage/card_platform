@@ -184,6 +184,24 @@ describe('V1.5-lite lighting golden vectors', () => {
     expect(decision.reasons.join('\n')).toContain('先清短套再卖猪');
   });
 
+  it('lights a five-spade pig with two controlled short side suits as A', () => {
+    /*
+     * Deal 2 shape: ♠QT532, ♥K7, ♦AJ, ♣A982. Five spades cannot use the
+     * six-spade S template, and four low side exits miss the classic A
+     * template. Two two-card side suits with A/K controls give a concrete
+     * clear-then-sell route, so this must still light in an even window.
+     */
+    const hand = cards([
+      ['♠', 12], ['♠', 10], ['♠', 5], ['♠', 3], ['♠', 2],
+      ['♥', 13], ['♥', 7],
+      ['♦', 14], ['♦', 11],
+      ['♣', 14], ['♣', 9], ['♣', 8], ['♣', 2],
+    ]);
+    const decision = chooseLightingV15(hand, ctx({ A: -20, B: -210 }, 'N', 2));
+    expect(decision.cards).toEqual([PIG]);
+    expect(decision.reasons.join('\n')).toContain('两门旁门≤2张且均含A/K控制');
+  });
+
   it('vetoes a non-single pig when own side is in danger', () => {
     const hand = [
       PIG,

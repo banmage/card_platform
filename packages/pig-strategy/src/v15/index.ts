@@ -4,8 +4,10 @@ export {
   isTeammate,
   knownPlayedSet,
   knownTrickWinner,
+  projectTrickWinner,
   trickRawValue,
   trickTeamValue,
+  type TrickWinnerProjection,
 } from './evaluate';
 export {
   deriveAbSeed,

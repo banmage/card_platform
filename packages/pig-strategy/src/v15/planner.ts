@@ -20,6 +20,7 @@ import {
   isTeammate,
   knownPlayedSet,
   knownTrickWinner,
+  projectTrickWinner,
   projectedSeatScore,
   shownSuitCount,
   shownVoidIn,
@@ -202,7 +203,14 @@ function buildFacts(
   const candidateTrick: readonly TrickPlay[] = leading
     ? [{ seat, card }]
     : [...context.currentTrick, { seat, card }];
-  const winner = leading ? null : knownTrickWinner(candidateTrick);
+  /*
+   * Do not treat the current partial-trick leader as the final winner. Use the
+   * public-information projection so a partner temporarily winning with a low
+   * card is not assumed to keep the trick when an opponent still has to act.
+   */
+  const winner = leading
+    ? null
+    : projectTrickWinner(context, candidateTrick, knownPlayed).winner;
   const existingWinner = leading ? null : knownTrickWinner(context.currentTrick);
   const raw = trickRawValue(candidateTrick, lit, context.redDoubled);
   const leadSuit = leading ? null : cardSuit(context.currentTrick[0].card);

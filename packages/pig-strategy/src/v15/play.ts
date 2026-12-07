@@ -25,6 +25,7 @@ import {
   isTeammate,
   knownPlayedSet,
   knownTrickWinner,
+  projectTrickWinner,
   suitLength,
   trickRawValue,
   trickTeamValue,
@@ -330,7 +331,12 @@ function scoreFollow(
     redDoubled,
   );
   const candidateTrick: readonly TrickPlay[] = [...currentTrick, { seat, card }];
-  const winner = knownTrickWinner(candidateTrick);
+  /*
+   * The current partial-trick leader is only the final winner when this is the
+   * last play. Otherwise a pending opponent may still beat it; use the public
+   * projection so the immediate value reflects the likely winner.
+   */
+  const winner = projectTrickWinner(context, candidateTrick, knownPlayed).winner;
   const immediate = trickTeamValue(
     candidateTrick,
     winner,
@@ -343,6 +349,7 @@ function scoreFollow(
   const partnerWinning = existingWinner !== seat && isTeammate(seat, existingWinner);
   const opponentWinning = !isTeammate(seat, existingWinner);
   const weWin = isTeammate(seat, winner);
+  const projectedOpponentWins = !isTeammate(seat, winner);
   const takesPartnerLead = partnerWinning && weWin && winner !== existingWinner;
   const followingSuit = cardSuit(card) === leadSuit;
   const ownsLeadSuit = hand.some((candidate) => cardSuit(candidate) === leadSuit);
@@ -400,7 +407,7 @@ function scoreFollow(
     reasons.push('P-55 持羊且对手当前赢墩：用非羊牌夺回，避免羊被擒');
   }
 
-  if (!weWin && opponentWinning) {
+  if (!weWin && projectedOpponentWins) {
     if (card === SHEEP) {
       score += PLAY_SCORE.DISCARD_SHEEP_TO_OPPONENT;
       reasons.push('P-26 不把羊垫给对手');
@@ -540,11 +547,20 @@ function applyLookahead(
   if (scale === 0) return [...candidates];
 
   const leading = context.currentTrick.length === 0;
-  const existingWinner = leading ? null : knownTrickWinner(context.currentTrick);
+  const knownPlayed = knownPlayedSet(context.playedCards ?? [], context.capturedCards);
+  /*
+   * Use the projected final winner of the *current* trick as well. A partner
+   * temporarily leading with a low card is not "winning" if a pending
+   * opponent is likely to beat it; protecting that phantom lead would suppress
+   * a good take-over.
+   */
+  const projectedExisting = leading
+    ? null
+    : projectTrickWinner(context, context.currentTrick, knownPlayed).winner;
   const partnerWinning =
-    existingWinner !== null &&
-    existingWinner !== context.seat &&
-    isTeammate(context.seat, existingWinner);
+    projectedExisting !== null &&
+    projectedExisting !== context.seat &&
+    isTeammate(context.seat, projectedExisting);
   const sheepInTrick = context.currentTrick.some((play) => play.card === SHEEP);
 
   return candidates.map((candidate) => {
@@ -556,9 +572,9 @@ function applyLookahead(
         ...context.currentTrick,
         { seat: context.seat, card: candidate.card },
       ];
-      const candidateWinner = knownTrickWinner(candidateTrick);
+      const candidateWinner = projectTrickWinner(context, candidateTrick, knownPlayed).winner;
       const overtakesPartner =
-        candidateWinner !== existingWinner &&
+        candidateWinner !== projectedExisting &&
         isTeammate(context.seat, candidateWinner);
       /*
        * A two-trick rollout loves the immediate sheep capture, but when

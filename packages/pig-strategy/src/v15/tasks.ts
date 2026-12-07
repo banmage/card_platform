@@ -16,7 +16,12 @@ import {
   type Team,
   type TrickPlay,
 } from '@card-platform/pig-domain';
-import { isTeammate, knownTrickWinner, suitLength } from './evaluate';
+import {
+  isTeammate,
+  knownPlayedSet,
+  projectTrickWinner,
+  suitLength,
+} from './evaluate';
 import { evaluateLightingPosture, type PostureKind } from './posture';
 
 /**
@@ -702,7 +707,13 @@ export function buildTaskPlan(context: PlayDecisionContext): TaskPlan {
 
   const opponentLitPig = opponents.find((opponent) => lightsBySeat[opponent].includes(PIG));
   const pigInTrick = context.currentTrick.some(({ card }) => card === PIG);
-  const pigWinner = pigInTrick ? knownTrickWinner(context.currentTrick) : null;
+  const pigWinner = pigInTrick
+    ? projectTrickWinner(
+      context,
+      context.currentTrick,
+      knownPlayedSet(context.playedCards ?? [], context.capturedCards),
+    ).winner
+    : null;
   if (pigOwner === null && (opponentLitPig !== undefined || pigInTrick)) {
     const target = opponentLitPig ??
       (pigWinner !== null && opponents.includes(pigWinner) ? pigWinner : opponents[0]);

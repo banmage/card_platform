@@ -268,6 +268,41 @@ function gradePig(
   ) {
     return { grade: 'S', reasons: ['黑桃≥6长套弱手', `控制${controls}、中间张${middle}`, '有旁门上手与保护张'] };
   }
+
+  /*
+   * Five-spade pig with two controlled two-card side suits.
+   *
+   * This is the deal-2 shape: ♠QT532 + ♥K7 + ♦AJ + ♣A982. The hand cannot use
+   * the six-spade S template, and its low protected-exit count misses the
+   * classic A template, yet it has a concrete sell route: cash the side
+   * controls, empty the two short suits to create voids, then ditch the pig.
+   * Grading it A lets a structural route light in an even score window while
+   * still leaving ordinary B-grade pigs behind the favorable-window gate.
+   */
+  const controlledShortSideSuits = (['♥', '♦', '♣'] as const).filter((suit) => {
+    const suitCards = hand.filter((card) => cardSuit(card) === suit);
+    return suitCards.length > 0 &&
+      suitCards.length <= 2 &&
+      suitCards.some((card) => cardRank(card) >= 13);
+  });
+  if (
+    s.spades >= 5 &&
+    controls <= 2 &&
+    handControls <= 3 &&
+    controlledShortSideSuits.length >= 2 &&
+    lowSideDitchCards >= 2 &&
+    sideControl &&
+    !s.singleSpade
+  ) {
+    return {
+      grade: 'A',
+      reasons: [
+        '黑桃≥5，两门旁门≤2张且均含A/K控制',
+        `旁门低张${lowSideDitchCards}张可垫，清门后卖猪`,
+      ],
+    };
+  }
+
   if (
     s.spades >= 5 &&
     controls <= 2 &&

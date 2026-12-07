@@ -213,6 +213,166 @@ export function observedPlays(context: PlayDecisionContext): readonly TrickPlay[
   return result;
 }
 
+export interface TrickWinnerProjection {
+  readonly winner: Seat;
+  readonly probability: number;
+  readonly probabilities: Readonly<Record<Seat, number>>;
+}
+
+function combinations(n: number, k: number): number {
+  if (k < 0 || k > n) return 0;
+  const m = Math.min(k, n - k);
+  let result = 1;
+  for (let index = 1; index <= m; index += 1) {
+    result = (result * (n - m + index)) / index;
+  }
+  return result;
+}
+
+/**
+ * Project the final winner of the current trick when seats are still to act.
+ *
+ * The old core fed `knownTrickWinner` a partial trick and treated the current
+ * leader as the final winner. That is only correct for the last player of a
+ * trick. With one or more seats still to act we must judge the *risk* that a
+ * pending opponent beats the current winning card.
+ *
+ * The estimate uses public information only:
+ * - cards already in the trick, played cards, captures and our own hand;
+ * - publicly shown voids in the lead suit;
+ * - remaining hand sizes from `handCounts`;
+ * - owners of revealed (lit) cards when that card is a beating card.
+ *
+ * For each pending seat we estimate the probability that its hand contains at
+ * least one unseen lead-suit card above the current winning rank, using the
+ * hypergeometric share of the beating cards among the unknown hand slots. The
+ * seat with the largest final-win probability becomes the projection. This is
+ * deliberately a projection, not a hidden-hand assumption: it only shifts the
+ * score when the public evidence says the current winner is unlikely to hold.
+ */
+export function projectTrickWinner(
+  context: PlayDecisionContext,
+  candidateTrick: readonly TrickPlay[],
+  knownPlayed: ReadonlySet<CardCode>,
+): TrickWinnerProjection {
+  const probabilities = Object.fromEntries(
+    SEATS.map((seat) => [seat, 0]),
+  ) as Record<Seat, number>;
+
+  if (candidateTrick.length === 0) {
+    throw new Error('Cannot project the winner of an empty trick');
+  }
+  const currentWinner = knownTrickWinner(candidateTrick);
+  if (candidateTrick.length >= 4) {
+    probabilities[currentWinner] = 1;
+    return { winner: currentWinner, probability: 1, probabilities };
+  }
+
+  const leadSuit = cardSuit(candidateTrick[0].card);
+  const winRank = Math.max(
+    ...candidateTrick
+      .filter((play) => cardSuit(play.card) === leadSuit)
+      .map((play) => cardRank(play.card)),
+  );
+  const seen = new Set(knownPlayed);
+  for (const play of candidateTrick) seen.add(play.card);
+  const beating = unseenSuitCards(leadSuit, context.hand, seen)
+    .filter((card) => cardRank(card) > winRank);
+
+  const lastSeat = candidateTrick[candidateTrick.length - 1].seat;
+  const lastIndex = SEATS.indexOf(lastSeat);
+  const pending = Array.from(
+    { length: 4 - candidateTrick.length },
+    (_, offset) => SEATS[(lastIndex + 1 + offset) % SEATS.length] as Seat,
+  );
+  if (pending.length === 0) {
+    probabilities[currentWinner] = 1;
+    return { winner: currentWinner, probability: 1, probabilities };
+  }
+
+  const counts = {} as Record<Seat, number>;
+  const observed = observedPlays(context);
+  for (const seat of SEATS) {
+    if (seat === context.seat) {
+      counts[seat] = context.hand.length;
+      continue;
+    }
+    const configured = context.handCounts?.[seat];
+    counts[seat] = configured ?? Math.max(
+      0,
+      13 - observed.filter((play) => play.seat === seat).length,
+    );
+  }
+
+  /*
+   * A beating card with a public owner is a hard fact: it can only help that
+   * owner. Remove it from the anonymous pool so it does not inflate every
+   * pending seat's probability.
+   */
+  const revealedOwner = new Map<CardCode, Seat>(
+    (context.revealedLights ?? []).map((light) => [light.card, light.seat]),
+  );
+  const hiddenBeating: CardCode[] = [];
+  const guaranteed: Seat[] = [];
+  for (const card of beating) {
+    const owner = revealedOwner.get(card);
+    if (owner === undefined) {
+      hiddenBeating.push(card);
+      continue;
+    }
+    if (pending.includes(owner) && !shownVoidIn(context, owner, leadSuit)) {
+      guaranteed.push(owner);
+    }
+  }
+
+  const nonVoid = SEATS.filter(
+    (seat) => seat !== context.seat &&
+      !shownVoidIn(context, seat, leadSuit) &&
+      counts[seat] > 0,
+  );
+  const totalSlots = nonVoid.reduce((sum, seat) => sum + counts[seat], 0);
+  const beatingCount = hiddenBeating.length;
+
+  let noBeat = 1;
+  const beat = new Map<Seat, number>();
+  for (const seat of pending) {
+    let probability = 0;
+    if (guaranteed.includes(seat)) {
+      probability = 1;
+    } else if (
+      !shownVoidIn(context, seat, leadSuit) &&
+      counts[seat] > 0 &&
+      beatingCount > 0 &&
+      totalSlots > 0
+    ) {
+      const denominator = combinations(totalSlots, beatingCount);
+      const numerator = combinations(totalSlots - counts[seat], beatingCount);
+      probability = denominator > 0 ? 1 - numerator / denominator : 0;
+      probability = Math.max(0, Math.min(1, probability));
+    }
+    beat.set(seat, probability);
+    noBeat *= 1 - probability;
+  }
+
+  probabilities[currentWinner] = noBeat;
+  const beatTotal = [...beat.values()].reduce((sum, value) => sum + value, 0);
+  if (beatTotal > 0) {
+    for (const [seat, probability] of beat) {
+      probabilities[seat] = (1 - noBeat) * (probability / beatTotal);
+    }
+  }
+
+  const winner = SEATS.reduce(
+    (best, seat) => (probabilities[seat] > probabilities[best] ? seat : best),
+    currentWinner,
+  );
+  return {
+    winner,
+    probability: probabilities[winner],
+    probabilities,
+  };
+}
+
 /** Suit cards that are neither in `hand` nor publicly accounted for. */
 export function unseenSuitCards(
   suit: Suit,
