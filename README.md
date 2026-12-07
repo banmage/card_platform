@@ -65,5 +65,6 @@ npm run test:e2e:web  # Playwright 牌桌验收
 - [第一阶段项目开发计划](./docs/第一阶段项目开发计划.md)
 - [第一阶段综合技术设计文档](./docs/第一阶段综合技术设计文档.md)
 - [第一阶段联网座位规则扩展](./docs/第一阶段联网座位规则扩展.md)
+- [决策任务规划器 V1.5-lite](./docs/决策任务规划器_V1.5-lite.md)
 - [ADR-0001：第一阶段范围与阶段基线](./docs/adr/ADR-0001-phase-one-scope.md)
 - [ADR-0002：第一阶段策略执行模型](./docs/adr/ADR-0002-phase-one-strategy-execution.md)

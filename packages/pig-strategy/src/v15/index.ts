@@ -24,6 +24,21 @@ export {
   type PlayTrace,
 } from './play';
 export { evaluateLightingPosture } from './posture';
+export {
+  evaluateCardWithTaskPlan,
+  TASK_SCORE,
+  type TaskCardEvaluation,
+} from './planner';
+export {
+  buildTaskPlan,
+  formatTaskPlan,
+  TASK_PRIORITY,
+  TASK_RELEVANCE_THRESHOLD,
+  type PlanTask,
+  type TaskKind,
+  type TaskPlan,
+  type TaskStatus,
+} from './tasks';
 export { createV15CoreSession, V15_CORE_VERSION } from './session';
 export {
   collectSignalLogsV15,

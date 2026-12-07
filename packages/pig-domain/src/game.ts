@@ -680,6 +680,7 @@ export class MatchController {
       ) as Record<Seat, number>,
       leaderSeat: state.leaderSeat,
       lightingStatus: state.lightingStatus,
+      revealedLights: state.litCards,
     };
   }
 

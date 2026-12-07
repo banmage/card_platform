@@ -397,6 +397,7 @@ export class MatchRuntime {
       handCounts: state.handCounts,
       leaderSeat: state.leaderSeat,
       lightingStatus: state.lightingStatus,
+      revealedLights: state.litCards,
     };
   }
 

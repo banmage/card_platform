@@ -1,6 +1,6 @@
 import type { CardCode, Seat } from './cards';
 import type { FirstLedStatus, TrickPlay } from './legality';
-import type { PublicLightingStatus } from './lighting';
+import type { PublicLightingStatus, RevealedLight } from './lighting';
 import type { TeamValues } from './scoring';
 
 /**
@@ -53,6 +53,12 @@ export interface PlayDecisionContext {
   readonly handCounts?: Readonly<Record<Seat, number>>;
   readonly leaderSeat?: Seat;
   readonly lightingStatus?: readonly PublicLightingStatus[];
+  /**
+   * Public revealed lights with their owner. `litCards` alone says which cards
+   * are lit but not which seat lit them; task planning needs the owner to tell
+   * "partner lit the sheep" from "opponent lit the sheep".
+   */
+  readonly revealedLights?: readonly RevealedLight[];
 }
 
 export interface StrategyHint {

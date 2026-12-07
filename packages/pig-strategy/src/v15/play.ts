@@ -29,7 +29,9 @@ import {
   trickTeamValue,
 } from './evaluate';
 import { evaluateLightingPosture, type LightingPosture } from './posture';
+import { evaluateCardWithTaskPlan } from './planner';
 import { collectSignalLogsV15, type SignalLogEntry } from './signals';
+import { buildTaskPlan, formatTaskPlan } from './tasks';
 
 export interface PlayTrace {
   readonly decision: PlayDecision;
@@ -475,13 +477,19 @@ export function choosePlayV15WithTrace(context: PlayDecisionContext): PlayTrace 
   );
   const knownPlayed = knownPlayedSet(context.playedCards ?? [], context.capturedCards);
   const leading = context.currentTrick.length === 0;
+  const taskPlan = buildTaskPlan(context);
 
   const candidates = context.legalCards.map((card): Candidate => {
     const reasons: string[] = [];
-    const score = leading
+    const baseScore = leading
       ? scoreLead(card, context, posture, knownPlayed, reasons)
       : scoreFollow(card, context, posture, knownPlayed, reasons);
-    return { card, score, reasons };
+    const taskEvaluation = evaluateCardWithTaskPlan(context, card, taskPlan, leading);
+    return {
+      card,
+      score: baseScore + taskEvaluation.score,
+      reasons: [...reasons, ...taskEvaluation.reasons],
+    };
   });
 
   candidates.sort((left, right) => right.score - left.score || left.card - right.card);
@@ -491,6 +499,7 @@ export function choosePlayV15WithTrace(context: PlayDecisionContext): PlayTrace 
   const reasons = dedupeReasons(selected.reasons);
   const baseReason = [
     `V1.5-lite 出牌：姿态=${posture.kind}，${leading ? '领出' : '跟牌'}，选择${cardLabel(selected.card)}`,
+    `任务计划：${formatTaskPlan(taskPlan)}`,
     ...(reasons.length > 0 ? reasons : ['P-51 常规：保留控制与安全脱手张']),
     `参数版本：${PLAY_PARAMETER_VERSION}`,
   ].join('；');

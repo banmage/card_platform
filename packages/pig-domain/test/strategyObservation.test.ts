@@ -112,6 +112,7 @@ describe('strategy public observation', () => {
     expect(context.handCounts).toEqual(before.handCounts);
     expect(context.lightingStatus).toEqual(before.lightingStatus);
     expect(context.litCards).toEqual(before.litCards.map(({ card }) => card));
+    expect(context.revealedLights).toEqual(before.litCards);
 
     expect('hands' in context).toBe(false);
     expect('originalHands' in context).toBe(false);
