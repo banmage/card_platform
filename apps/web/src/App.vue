@@ -821,7 +821,7 @@ watch(singleLegalCardKey, () => {
           :disabled="!lastCompletedDeal"
           @click="detailsVisible = true"
         >
-          查看前副
+          打牌详情
         </button>
         <button class="primary-button" type="button" :disabled="gameBusy" @click="startMatch">
           {{ gameBusy ? '准备中' : '新建对局' }}

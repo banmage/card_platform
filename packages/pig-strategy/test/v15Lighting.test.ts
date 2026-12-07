@@ -158,6 +158,32 @@ describe('V1.5-lite lighting golden vectors', () => {
     expect(decision.cards).toEqual([PIG]);
   });
 
+  it('lights a long-spade pig with two controlled short minors as S', () => {
+    /*
+     * Deal-4 shape: six spades including the pig, plus ♣AK and ♦A8 in two-card
+     * suits. The side controls are tempo for emptying the short suits, not
+     * liabilities, so an even score window must still allow the light.
+     */
+    const hand = [
+      PIG,
+      C('♠', 13),
+      C('♠', 9),
+      C('♠', 8),
+      C('♠', 6),
+      C('♠', 3),
+      C('♣', 14),
+      C('♣', 13),
+      C('♦', 14),
+      C('♦', 8),
+      C('♥', 12),
+      C('♥', 10),
+      C('♥', 2),
+    ];
+    const decision = chooseLightingV15(hand, ctx({ A: -320, B: -410 }, 'N', 4));
+    expect(decision.cards).toEqual([PIG]);
+    expect(decision.reasons.join('\n')).toContain('先清短套再卖猪');
+  });
+
   it('vetoes a non-single pig when own side is in danger', () => {
     const hand = [
       PIG,

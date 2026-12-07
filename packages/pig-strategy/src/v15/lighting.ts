@@ -219,6 +219,45 @@ function gradePig(
   const sideControl = hasSideControl(hand, '♠');
   const sideShort = hasSideShortSuitExcluding(s, '♠');
 
+  /*
+   * Long-spade workbench with two short, controlled minor suits.
+   *
+   * This is the deal-4 shape: six spades including the pig, plus ♣AK and ♦A in
+   * two-card suits and enough low side cards to ditch. The simple long-suit
+   * template above requires five low protected exits, which incorrectly vetoes
+   * this hand. Here the side controls are not exits but tempo: cash them,
+   * empty the two-card suits, then use the resulting voids to shed the pig (or
+   * ♥Q) when partner leads those suits back. We therefore grade the light S
+   * even in an even score window, because the route is structural rather than
+   * a speculative "trap" bet.
+   */
+  const controlledShortMinors = (['♣', '♦'] as const).filter((suit) => {
+    const suitCards = hand.filter((card) => cardSuit(card) === suit);
+    return suitCards.length > 0 &&
+      suitCards.length <= 2 &&
+      suitCards.some((card) => cardRank(card) >= 13);
+  });
+  const lowSideDitchCards = hand.filter(
+    (card) => cardSuit(card) !== '♠' && cardRank(card) <= 10,
+  ).length;
+  if (
+    s.spades >= 6 &&
+    controls <= 2 &&
+    controlledShortMinors.length >= 2 &&
+    lowSideDitchCards >= 2 &&
+    sideControl &&
+    !s.singleSpade
+  ) {
+    return {
+      grade: 'S',
+      reasons: [
+        '黑桃≥6长套护猪',
+        `两门短套含A/K控制（${controlledShortMinors.join('、')}）`,
+        `旁门低张${lowSideDitchCards}张可垫，先清短套再卖猪`,
+      ],
+    };
+  }
+
   if (
     s.spades >= 6 &&
     controls <= 1 &&

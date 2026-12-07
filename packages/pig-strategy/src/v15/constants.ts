@@ -80,6 +80,8 @@ export const PLAY_SCORE = {
   PROTECT_SHEEP_WIN: 50,
   FIRST_HEART_COVER: 120,
   ENDGAME_SHED: 10,
+  /** Do not throw away a live diamond control under a trick already lost. */
+  SHEEP_CONTROL_WASTE: -80,
 } as const;
 
 export const PLAY_PARAMETER_VERSION = 'V1.5.1-lite';

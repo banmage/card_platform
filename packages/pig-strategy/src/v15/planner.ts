@@ -21,10 +21,13 @@ import {
   knownPlayedSet,
   knownTrickWinner,
   projectedSeatScore,
+  shownSuitCount,
+  shownVoidIn,
   suitLength,
   trickRawValue,
+  unseenSuitCards,
 } from './evaluate';
-import type { PlanTask, TaskPlan } from './tasks';
+import { clearPigExitStatus, type PlanTask, type TaskPlan } from './tasks';
 
 /**
  * Turns a ranked task plan into small card-level biases. The existing
@@ -57,6 +60,13 @@ export const TASK_SCORE = {
   HELP_OVERTAKE_HEART: -170,
   HELP_FEED_HEART: 150,
   HELP_LEAD_HEART: 45,
+  /**
+   * The partner is collecting all hearts and already winning the trick: hand
+   * over the highest heart in hand immediately instead of keeping it as a
+   * "safe" middle card. Leaving a Q/K behind can strand it and stall the full
+   * red (or let an opponent take it later).
+   */
+  HELP_FEED_HIGH_HEART: 120,
   HELP_WIN_KEY: 160,
   HELP_OVERTAKE_KEY: -170,
   HELP_FEED_KEY: 150,
@@ -71,9 +81,43 @@ export const TASK_SCORE = {
   SELL_CONTINUITY: 55,
   SECURE_SHEEP: 170,
 
+  /**
+   * Clear-short-suit pig exit. The route is: cash the control in the shortest
+   * minor, empty that suit, repeat on the other minor, then discard the pig
+   * onto an opponent's winning trick when partner leads a void suit back.
+   */
+  CLEAR_CONTROL_LEAD: 300,
+  CLEAR_CONTROL_LEAD_SHORTER_STEP: 40,
+  CLEAR_SHORT_EXIT: 190,
+  CLEAR_FOLLOW_CONTROL_WIN: 180,
+  CLEAR_DUMP_PIG_OPPONENT: 270,
+  CLEAR_DUMP_HEART_OPPONENT: 220,
+  CLEAR_PROTECT_PARTNER: -240,
+
+  /**
+   * Lead a partner's shown void so the partner can shed its lit pig/♥A.
+   * The short step is deliberately large: when the suit is led, only the
+   * lowest card maximises the chance an opponent wins the trick and takes the
+   * shed negative card. A small step would let the generic "middle card first"
+   * and opening-lead biases keep the high card, which can hand the pig back to
+   * our side if the leader wins its own trick.
+   */
+  PARTNER_VOID_SELL_LEAD: 230,
+  PARTNER_VOID_SELL_SHORT_STEP: 125,
+
   HELP_PARTNER_SELL: 190,
   HELP_PARTNER_CAPTURE: -210,
   HELP_PARTNER_OVERTAKE: -150,
+  /** Lead a boss card that lets the lit-sheep holder discard the sheep. */
+  SHEEP_ROUTE_LEAD: 240,
+  /** Win the current trick to unlock the next-hand sheep shed route. */
+  SHEEP_ROUTE_OVERTAKE: 250,
+  /** Leading a non-boss diamond while partner's lit sheep is unclaimed. */
+  SHEEP_UNSAFE_DIAMOND_LEAD: -120,
+  /** Our side captures the lit sheep; keep it away from the opponents. */
+  SHEEP_SELF_CAPTURE: 130,
+  /** Extra value when the transformer holder captures the sheep. */
+  SHEEP_TRANSFORMER_BONUS: 90,
 
   PUSH_PIG_SUCCESS: 190,
   PUSH_PIG_FAIL: -210,
@@ -234,13 +278,76 @@ function partnerLitSheep(plan: TaskPlan): boolean {
   return plan.lightsBySeat[plan.partner].includes(SHEEP) && plan.sheepOwner === null;
 }
 
+type SheepShedRoute = {
+  readonly card: CardCode;
+  readonly confidence: 'guaranteed' | 'likely';
+};
+
+function sheepShedStatusForLead(
+  context: PlayDecisionContext,
+  plan: TaskPlan,
+  lead: CardCode,
+  hand: readonly CardCode[],
+  known: ReadonlySet<CardCode>,
+): 'guaranteed' | 'likely' | null {
+  if (!partnerLitSheep(plan)) return null;
+  if (!isHighestRemaining(lead, hand, known)) return null;
+  const suit = cardSuit(lead);
+  if (suit === '♦') {
+    // Partner must follow diamonds because it still holds the sheep.
+    return 'guaranteed';
+  }
+  const unseen = unseenSuitCards(suit, hand, known);
+  if (unseen.length === 0) return 'guaranteed';
+  // Partner has already shown three cards in the suit and only one unseen
+  // card remains: treat the shed route as the public-information favourite.
+  if (shownSuitCount(context, plan.partner, suit) >= 3 && unseen.length <= 1) {
+    return 'likely';
+  }
+  return null;
+}
+
+/**
+ * Finds a concrete next-hand route that lets the partner shed its unclaimed
+ * lit sheep. Two shapes are recognised:
+ *
+ * 1. We hold the boss card of the sheep suit, so partner is forced to follow
+ *    with the sheep and we win the trick.
+ * 2. We hold the boss card of another suit and partner has shown enough
+ *    cards there to be void (or provably void from public accounting), so
+ *    partner can discard the sheep onto our winning trick.
+ */
+function findSheepShedRoute(
+  context: PlayDecisionContext,
+  plan: TaskPlan,
+  candidate: CardCode,
+  facts: CandidateFacts,
+): SheepShedRoute | null {
+  if (!partnerLitSheep(plan)) return null;
+  if (facts.candidateTrick.some((play) => play.card === SHEEP)) return null;
+
+  const handAfter = context.hand.filter((card) => card !== candidate);
+  const knownAfter = knownPlayedSet(context.playedCards ?? [], context.capturedCards);
+  for (const play of facts.candidateTrick) knownAfter.add(play.card);
+
+  for (const lead of handAfter) {
+    const confidence = sheepShedStatusForLead(context, plan, lead, handAfter, knownAfter);
+    if (confidence !== null) return { card: lead, confidence };
+  }
+  return null;
+}
+
+function transformerHolderIsSelf(context: PlayDecisionContext, plan: TaskPlan): boolean {
+  return plan.transformerOwner !== null && isTeammate(plan.transformerOwner, context.seat);
+}
+
 function taskBias(
   task: PlanTask,
   context: PlayDecisionContext,
   plan: TaskPlan,
   card: CardCode,
   facts: CandidateFacts,
-): { score: number; reason: string | null } {
+): { score: number; reason: string | null; critical?: boolean } {
   const seat = context.seat;
   const partner = plan.partner;
   const cardIsHeart = cardSuit(card) === '♥';
@@ -250,6 +357,9 @@ function taskBias(
   const keyInTrick = facts.trickHasPig || facts.trickHasSheep || facts.trickHasTransformer;
   const heartCollecting = plan.tasks.some(
     (active) => active.kind === 'OWN_FULL_RED' || active.kind === 'OWN_SLAM',
+  );
+  const partnerCollectingHearts = plan.tasks.some(
+    (active) => active.kind === 'HELP_PARTNER_FULL_RED' || active.kind === 'HELP_PARTNER_SLAM',
   );
   const breakingHearts = plan.top?.kind === 'BREAK_OPP_FULL_RED' ||
     plan.top?.kind === 'BREAK_OPP_SLAM';
@@ -385,13 +495,31 @@ function taskBias(
         }
         return { score: 0, reason: null };
       }
-      if (!facts.trickHasHeart || facts.winner === null) return { score: 0, reason: null };
+      if (facts.winner === null) return { score: 0, reason: null };
       if (facts.winner === partner) {
-        return {
-          score: TASK_SCORE.HELP_WIN_HEART,
-          reason: `任务：${task.reason}，让同伴收红`,
-        };
+        if (cardIsHeart) {
+          const highestHeart = Math.max(
+            ...context.hand
+              .filter((held) => cardSuit(held) === '♥')
+              .map((held) => cardRank(held)),
+          );
+          const feedHigh = cardRank(card) === highestHeart;
+          return {
+            score: TASK_SCORE.HELP_WIN_HEART +
+              (feedHigh ? TASK_SCORE.HELP_FEED_HIGH_HEART : 0),
+            reason: feedHigh
+              ? `任务：${task.reason}，把最高红桃${cardLabel(card)}喂给同伴`
+              : `任务：${task.reason}，让同伴收红`,
+          };
+        }
+        return facts.trickHasHeart
+          ? {
+            score: TASK_SCORE.HELP_WIN_HEART,
+            reason: `任务：${task.reason}，让同伴收红`,
+          }
+          : { score: 0, reason: null };
       }
+      if (!facts.trickHasHeart) return { score: 0, reason: null };
       if (facts.winner === seat) {
         return {
           score: TASK_SCORE.HELP_OVERTAKE_HEART,
@@ -511,11 +639,60 @@ function taskBias(
       const partnerGoods = [...partnerLitNegative(plan), ...(partnerLitSheep(plan) ? [SHEEP] : [])];
       if (partnerGoods.length === 0) return { score: 0, reason: null };
       const partnerGoodInTrick = facts.candidateTrick.some((play) => partnerGoods.includes(play.card));
+      const shedRoute = findSheepShedRoute(context, plan, card, facts);
+      const knownPlayed = knownPlayedSet(context.playedCards ?? [], context.capturedCards);
+      const canWinSecurely =
+        facts.finalPlayer || isHighestRemaining(card, context.hand, knownPlayed);
       if (facts.leading) {
-        if (partnerLitSheep(plan) && cardSuit(card) === '♦') {
+        /*
+         * Partner has a public void and still owns a lit pig/♥A. Lead the
+         * lowest card in that void suit so an opponent wins the trick and the
+         * partner can shed the negative card onto it. This is the return half
+         * of the clear-short-suit route: North empties ♣/♦, South sees the void
+         * and leads a small card back instead of continuing its own long suit.
+         */
+        const partnerNegativeGoods = partnerLitNegative(plan);
+        const suit = cardSuit(card);
+        if (
+          partnerNegativeGoods.length > 0 &&
+          shownVoidIn(context, partner, suit)
+        ) {
+          const suitRanks = context.hand
+            .filter((held) => cardSuit(held) === suit)
+            .map((held) => cardRank(held));
+          const lowestRank = Math.min(...suitRanks);
+          const rankBonus = cardRank(card) === lowestRank
+            ? TASK_SCORE.PARTNER_VOID_SELL_SHORT_STEP
+            : -TASK_SCORE.PARTNER_VOID_SELL_SHORT_STEP;
           return {
-            score: TASK_SCORE.HELP_PARTNER_SELL,
-            reason: `任务：${task.reason}，领方块配合同伴收羊`,
+            score: TASK_SCORE.PARTNER_VOID_SELL_LEAD + rankBonus,
+            reason: `任务：${task.reason}，领${suit}小牌给${partner}缺门垫${partnerNegativeGoods.includes(PIG) ? '猪' : '♥A'}`,
+            /*
+             * Keep the route at full weight. Opening and middle-card biases
+             * otherwise prefer a higher card, which may let the leader win the
+             * trick and take back the very pig it is trying to sell.
+             */
+            critical: true,
+          };
+        }
+
+        const leadStatus = sheepShedStatusForLead(context, plan, card, context.hand, knownPlayed);
+        if (leadStatus !== null) {
+          return {
+            score: TASK_SCORE.SHEEP_ROUTE_LEAD,
+            reason: `任务：${task.reason}，领${cardLabel(card)}让${partner}垫亮羊`,
+          };
+        }
+        if (partnerLitSheep(plan) && cardSuit(card) === '♦') {
+          if (isHighestRemaining(card, context.hand, knownPlayed)) {
+            return {
+              score: TASK_SCORE.HELP_PARTNER_SELL,
+              reason: `任务：${task.reason}，领方块配合同伴收羊`,
+            };
+          }
+          return {
+            score: TASK_SCORE.SHEEP_UNSAFE_DIAMOND_LEAD,
+            reason: `任务：${task.reason}，方块仍有更大牌，领出会把羊送给敌方`,
           };
         }
         return { score: 0, reason: null };
@@ -528,6 +705,16 @@ function taskBias(
           };
         }
         if (facts.winner === seat) {
+          if (partnerGoods.includes(SHEEP)) {
+            if (!canWinSecurely) return { score: 0, reason: null };
+            const transformerBonus = transformerHolderIsSelf(context, plan)
+              ? TASK_SCORE.SHEEP_TRANSFORMER_BONUS
+              : 0;
+            return {
+              score: TASK_SCORE.SHEEP_SELF_CAPTURE + transformerBonus,
+              reason: `任务：${task.reason}，我方直接收下亮羊${transformerBonus > 0 ? '，变压器加倍' : ''}`,
+            };
+          }
           return {
             score: TASK_SCORE.HELP_PARTNER_CAPTURE,
             reason: `任务：${task.reason}，不能抢收同伴的货`,
@@ -535,9 +722,122 @@ function taskBias(
         }
       }
       if (facts.takesPartnerLead) {
+        const sheepInTrick = facts.candidateTrick.some((play) => play.card === SHEEP);
+        /*
+         * If partner is already winning and the sheep is not in this trick,
+         * overtaking only consumes a control. Partner can keep the lead and
+         * absorb the pig, which also keeps our transformer pile positive: a
+         * later lit-sheep capture is then doubled without pig points cancelling
+         * it. Execute the shed route later instead of spending the control now.
+         * Only overtake when the route is needed immediately (the sheep is in
+         * this trick), or when the lead must be taken from an opponent.
+         */
+        const mustOvertakeNow = sheepInTrick;
+        if (shedRoute !== null && canWinSecurely && mustOvertakeNow) {
+          return {
+            score: TASK_SCORE.SHEEP_ROUTE_OVERTAKE,
+            reason: `任务：${task.reason}，盖过同伴取得领牌权，下一手领${cardLabel(shedRoute.card)}送羊`,
+          };
+        }
         return {
           score: TASK_SCORE.HELP_PARTNER_OVERTAKE,
-          reason: `任务：${task.reason}，同伴当前赢墩，避免盖吃`,
+          reason: `任务：${task.reason}，同伴当前赢墩，让墩保留控制`,
+        };
+      }
+      const opponentCurrentlyWinning =
+        facts.existingWinner !== null && !isTeammate(seat, facts.existingWinner);
+      if (opponentCurrentlyWinning && facts.winner === seat && shedRoute !== null && canWinSecurely) {
+        return {
+          score: TASK_SCORE.SHEEP_ROUTE_OVERTAKE,
+          reason: `任务：${task.reason}，抢到领牌权，下一手领${cardLabel(shedRoute.card)}送羊`,
+        };
+      }
+      return { score: 0, reason: null };
+    }
+
+    case 'CLEAR_PIG_EXIT': {
+      const exit = clearPigExitStatus(context);
+      if (!exit.active) return { score: 0, reason: null };
+      const suit = cardSuit(card);
+      const isMinor = suit === '♣' || suit === '♦';
+      const suitCards = context.hand.filter((held) => cardSuit(held) === suit);
+      const isShortMinor = isMinor && suitCards.length > 0 && suitCards.length <= 2;
+
+      if (facts.leading) {
+        if (suit === '♠') {
+          return cardIsPig
+            ? {
+              score: TASK_SCORE.CLEAR_PROTECT_PARTNER,
+              reason: `任务：${task.reason}，先清短套，不主动领猪`,
+            }
+            : { score: 0, reason: null };
+        }
+        if (suit === '♥') {
+          return cardRank(card) >= 11
+            ? {
+              score: TASK_SCORE.CLEAR_PROTECT_PARTNER,
+              reason: `任务：${task.reason}，先清短套，不领大红桃`,
+            }
+            : { score: 0, reason: null };
+        }
+        if (isShortMinor) {
+          if (cardRank(card) >= 13) {
+            const shorterBonus =
+              (2 - suitCards.length) * TASK_SCORE.CLEAR_CONTROL_LEAD_SHORTER_STEP;
+            return {
+              score: TASK_SCORE.CLEAR_CONTROL_LEAD + shorterBonus,
+              reason: `任务：${task.reason}，兑现${cardLabel(card)}清空${suit}短套`,
+            };
+          }
+          return {
+            score: TASK_SCORE.CLEAR_SHORT_EXIT,
+            reason: `任务：${task.reason}，打出${suit}最后短套张制造缺门`,
+          };
+        }
+        return { score: 0, reason: null };
+      }
+
+      if (facts.winner === null) return { score: 0, reason: null };
+      const opponentWillWin = plan.opponents.includes(facts.winner);
+      if (!facts.followingSuit && opponentWillWin) {
+        if (cardIsPig) {
+          return {
+            score: TASK_SCORE.CLEAR_DUMP_PIG_OPPONENT,
+            reason: `任务：${task.reason}，缺门时直接把猪垫给敌方`,
+          };
+        }
+        if (cardIsHeart && cardRank(card) >= 10) {
+          return {
+            score: TASK_SCORE.CLEAR_DUMP_HEART_OPPONENT,
+            reason: `任务：${task.reason}，缺门时把大红桃送给敌方`,
+          };
+        }
+      }
+      if (!facts.followingSuit && !opponentWillWin) {
+        if (cardIsPig) {
+          return {
+            score: TASK_SCORE.CLEAR_PROTECT_PARTNER,
+            reason: `任务：${task.reason}，不能把猪垫给同伴`,
+          };
+        }
+        if (cardIsHeart && cardRank(card) >= 10) {
+          return {
+            score: TASK_SCORE.CLEAR_PROTECT_PARTNER / 2,
+            reason: `任务：${task.reason}，避免把大红桃送给同伴`,
+          };
+        }
+      }
+      if (
+        facts.followingSuit &&
+        isMinor &&
+        suitCards.length <= 2 &&
+        cardRank(card) >= 13 &&
+        facts.winner === seat &&
+        facts.raw >= 0
+      ) {
+        return {
+          score: TASK_SCORE.CLEAR_FOLLOW_CONTROL_WIN,
+          reason: `任务：${task.reason}，用${cardLabel(card)}赢墩继续清短套`,
         };
       }
       return { score: 0, reason: null };
@@ -643,6 +943,15 @@ function taskBias(
 
     case 'AVOID_HEARTS': {
       if (heartCollecting) return { score: 0, reason: null };
+      /*
+       * Feeding hearts to a partner who is actively collecting all red is the
+       * goal, not a negative-point mistake. Without this guard the generic
+       * "our team wins, avoid hearts" penalty grows with the fed card's rank
+       * and makes the AI keep ♥Q/K while feeding a harmless ♥8.
+       */
+      if (partnerCollectingHearts && cardIsHeart && facts.winner === partner) {
+        return { score: 0, reason: null };
+      }
       if (facts.firstHeartCover) return { score: 0, reason: null };
       if (facts.leading) {
         if (cardIsHeart && cardRank(card) >= 11 && !breakingHearts) {
@@ -966,7 +1275,7 @@ export function evaluateCardWithTaskPlan(
       task.kind === 'AVOID_PIG' ||
       task.kind === 'AVOID_HEARTS' ||
       task.kind === 'TRANSFORMER_MANAGEMENT';
-    const weight = index === 0 || critical ? 1 : 0.25;
+    const weight = index === 0 || critical || bias.critical === true ? 1 : 0.25;
     score += bias.score * weight;
     if (bias.reason !== null) reasons.push(bias.reason);
   });

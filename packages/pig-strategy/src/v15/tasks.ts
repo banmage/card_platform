@@ -39,6 +39,7 @@ export type TaskKind =
   | 'HELP_PARTNER_SLAM'
   | 'SELL_OWN_GOODS'
   | 'HELP_PARTNER_SELL'
+  | 'CLEAR_PIG_EXIT'
   | 'PUSH_PIG_TO_OPPONENT'
   | 'CAPTURE_OPP_SHEEP'
   | 'AVOID_PIG'
@@ -90,6 +91,15 @@ export const TASK_PRIORITY = {
   HELP_PARTNER_SLAM: 740,
   SELL_OWN_GOODS: 600,
   HELP_PARTNER_SELL: 480,
+  /**
+   * Holding the pig in a long spade suit with two short minor suits is a
+   * concrete sell route: cash the short-suit controls, empty those suits, then
+   * discard the pig when partner (or an opponent) leads the void suit. It sits
+   * above the generic sell/avoid tasks because the route must be driven as one
+   * continuous plan; otherwise the base heuristic switches suits after one
+   * control and the voids never get created.
+   */
+  CLEAR_PIG_EXIT: 610,
   PUSH_PIG_TO_OPPONENT: 420,
   CAPTURE_OPP_SHEEP: 400,
   AVOID_PIG: 520,
@@ -174,6 +184,69 @@ function ownLeadFacts(context: PlayDecisionContext): {
   };
 }
 
+export interface ClearPigExitStatus {
+  readonly active: boolean;
+  readonly pigInHand: boolean;
+  readonly spadeLength: number;
+  readonly shortMinorSuits: readonly Suit[];
+  readonly controlledShortMinorSuits: readonly Suit[];
+  readonly voidMinorSuits: readonly Suit[];
+  readonly lowSideDitchCards: number;
+}
+
+/**
+ * Public-shape recogniser for the "clear short suits, then sell the pig" plan.
+ *
+ * The hand must still hold the pig, have a long spade suit, and own at most two
+ * short minor suits (♣/♦) that are either void or two cards or fewer. At least
+ * one short minor must still carry an A/K control (the tempo to cash and empty
+ * it) or one minor must already be void (the discard window is open). This is
+ * intentionally stricter than a generic "has pig + short suit" test so it does
+ * not fire on ordinary pig-pen hands where leading side suits would only
+ * expose the pig.
+ */
+export function clearPigExitStatus(context: PlayDecisionContext): ClearPigExitStatus {
+  const minors = (['♣', '♦'] as const).map((suit) => {
+    const cards = context.hand.filter((card) => cardSuit(card) === suit);
+    return { suit, cards, length: cards.length };
+  });
+  const pigInHand = context.hand.includes(PIG);
+  const spadeLength = suitLength(context.hand, '♠');
+  const shortMinorSuits = minors
+    .filter(({ length }) => length > 0 && length <= 2)
+    .map(({ suit }) => suit);
+  const controlledShortMinorSuits = minors
+    .filter(({ cards, length }) =>
+      length > 0 && length <= 2 && cards.some((card) => cardRank(card) >= 13),
+    )
+    .map(({ suit }) => suit);
+  const voidMinorSuits = minors
+    .filter(({ length }) => length === 0)
+    .map(({ suit }) => suit);
+  const lowSideDitchCards = context.hand.filter(
+    (card) => cardSuit(card) !== '♠' && cardRank(card) <= 10,
+  ).length;
+
+  const bothMinorsAccountedFor = shortMinorSuits.length + voidMinorSuits.length >= 2;
+  const hasTempoOrWindow =
+    controlledShortMinorSuits.length >= 1 || voidMinorSuits.length >= 1;
+  const active = pigInHand &&
+    spadeLength >= 6 &&
+    bothMinorsAccountedFor &&
+    hasTempoOrWindow &&
+    (voidMinorSuits.length >= 1 || lowSideDitchCards >= 2);
+
+  return {
+    active,
+    pigInHand,
+    spadeLength,
+    shortMinorSuits,
+    controlledShortMinorSuits,
+    voidMinorSuits,
+    lowSideDitchCards,
+  };
+}
+
 function postureFactor(kind: TaskKind, posture: PostureKind): number {
   const defensive =
     kind === 'AVOID_PIG' ||
@@ -181,7 +254,8 @@ function postureFactor(kind: TaskKind, posture: PostureKind): number {
     kind === 'TRANSFORMER_MANAGEMENT' ||
     kind === 'HELP_PARTNER_FULL_RED' ||
     kind === 'HELP_PARTNER_SLAM' ||
-    kind === 'HELP_PARTNER_SELL';
+    kind === 'HELP_PARTNER_SELL' ||
+    kind === 'CLEAR_PIG_EXIT';
   const breaking = kind === 'BREAK_OPP_FULL_RED' || kind === 'BREAK_OPP_SLAM';
   const collecting = kind === 'OWN_FULL_RED' || kind === 'OWN_SLAM';
 
@@ -245,35 +319,73 @@ function fullRedFacts(
   readonly probability: number;
   readonly captured: number;
   readonly relevant: boolean;
+  /**
+   * The acting seat holds multiple high hearts that the target has not shown
+   * it can beat. Feeding them would require the target to own even higher
+   * unseen hearts, so a full red is not a credible primary plan.
+   */
+  readonly blockedByOwnHearts: boolean;
 } {
   const captured = heartsBySeat[target].length;
   const otherHearts = SEATS
     .filter((other) => other !== target)
     .reduce((total, other) => total + heartsBySeat[other].length, 0);
   if (otherHearts > 0) {
-    return { status: 'IMPOSSIBLE', probability: 0, captured, relevant: true };
+    return {
+      status: 'IMPOSSIBLE',
+      probability: 0,
+      captured,
+      relevant: true,
+      blockedByOwnHearts: false,
+    };
   }
   if (captured === 13) {
-    return { status: 'SATISFIED', probability: 1, captured, relevant: true };
+    return {
+      status: 'SATISFIED',
+      probability: 1,
+      captured,
+      relevant: true,
+      blockedByOwnHearts: false,
+    };
   }
 
-  const ownHandHearts = target === seat
-    ? context.hand.filter((card) => cardSuit(card) === '♥')
-    : [];
+  const ownHandHearts = context.hand.filter((card) => cardSuit(card) === '♥');
   const litHeartA = lightsBySeat[target].includes(HEART_A);
   const controls = target === seat
     ? ownHandHearts.filter((card) => cardRank(card) >= 11).length
     : (litHeartA ? 1 : 0);
+  const targetHighHearts =
+    heartsBySeat[target].filter((card) => cardRank(card) >= 10).length +
+    (litHeartA ? 1 : 0);
+  const ownHighHearts = target === seat
+    ? 0
+    : ownHandHearts.filter((card) => cardRank(card) >= 10).length;
+  /*
+   * A partner full red is only credible when the target already shows enough
+   * high-heart control. If we hold two or more hearts at 10+, the target must
+   * beat all of them; with at most one public high heart that is close to
+   * impossible (e.g. this deal: South has captured only ♥J while North still
+   * holds ♥Q/♥10 and East holds ♥K). Suppress the task instead of letting a
+   * captured-heart count alone make it the top priority.
+   */
+  const blockedByOwnHearts =
+    target !== seat &&
+    ownHighHearts >= 2 &&
+    targetHighHearts <= 1;
+
   const remaining = context.handCounts?.[seat] ?? context.hand.length;
   let probability = 0.03 + captured * 0.07 + controls * 0.05 + (litHeartA ? 0.12 : 0);
   if (remaining <= 5) probability += 0.05;
   if (target !== seat) probability *= 0.8;
+  if (blockedByOwnHearts) probability = Math.min(probability, 0.02);
   probability = clamp(probability, 0, 0.9);
 
-  const relevant = captured > 0 ||
+  const relevant = !blockedByOwnHearts && (
+    captured > 0 ||
     litHeartA ||
-    (target === seat && ownHandHearts.length >= 4);
-  return { status: 'ACTIVE', probability, captured, relevant };
+    (target === seat && ownHandHearts.length >= 4)
+  );
+  return { status: 'ACTIVE', probability, captured, relevant, blockedByOwnHearts };
 }
 
 function slamFacts(
@@ -442,7 +554,9 @@ export function buildTaskPlan(context: PlayDecisionContext): TaskPlan {
         remainingTricks,
         posture,
         'IMPOSSIBLE',
-        `${opponent}家收全红已不可能`,
+        fullRed.blockedByOwnHearts
+          ? `${opponent}家收全红概率极低：己方持有高红桃`
+          : `${opponent}家收全红已不可能`,
       ));
     }
   }
@@ -509,6 +623,18 @@ export function buildTaskPlan(context: PlayDecisionContext): TaskPlan {
         ['♠', '♦', '♣'],
       ));
     }
+  } else if (partnerFullRed.blockedByOwnHearts && ownFullRed.status !== 'ACTIVE') {
+    push(makeTask(
+      'HELP_PARTNER_FULL_RED',
+      partner,
+      seat,
+      0,
+      0,
+      remainingTricks,
+      posture,
+      'IMPOSSIBLE',
+      `同伴${partner}收全红概率极低：己方持有高红桃`,
+    ));
   }
 
   const ownLitNegative = [PIG, HEART_A].filter(
@@ -549,6 +675,28 @@ export function buildTaskPlan(context: PlayDecisionContext): TaskPlan {
         ? `配合${partner}收其亮羊`
         : `帮助${partner}卖出亮货`,
       ['♦', '♥', '♠', '♣'],
+    ));
+  }
+
+  const clearPigExit = clearPigExitStatus(context);
+  if (clearPigExit.active) {
+    const shortLabel = clearPigExit.shortMinorSuits.length > 0
+      ? `先清短套${clearPigExit.shortMinorSuits.join('、')}`
+      : '短套已清空';
+    const voidLabel = clearPigExit.voidMinorSuits.length > 0
+      ? `，缺门${clearPigExit.voidMinorSuits.join('、')}等领出后卖猪`
+      : '，制造缺门卖猪';
+    push(makeTask(
+      'CLEAR_PIG_EXIT',
+      seat,
+      seat,
+      TASK_PRIORITY.CLEAR_PIG_EXIT,
+      1,
+      remainingTricks,
+      posture,
+      'ACTIVE',
+      `${shortLabel}${voidLabel}`,
+      ['♣', '♦'],
     ));
   }
 

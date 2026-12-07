@@ -87,7 +87,8 @@ describe('V1.5-lite signal log', () => {
       capturedCards: { S: [], E: hearts, N: [], W: [] },
       trickNumber: 6,
     }));
-    expect(trace.decision.card).toBe(C('♥', 2));
+    // Feed the highest heart first so the partner can finish the full red.
+    expect(trace.decision.card).toBe(C('♥', 4));
     expect(ids(trace.signals)).toContain('S-06');
   });
 

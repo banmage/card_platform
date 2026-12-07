@@ -7,6 +7,7 @@ import {
   cardSuit,
   encodeCard,
   type CardCode,
+  type PlayDecisionContext,
   type Seat,
   type Suit,
   type TrickPlay,
@@ -194,4 +195,96 @@ export function isHighestRemaining(
 
 export function suitLength(hand: readonly CardCode[], suit: Suit): number {
   return hand.filter((card) => cardSuit(card) === suit).length;
+}
+
+/**
+ * Public plays observed so far, deduplicated by card. Some callers pass
+ * `playedCards` including the current partial trick, others only completed
+ * tricks; this helper makes both shapes safe to use together.
+ */
+export function observedPlays(context: PlayDecisionContext): readonly TrickPlay[] {
+  const result: TrickPlay[] = [];
+  const seen = new Set<CardCode>();
+  for (const play of [...(context.playedCards ?? []), ...context.currentTrick]) {
+    if (seen.has(play.card)) continue;
+    seen.add(play.card);
+    result.push(play);
+  }
+  return result;
+}
+
+/** Suit cards that are neither in `hand` nor publicly accounted for. */
+export function unseenSuitCards(
+  suit: Suit,
+  hand: readonly CardCode[],
+  knownPlayed: ReadonlySet<CardCode>,
+): CardCode[] {
+  const unseen: CardCode[] = [];
+  const held = new Set(hand);
+  for (let rank = 2; rank <= 14; rank += 1) {
+    const card = encodeCard(suit, rank);
+    if (!held.has(card) && !knownPlayed.has(card)) unseen.push(card);
+  }
+  return unseen;
+}
+
+/** Number of cards of `suit` a seat has publicly shown this deal. */
+export function shownSuitCount(
+  context: PlayDecisionContext,
+  seat: Seat,
+  suit: Suit,
+): number {
+  return observedPlays(context).filter(
+    (play) => play.seat === seat && cardSuit(play.card) === suit,
+  ).length;
+}
+
+/**
+ * True when the seat has publicly declined to follow `suit`, either in a
+ * completed trick or in the current partial trick. This is enough to treat the
+ * seat as void for a concrete play route; it does not infer the exact hand.
+ */
+export function shownVoidIn(
+  context: PlayDecisionContext,
+  seat: Seat,
+  suit: Suit,
+): boolean {
+  const plays = observedPlays(context);
+  const completed = plays.length - (plays.length % 4);
+  for (let index = 0; index + 3 < completed; index += 4) {
+    const trick = plays.slice(index, index + 4);
+    const leadSuit = cardSuit(trick[0].card);
+    if (leadSuit !== suit) continue;
+    if (trick.some((play) => play.seat === seat && cardSuit(play.card) !== suit)) {
+      return true;
+    }
+  }
+  if (context.currentTrick.length > 1) {
+    const leadSuit = cardSuit(context.currentTrick[0].card);
+    if (leadSuit === suit && context.currentTrick.some(
+      (play) => play.seat === seat && cardSuit(play.card) !== suit,
+    )) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * A diamond strictly above the sheep that is still the highest unseen diamond.
+ * Such a card is a live control: wasting it while the lit sheep is unclaimed
+ * throws away the only guaranteed way to overtake the sheep later.
+ */
+export function isSheepCaptureControl(
+  card: CardCode,
+  context: PlayDecisionContext,
+  knownPlayed: ReadonlySet<CardCode>,
+): boolean {
+  const lit = new Set(context.litCards);
+  if (!lit.has(SHEEP)) return false;
+  if (knownPlayed.has(SHEEP)) return false;
+  if (context.hand.includes(SHEEP)) return false;
+  if (cardSuit(card) !== '♦') return false;
+  if (cardRank(card) <= cardRank(SHEEP)) return false;
+  return isHighestRemaining(card, context.hand, knownPlayed);
 }

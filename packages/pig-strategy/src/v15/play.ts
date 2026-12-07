@@ -21,6 +21,7 @@ import {
 } from './constants';
 import {
   isHighestRemaining,
+  isSheepCaptureControl,
   isTeammate,
   knownPlayedSet,
   knownTrickWinner,
@@ -29,6 +30,11 @@ import {
   trickTeamValue,
 } from './evaluate';
 import { evaluateLightingPosture, type LightingPosture } from './posture';
+import {
+  evaluateCandidateWithLookahead,
+  shouldUseLookahead,
+  type PolicyChooser,
+} from './lookahead';
 import { evaluateCardWithTaskPlan } from './planner';
 import { collectSignalLogsV15, type SignalLogEntry } from './signals';
 import { buildTaskPlan, formatTaskPlan } from './tasks';
@@ -442,7 +448,21 @@ function scoreFollow(
   }
 
   if (isEndgame(context)) {
-    if (!isScoringCard(card) && isHighestRemaining(card, hand, knownPlayed)) {
+    const alreadyLost =
+      existingWinner !== null &&
+      !isTeammate(seat, existingWinner) &&
+      winner === existingWinner;
+    if (!isScoringCard(card) && isSheepCaptureControl(card, context, knownPlayed)) {
+      /*
+       * When the trick is already gone, dumping the boss diamond looks like
+       * "shedding" but actually throws away the only card that can overtake a
+       * lit sheep later. Keep it and shed a small card instead.
+       */
+      if (alreadyLost) {
+        score += PLAY_SCORE.SHEEP_CONTROL_WASTE;
+        reasons.push('P-34 残局：本墩已失，保留可擒亮羊的♦控制张');
+      }
+    } else if (!isScoringCard(card) && isHighestRemaining(card, hand, knownPlayed)) {
       score += PLAY_SCORE.ENDGAME_SHED;
       reasons.push('P-34 残局：优先脱手场最大非计分张');
     }
@@ -453,6 +473,116 @@ function scoreFollow(
 
 function dedupeReasons(reasons: readonly string[]): string[] {
   return [...new Set(reasons)];
+}
+
+/** Weight of the 2-trick tactical rollout relative to the heuristic score. */
+const LOOKAHEAD_WEIGHT = 70;
+
+function buildCandidates(
+  context: PlayDecisionContext,
+  posture: LightingPosture,
+  taskPlan: ReturnType<typeof buildTaskPlan>,
+  leading: boolean,
+): Candidate[] {
+  const knownPlayed = knownPlayedSet(context.playedCards ?? [], context.capturedCards);
+  const candidates = context.legalCards.map((card): Candidate => {
+    const reasons: string[] = [];
+    const baseScore = leading
+      ? scoreLead(card, context, posture, knownPlayed, reasons)
+      : scoreFollow(card, context, posture, knownPlayed, reasons);
+    const taskEvaluation = evaluateCardWithTaskPlan(context, card, taskPlan, leading);
+    return {
+      card,
+      score: baseScore + taskEvaluation.score,
+      reasons: [...reasons, ...taskEvaluation.reasons],
+    };
+  });
+  candidates.sort((left, right) => right.score - left.score || left.card - right.card);
+  return candidates;
+}
+
+/**
+ * Heuristic policy used for the *other* seats inside the lookahead. It must
+ * never call the lookahead again, otherwise the rollout would recurse.
+ */
+const choosePolicyCard: PolicyChooser = (context) => {
+  const posture = evaluateLightingPosture(
+    context.teamScores ?? { A: 0, B: 0 },
+    context.seat,
+    context.dealNumber ?? context.roundNumber ?? 1,
+  );
+  const taskPlan = buildTaskPlan(context);
+  const leading = context.currentTrick.length === 0;
+  const [best] = buildCandidates(context, posture, taskPlan, leading);
+  if (best === undefined) throw new Error('Lookahead policy produced no candidate');
+  return best.card;
+};
+
+function applyLookahead(
+  context: PlayDecisionContext,
+  taskPlan: ReturnType<typeof buildTaskPlan>,
+  candidates: readonly Candidate[],
+): Candidate[] {
+  if (!shouldUseLookahead(context, { firstLead: taskPlan.firstLead })) {
+    return [...candidates];
+  }
+
+  const values = new Map<CardCode, number>();
+  let scale = 0;
+  for (const candidate of candidates) {
+    const result = evaluateCandidateWithLookahead(context, candidate.card, choosePolicyCard, {
+      depthTricks: 2,
+      worlds: 2,
+    });
+    values.set(candidate.card, result.value);
+    scale = Math.max(scale, Math.abs(result.value));
+  }
+  if (scale === 0) return [...candidates];
+
+  const leading = context.currentTrick.length === 0;
+  const existingWinner = leading ? null : knownTrickWinner(context.currentTrick);
+  const partnerWinning =
+    existingWinner !== null &&
+    existingWinner !== context.seat &&
+    isTeammate(context.seat, existingWinner);
+  const sheepInTrick = context.currentTrick.some((play) => play.card === SHEEP);
+
+  return candidates.map((candidate) => {
+    const value = values.get(candidate.card) ?? 0;
+    const normalized = value / scale;
+    let bonus = normalized * LOOKAHEAD_WEIGHT;
+    if (partnerWinning && !sheepInTrick) {
+      const candidateTrick = [
+        ...context.currentTrick,
+        { seat: context.seat, card: candidate.card },
+      ];
+      const candidateWinner = knownTrickWinner(candidateTrick);
+      const overtakesPartner =
+        candidateWinner !== existingWinner &&
+        isTeammate(context.seat, candidateWinner);
+      /*
+       * A two-trick rollout loves the immediate sheep capture, but when
+       * partner is already winning and the sheep is not in this trick, using a
+       * control to overtake now is usually worse than keeping it for a later
+       * shed route. Let partner keep the lead and absorb the pig: our
+       * transformer pile then stays positive, so a later lit-sheep capture is
+       * doubled cleanly instead of being cancelled by the pig's negative
+       * points. Keep a soft cap rather than a hard veto so an immediate sheep
+       * capture (sheep in this trick) or taking the lead from an opponent can
+       * still win.
+       */
+      if (overtakesPartner) bonus = Math.min(0, bonus);
+    }
+    const reasons = [...candidate.reasons];
+    if (value > 0 && bonus > 0) {
+      reasons.push(`固定深度推演：2墩后预计团队收益+${Math.round(value)}`);
+    }
+    return {
+      card: candidate.card,
+      score: candidate.score + bonus,
+      reasons,
+    };
+  });
 }
 
 /**
@@ -475,25 +605,17 @@ export function choosePlayV15WithTrace(context: PlayDecisionContext): PlayTrace 
     context.seat,
     context.dealNumber ?? context.roundNumber ?? 1,
   );
-  const knownPlayed = knownPlayedSet(context.playedCards ?? [], context.capturedCards);
   const leading = context.currentTrick.length === 0;
   const taskPlan = buildTaskPlan(context);
 
-  const candidates = context.legalCards.map((card): Candidate => {
-    const reasons: string[] = [];
-    const baseScore = leading
-      ? scoreLead(card, context, posture, knownPlayed, reasons)
-      : scoreFollow(card, context, posture, knownPlayed, reasons);
-    const taskEvaluation = evaluateCardWithTaskPlan(context, card, taskPlan, leading);
-    return {
-      card,
-      score: baseScore + taskEvaluation.score,
-      reasons: [...reasons, ...taskEvaluation.reasons],
-    };
-  });
+  const scored = applyLookahead(
+    context,
+    taskPlan,
+    buildCandidates(context, posture, taskPlan, leading),
+  );
+  scored.sort((left, right) => right.score - left.score || left.card - right.card);
 
-  candidates.sort((left, right) => right.score - left.score || left.card - right.card);
-  const selected = candidates[0];
+  const selected = scored[0];
   if (!selected) throw new Error('No legal play candidate was produced');
 
   const reasons = dedupeReasons(selected.reasons);

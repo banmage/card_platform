@@ -115,6 +115,158 @@ describe('V1.5 task planner', () => {
     )).toBe(false);
   });
 
+  it('feeds the highest heart to a partner who is collecting all red', () => {
+    /*
+     * Regression from `gongzhu-round-1-deal-2.json`: South already holds four
+     * hearts and overtakes West's ♥K with the lit ♥A, making the full-red plan
+     * public. North still holds ♥8 and ♥Q. Feeding ♥8 strands ♥Q and slows the
+     * plan down, so North must hand over the highest heart immediately.
+     */
+    const trick: readonly TrickPlay[] = [
+      { seat: 'W', card: C('♥', 13) },
+      { seat: 'S', card: C('♥', 14) },
+      { seat: 'E', card: C('♥', 7) },
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand: [C('♥', 8), C('♥', 12), C('♠', 8), C('♦', 5)],
+      legalCards: [C('♥', 8), C('♥', 12)],
+      currentTrick: trick,
+      capturedCards: {
+        S: [C('♥', 2), C('♥', 3), C('♥', 5), C('♥', 9)],
+        E: [],
+        N: [],
+        W: [],
+      },
+      handCounts: { S: 9, E: 9, N: 9, W: 9 },
+      trickNumber: 5,
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'LED', '♣': 'LED' },
+    }));
+    expect(decision.card).toBe(C('♥', 12));
+    expect(decision.reason).toContain('最高红桃');
+  });
+
+  it('suppresses a partner full-red when our own high hearts block it', () => {
+    /*
+     * Partner South has captured only ♥J and low hearts, while North still
+     * holds ♥Q/♥10. South cannot beat those, so "help partner collect all red"
+     * must not become a top task just because South happens to hold four
+     * hearts.
+     */
+    const plan = buildTaskPlan(context({
+      seat: 'N',
+      hand: [C('♥', 12), C('♥', 10), C('♠', 8), C('♦', 5)],
+      legalCards: [C('♥', 12), C('♥', 10), C('♠', 8), C('♦', 5)],
+      capturedCards: {
+        S: [C('♥', 11), C('♥', 9), C('♥', 5), C('♥', 3), C('♥', 2)],
+        E: [],
+        N: [],
+        W: [],
+      },
+      handCounts: { S: 8, E: 9, N: 4, W: 9 },
+      trickNumber: 6,
+    }));
+    expect(plan.tasks.some(
+      (task) => task.kind === 'HELP_PARTNER_FULL_RED',
+    )).toBe(false);
+    const resolved = plan.resolved.find(
+      (task) => task.kind === 'HELP_PARTNER_FULL_RED',
+    );
+    expect(resolved?.status).toBe('IMPOSSIBLE');
+    expect(resolved?.reason).toContain('概率极低');
+  });
+
+  it('runs the deal-4 clear-short-suit pig exit route', () => {
+    /*
+     * North holds the pig in six spades, plus ♣AK and ♦A8 in two-card suits.
+     * After South leads a club, North must keep cashing the short-suit control
+     * (♣K/♣A) rather than switching to ♦8, so both minors are emptied and the
+     * pig can be discarded later.
+     */
+    const hand = [
+      C('♣', 13), C('♣', 14),
+      C('♦', 14), C('♦', 8),
+      C('♠', 13), PIG, C('♠', 9), C('♠', 8), C('♠', 6), C('♠', 3),
+      C('♥', 12), C('♥', 10), C('♥', 2),
+    ];
+    const trick: readonly TrickPlay[] = [
+      { seat: 'S', card: C('♣', 7) },
+      { seat: 'E', card: C('♣', 9) },
+    ];
+    const plan = buildTaskPlan(context({
+      seat: 'N',
+      hand,
+      legalCards: [C('♣', 13), C('♣', 14)],
+      currentTrick: trick,
+      trickNumber: 1,
+      firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'LED' },
+    }));
+    expect(plan.top?.kind).toBe('CLEAR_PIG_EXIT');
+    expect(plan.top?.reason).toContain('先清短套');
+
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand,
+      legalCards: [C('♣', 13), C('♣', 14)],
+      currentTrick: trick,
+      trickNumber: 1,
+      firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'LED' },
+    }));
+    expect([C('♣', 13), C('♣', 14)]).toContain(decision.card);
+    expect(decision.reason).toContain('先清短套');
+  });
+
+  it('dumps the pig onto an opponent once both short minors are void', () => {
+    const hand = [
+      PIG, C('♠', 13), C('♠', 9), C('♠', 8), C('♠', 6), C('♠', 3),
+      C('♥', 12), C('♥', 10), C('♥', 2),
+    ];
+    const trick: readonly TrickPlay[] = [
+      { seat: 'S', card: C('♣', 7) },
+      { seat: 'E', card: C('♣', 9) },
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand,
+      legalCards: hand,
+      currentTrick: trick,
+      trickNumber: 9,
+      handCounts: { S: 9, E: 9, N: 9, W: 9 },
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'LED', '♣': 'LED' },
+    }));
+    expect(decision.card).toBe(PIG);
+    expect(decision.reason).toContain('直接把猪垫给敌方');
+  });
+
+  it('leads the lowest card into a partner void so the lit pig can be sold', () => {
+    /*
+     * Partner North lit the pig and has publicly shown a club void. South must
+     * lead the lowest club, not the middle club, so an opponent wins the trick
+     * and North can shed the pig onto it.
+     */
+    const hand = [C('♣', 2), C('♣', 9), C('♦', 3), C('♠', 4), C('♥', 5)];
+    const completed: readonly TrickPlay[] = [
+      { seat: 'E', card: C('♣', 7) },
+      { seat: 'N', card: C('♥', 2) },
+      { seat: 'W', card: C('♣', 8) },
+      { seat: 'S', card: C('♣', 3) },
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'S',
+      hand,
+      legalCards: hand,
+      litCards: [PIG],
+      revealedLights: [{ card: PIG, seat: 'N', isAuto: false }],
+      playedCards: completed,
+      capturedCards: { S: [...completed.map(({ card }) => card)], E: [], N: [], W: [] },
+      trickNumber: 2,
+      handCounts: { S: 5, E: 9, N: 9, W: 9 },
+      firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'LED' },
+    }));
+    expect(decision.card).toBe(C('♣', 2));
+    expect(decision.reason).toContain('缺门垫猪');
+  });
+
   it('switches to breaking a slam after the opponent has completed full-red', () => {
     const plan = buildTaskPlan(context({
       seat: 'W',
