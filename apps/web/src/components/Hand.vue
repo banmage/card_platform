@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { HAND_SUIT_ORDER, KEY_CARD_NAMES, cardLabel, cardRank, cardSuit, isKeyCard, type CardCode, type Seat } from '@card-platform/pig-domain';
 import PlayingCard from './PlayingCard.vue';
 import TurnArrow from './TurnArrow.vue';
+import type { RecommendationDetail } from '../recommendation';
 
 const props = withDefaults(
   defineProps<{
@@ -23,8 +24,12 @@ const props = withDefaults(
     litCards?: readonly CardCode[];
     /** 本副由系统自动补亮的牌 */
     autoLitCards?: readonly CardCode[];
+    /** 首引限制中不能主动领出或跟出的已亮牌 */
+    firstRoundBannedCards?: readonly CardCode[];
     /** 当前 AI 推荐的牌；轮到该座位时将箭头指向此牌 */
     recommendedCard?: CardCode | null;
+    /** 推荐出牌的浮动说明；仅在推荐牌被悬浮时展示 */
+    recommendation?: RecommendationDetail | null;
   }>(),
   {
     faceDown: false,
@@ -36,7 +41,9 @@ const props = withDefaults(
     lighting: false,
     litCards: () => [],
     autoLitCards: () => [],
+    firstRoundBannedCards: () => [],
     recommendedCard: null,
+    recommendation: null,
   },
 );
 
@@ -64,6 +71,73 @@ function isSelectable(card: CardCode): boolean {
   return props.clickable && props.selectable.includes(card);
 }
 
+function isFirstRoundBanned(card: CardCode): boolean {
+  return props.firstRoundBannedCards.includes(card);
+}
+
+const banTip = ref<{ left: number; top: number } | null>(null);
+let banTipTimer: number | undefined;
+
+const recommendationTip = ref<{
+  left: number;
+  top: number;
+  width: number;
+  below: boolean;
+} | null>(null);
+
+function showRecommendationTip(card: CardCode, event: MouseEvent): void {
+  const detail = props.recommendation;
+  if (!detail || detail.card !== card || props.recommendedCard !== card) return;
+  const target = event.currentTarget as HTMLElement | null;
+  if (!target) return;
+  const rect = target.getBoundingClientRect();
+  const width = Math.min(360, Math.max(240, window.innerWidth - 24));
+  const left = Math.min(
+    Math.max(rect.left + rect.width / 2, width / 2 + 12),
+    window.innerWidth - width / 2 - 12,
+  );
+  const below = rect.top < 360;
+  recommendationTip.value = {
+    left,
+    top: below ? rect.bottom + 10 : rect.top - 10,
+    width,
+    below,
+  };
+}
+
+function hideRecommendationTip(): void {
+  recommendationTip.value = null;
+}
+
+watch(
+  () => props.recommendedCard,
+  () => hideRecommendationTip(),
+);
+
+function showBanTip(event: MouseEvent): void {
+  banTip.value = {
+    left: Math.min(Math.max(event.clientX, 92), window.innerWidth - 92),
+    top: Math.max(event.clientY, 42),
+  };
+  if (banTipTimer !== undefined) window.clearTimeout(banTipTimer);
+  banTipTimer = window.setTimeout(() => {
+    banTip.value = null;
+    banTipTimer = undefined;
+  }, 1_600);
+}
+
+function handleCardClick(card: CardCode, event: MouseEvent): void {
+  if (isFirstRoundBanned(card) && !isSelectable(card)) {
+    showBanTip(event);
+    return;
+  }
+  emit('card-click', card);
+}
+
+onBeforeUnmount(() => {
+  if (banTipTimer !== undefined) window.clearTimeout(banTipTimer);
+});
+
 function cardClass(card: CardCode): Record<string, boolean> {
   return {
     'can-play': isSelectable(card),
@@ -72,6 +146,7 @@ function cardClass(card: CardCode): Record<string, boolean> {
     'light-selected': props.lighting && props.selected.includes(card),
     lit: props.litCards.includes(card),
     'key-card': props.lighting && isKeyCard(card),
+    'first-round-banned': isFirstRoundBanned(card),
   };
 }
 
@@ -86,6 +161,13 @@ function cardFlag(card: CardCode): string {
   if (props.lighting && isKeyCard(card)) return 'light';
   if (props.litCards.includes(card)) return 'lit';
   return '';
+}
+
+function cardTitle(card: CardCode): string {
+  const parts = [cardLabel(card)];
+  if (isKeyCard(card)) parts.push(KEY_CARD_NAMES[card]);
+  if (isFirstRoundBanned(card)) parts.push('首轮禁出');
+  return parts.join(' · ');
 }
 </script>
 
@@ -105,7 +187,13 @@ function cardFlag(card: CardCode): string {
           :key="card"
           class="card-slot"
           :class="cardClass(card)"
-          :title="`${cardLabel(card)}${isKeyCard(card) ? ` · ${KEY_CARD_NAMES[card]}` : ''}`"
+          :title="
+            recommendation && recommendation.card === card && recommendedCard === card
+              ? undefined
+              : cardTitle(card)
+          "
+          @mouseenter="showRecommendationTip(card, $event)"
+          @mouseleave="hideRecommendationTip"
         >
           <TurnArrow
             v-if="recommendedCard === card"
@@ -113,17 +201,27 @@ function cardFlag(card: CardCode): string {
             variant="card"
             label="AI 推荐出牌"
           />
+          <span
+            v-if="isFirstRoundBanned(card)"
+            class="first-round-ban"
+            aria-hidden="true"
+          >
+            <svg viewBox="0 0 24 24" focusable="false">
+              <circle cx="12" cy="12" r="10" />
+              <line x1="5.5" y1="18.5" x2="18.5" y2="5.5" />
+            </svg>
+          </span>
           <span v-if="cardFlag(card)" class="card-flag" :class="`${cardFlag(card)}-flag`">
             {{ flagText(card) }}
           </span>
           <PlayingCard
             :card="card"
             size="xxl"
-            :clickable="isSelectable(card)"
+            :clickable="isSelectable(card) || (clickable && isFirstRoundBanned(card))"
             :selected="selected.includes(card) && !lighting"
             :show-key-icon="litCards.includes(card)"
             :auto-lit="autoLitCards.includes(card)"
-            @click="emit('card-click', card)"
+            @click="handleCardClick(card, $event)"
             @contextmenu.prevent="emit('card-contextmenu', card)"
             @dblclick="emit('card-dblclick', card)"
           />
@@ -133,6 +231,53 @@ function cardFlag(card: CardCode): string {
       <span v-if="groups.length === 0" class="empty-hand">无牌</span>
     </div>
   </div>
+
+  <Teleport to="body">
+    <span
+      v-if="banTip"
+      class="first-round-ban-tip"
+      role="status"
+      aria-live="polite"
+      :style="{ left: `${banTip.left}px`, top: `${banTip.top}px` }"
+    >
+      首轮禁出
+    </span>
+  </Teleport>
+
+  <Teleport to="body">
+    <div
+      v-if="recommendationTip && recommendation && recommendedCard === recommendation.card"
+      class="recommendation-tip"
+      :class="{ below: recommendationTip.below }"
+      role="tooltip"
+      :style="{
+        left: `${recommendationTip.left}px`,
+        top: `${recommendationTip.top}px`,
+        width: `${recommendationTip.width}px`,
+      }"
+    >
+      <div class="recommendation-tip-head">
+        <strong>{{ recommendation.cardName }}</strong>
+        <span>{{ recommendation.sourceLabel }} · AI 推荐</span>
+      </div>
+      <p class="recommendation-tip-headline">{{ recommendation.headline }}</p>
+      <div v-if="recommendation.rules.length > 0" class="recommendation-tip-section">
+        <h6>命中的策略</h6>
+        <ul>
+          <li v-for="rule in recommendation.rules" :key="rule">{{ rule }}</li>
+        </ul>
+      </div>
+      <div class="recommendation-tip-section">
+        <h6>当前视角动态</h6>
+        <dl>
+          <div v-for="line in recommendation.context" :key="line.label">
+            <dt>{{ line.label }}</dt>
+            <dd>{{ line.value }}</dd>
+          </div>
+        </dl>
+      </div>
+    </div>
+  </Teleport>
 </template>
 
 <style scoped>
@@ -313,6 +458,163 @@ function cardFlag(card: CardCode): string {
 .lit-flag {
   background: #d9a300;
   color: #2c2200;
+}
+
+/* 首引限制：已亮牌在该花色第一次领出时不能主动领出或跟出 */
+.first-round-ban {
+  position: absolute;
+  top: -10px;
+  left: -3px;
+  z-index: 9;
+  display: block;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.94);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.36);
+  pointer-events: none;
+}
+
+.first-round-ban svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.first-round-ban circle,
+.first-round-ban line {
+  fill: none;
+  stroke: #c62828;
+  stroke-width: 2.6;
+  stroke-linecap: round;
+}
+
+.first-round-banned :deep(.pc) {
+  cursor: help;
+}
+
+.first-round-ban-tip {
+  position: fixed;
+  z-index: 1000;
+  transform: translate(-50%, calc(-100% - 10px));
+  padding: 5px 10px;
+  border-radius: 6px;
+  background: rgba(44, 8, 8, 0.94);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.4);
+  color: #ffe2e2;
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.first-round-ban-tip::after {
+  content: '';
+  position: absolute;
+  top: 100%;
+  left: 50%;
+  transform: translateX(-50%);
+  border: 5px solid transparent;
+  border-top-color: rgba(44, 8, 8, 0.94);
+}
+
+.recommendation-tip {
+  position: fixed;
+  z-index: 1001;
+  max-height: min(70vh, 480px);
+  overflow: auto;
+  transform: translate(-50%, -100%);
+  padding: 11px 13px 12px;
+  border: 1px solid rgba(255, 214, 102, 0.42);
+  border-radius: 10px;
+  background:
+    linear-gradient(180deg, rgba(10, 40, 27, 0.98), rgba(5, 24, 16, 0.98));
+  box-shadow:
+    0 14px 34px rgba(0, 0, 0, 0.46),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.05);
+  color: #eef8f1;
+  font-size: 12px;
+  line-height: 1.5;
+  pointer-events: none;
+}
+
+.recommendation-tip.below {
+  transform: translate(-50%, 0);
+}
+
+.recommendation-tip-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid rgba(255, 214, 102, 0.2);
+}
+
+.recommendation-tip-head strong {
+  color: #ffdf7e;
+  font-size: 14px;
+  letter-spacing: 0.02em;
+}
+
+.recommendation-tip-head span {
+  color: rgba(214, 235, 222, 0.72);
+  font-size: 10px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.recommendation-tip-headline {
+  margin: 8px 0 0;
+  color: #f7ffe9;
+  font-weight: 700;
+}
+
+.recommendation-tip-section {
+  margin-top: 9px;
+}
+
+.recommendation-tip-section h6 {
+  margin: 0 0 4px;
+  color: #ffd666;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.recommendation-tip-section ul {
+  margin: 0;
+  padding-left: 16px;
+}
+
+.recommendation-tip-section li + li {
+  margin-top: 3px;
+}
+
+.recommendation-tip-section dl {
+  display: grid;
+  gap: 5px;
+  margin: 0;
+}
+
+.recommendation-tip-section dl > div {
+  display: grid;
+  grid-template-columns: 76px minmax(0, 1fr);
+  gap: 8px;
+}
+
+.recommendation-tip-section dt {
+  color: rgba(214, 235, 222, 0.7);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.recommendation-tip-section dd {
+  margin: 0;
+  color: #f2fbf5;
+  word-break: break-word;
 }
 
 .card-name {

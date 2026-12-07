@@ -1,13 +1,22 @@
 import {
   SEATS,
   assertDeckComplete,
+  cardRank,
   cardSuit,
+  encodeCard,
   type CardCode,
   type Seat,
-  encodeCard,
 } from './cards';
-import { getLegalCards, resolveTrickWinner, EMPTY_FIRST_LED_STATUS, type FirstLedStatus, type TrickPlay } from './legality';
 import {
+  getLegalCards,
+  pickTimeoutCard,
+  resolveTrickWinner,
+  EMPTY_FIRST_LED_STATUS,
+  type FirstLedStatus,
+  type TrickPlay,
+} from './legality';
+import {
+  assertLightingDecisionIsLegal,
   createLightingState,
   getPublicLightingStatus,
   revealLighting,
@@ -19,6 +28,7 @@ import {
 import { dealHands, findSpade3Owner, shuffleWithDealSeed } from './shuffle';
 import {
   calculateDealScore,
+  isScoringCard,
   settleMatch,
   settleRoundAfterDeal,
   slamRoundScores,
@@ -33,7 +43,10 @@ import {
 import {
   assertDecisionIsLegal,
   createFallbackStrategySession,
+  type LightingContext,
+  type LightingDecision,
   type PlayDecision,
+  type PlayDecisionContext,
   type StrategySession,
 } from './strategy';
 
@@ -67,6 +80,14 @@ export interface RoundRecord {
   readonly status: TeamStatuses;
 }
 
+export type FastFinishMode = 'DEAL_END' | 'AUTO_PLAY';
+
+export interface FastFinishState {
+  readonly mode: FastFinishMode;
+  readonly reason: 'NO_SCORING_CARDS' | 'UNBEATABLE_LEADER';
+  readonly leaderSeat: Seat;
+}
+
 export interface MatchGameState {
   readonly phase: GamePhase;
   readonly mode: ControlMode;
@@ -97,9 +118,13 @@ export interface MatchGameState {
   readonly lastDecision: PlayDecision | null;
   readonly message: string;
   readonly matchResult: MatchSettlement | null;
+  /** Whether engine-detected fast finish is enabled for this match (CFG-06). */
+  readonly fastFinishEnabled: boolean;
+  /** Set when the remaining play cannot change the deal's final result. */
+  readonly fastFinish: FastFinishState | null;
 }
 
-interface InternalGameState extends Omit<MatchGameState, 'hand' | 'handCounts'> {
+interface InternalGameState extends Omit<MatchGameState, 'hand' | 'handCounts' | 'fastFinish'> {
   readonly hands: Readonly<Record<Seat, readonly CardCode[]>>;
   readonly originalHands: Readonly<Record<Seat, readonly CardCode[]>>;
   readonly dealSeeds: readonly string[];
@@ -124,6 +149,8 @@ export interface NewMatchOptions {
   readonly mode: ControlMode;
   readonly seed?: string;
   readonly dealLimit?: number;
+  /** Engine-detected fast finish; defaults to on (CFG-06). */
+  readonly fastFinish?: boolean;
   readonly strategy?: StrategySession;
   /** Required for MULTI_SEAT; 1-4 unique human seats. */
   readonly humanSeats?: readonly Seat[];
@@ -132,7 +159,7 @@ export interface NewMatchOptions {
 }
 
 const EMPTY_TEAM_VALUES = (): TeamValues => ({ A: 0, B: 0 });
-const MATCH_ROUND_LIMIT = 5;
+export const MATCH_ROUND_LIMIT = 5;
 
 function addRoundWins(wins: TeamValues, result: RoundSettlement['result']): TeamValues {
   if (result === 'A_WIN') return { A: wins.A + 1, B: wins.B };
@@ -210,6 +237,116 @@ function nextSeat(seat: Seat): Seat {
 
 function emptyCaptured(): Record<Seat, CardCode[]> {
   return { S: [], E: [], N: [], W: [] };
+}
+
+/** 剩余牌已不可能改变本副结果时的快速收尾判定。 */
+export function detectFastFinish(
+  state: Pick<InternalGameState, 'phase' | 'hands' | 'leaderSeat' | 'currentTrick'>,
+): FastFinishState | null {
+  if (state.phase !== 'PLAYING' || state.currentTrick.length !== 0) return null;
+  const remaining = SEATS.flatMap((seat) => [...state.hands[seat]]);
+  if (remaining.length === 0) return null;
+
+  // CALC-B2 ①：计分牌（红桃、猪、羊、变）已全部有归属，剩下都是无分牌。
+  if (remaining.every((card) => !isScoringCard(card))) {
+    return { mode: 'DEAL_END', reason: 'NO_SCORING_CARDS', leaderSeat: state.leaderSeat };
+  }
+
+  // CALC-B2 ②：领出者的剩余牌都是同花色里最大的牌，后续每墩都会由他收走。
+  const leaderHand = state.hands[state.leaderSeat];
+  if (
+    leaderHand.length > 0 &&
+    leaderHand.every((card) => {
+      const suit = cardSuit(card);
+      const rank = cardRank(card);
+      return remaining.every(
+        (other) => cardSuit(other) !== suit || cardRank(other) <= rank,
+      );
+    })
+  ) {
+    return { mode: 'AUTO_PLAY', reason: 'UNBEATABLE_LEADER', leaderSeat: state.leaderSeat };
+  }
+
+  return null;
+}
+
+/** 按 OPS-02 的固定牌序取最小合法牌，且不读取任何策略。 */
+function chooseFastFinishCard(legalCards: readonly CardCode[]): CardCode {
+  return pickTimeoutCard(legalCards);
+}
+
+function applySimulatedPlay(
+  state: InternalGameState,
+  seat: Seat,
+  card: CardCode,
+): InternalGameState {
+  return {
+    ...state,
+    hands: { ...state.hands, [seat]: state.hands[seat].filter((held) => held !== card) },
+    currentTrick: [...state.currentTrick, { seat, card }],
+    playedCards: [...state.playedCards, { seat, card }],
+    turnSeat: nextSeat(seat),
+    lastDecision: null,
+    message: `快速收尾：${seat} 家打出 ${card}`,
+  };
+}
+
+function buildSettledTrickState(state: InternalGameState): InternalGameState {
+  if (state.phase !== 'PLAYING' || state.currentTrick.length !== 4) {
+    throw new Error('A trick can only be settled after all four cards are played');
+  }
+  const winner = resolveTrickWinner(state.currentTrick);
+  const leadSuit = cardSuit(state.currentTrick[0].card);
+  const capturedCards = {
+    ...state.capturedCards,
+    [winner]: [
+      ...state.capturedCards[winner],
+      ...state.currentTrick.map(({ card }) => card),
+    ],
+  };
+  const firstLedSuitStatus = state.firstLedSuitStatus[leadSuit] === 'NOT_LED'
+    ? { ...state.firstLedSuitStatus, [leadSuit]: 'LED' as const }
+    : state.firstLedSuitStatus;
+  return {
+    ...state,
+    capturedCards,
+    currentTrick: [],
+    firstLedSuitStatus,
+    leaderSeat: winner,
+    turnSeat: winner,
+    trickNumber: state.trickNumber + 1,
+  };
+}
+
+/**
+ * 无分牌阶段直接按合法牌序打完剩余牌。
+ *
+ * 因为剩余牌均非计分牌，后续每墩的归属不会改变团队小分、满贯、窝猪或下一
+ * 副领出者；这里只补齐完整出牌记录，供 13 墩复盘使用。
+ */
+function simulateRemainingPlay(state: InternalGameState): InternalGameState {
+  let next = state;
+  let guard = 0;
+  while (SEATS.some((seat) => next.hands[seat].length > 0)) {
+    if (guard++ > 60) throw new Error('Fast finish did not terminate');
+    if (next.currentTrick.length === 4) {
+      next = buildSettledTrickState(next);
+      continue;
+    }
+    const seat = next.turnSeat;
+    const legalCards = getLegalCards(
+      next.hands[seat],
+      next.currentTrick,
+      next.litCards.map(({ card }) => card),
+      next.firstLedSuitStatus,
+    );
+    next = applySimulatedPlay(next, seat, chooseFastFinishCard(legalCards));
+  }
+  if (next.currentTrick.length === 4) next = buildSettledTrickState(next);
+  if (next.playedCards.length !== 52) {
+    throw new Error('Fast finish did not complete all 52 cards');
+  }
+  return next;
 }
 
 function serializeRound(
@@ -297,6 +434,7 @@ export class MatchController {
       roundNumber: 1,
       dealNumber: 1,
       seed,
+      fastFinishEnabled: options.fastFinish ?? true,
       primaryStrategy: strategies.S,
       totalPigHeads: EMPTY_TEAM_VALUES(),
       wins: EMPTY_TEAM_VALUES(),
@@ -338,6 +476,7 @@ export class MatchController {
     };
     const state: InternalGameState = {
       ...restored,
+      fastFinishEnabled: restored.fastFinishEnabled ?? true,
       wins: restored.wins ?? winsFromRounds(restored.rounds),
       rounds: restored.rounds.map((round) => ({
         ...round,
@@ -370,6 +509,9 @@ export class MatchController {
           13 - this.currentState.playedCards.filter((play) => play.seat === seat).length,
         ]),
       ) as Record<Seat, number>,
+      fastFinish: this.currentState.fastFinishEnabled
+        ? detectFastFinish(this.currentState)
+        : null,
     };
   }
 
@@ -435,11 +577,73 @@ export class MatchController {
     return this.state;
   }
 
-  recommendHumanCard(): CardCode | null {
-    return this.recommendCard('S');
+  recommendHumanLighting(): LightingDecision | null {
+    const state = this.currentState;
+    if (state.phase !== 'LIGHTING' || !this.humanSeats.has('S')) return null;
+    if (this.lightingState.submissions.S) return null;
+    const decision = this.strategies.S.chooseLighting(
+      state.hands.S,
+      this.buildLightingContext('S'),
+    );
+    assertLightingDecisionIsLegal(state.hands.S, decision.cards);
+    return decision;
   }
 
-  recommendCard(seat: Seat): CardCode | null {
+  recommendHumanPlayDecision(): PlayDecision | null {
+    return this.recommendCardDecision('S');
+  }
+
+  recommendHumanCard(): CardCode | null {
+    return this.recommendHumanPlayDecision()?.card ?? null;
+  }
+
+  private buildLightingContext(seat: Seat): LightingContext {
+    const state = this.currentState;
+    return {
+      seat,
+      teamScores: state.teamScores,
+      totalPigHeads: state.totalPigHeads,
+      wins: state.wins,
+      roundNumber: state.roundNumber,
+      dealNumber: state.dealNumber,
+      lightingStatus: getPublicLightingStatus(this.lightingState),
+    };
+  }
+
+  private buildPlayDecisionContext(
+    seat: Seat,
+    legalCards: readonly CardCode[],
+  ): PlayDecisionContext {
+    const state = this.currentState;
+    const litCards = state.litCards.map(({ card }) => card);
+    return {
+      seat,
+      hand: state.hands[seat],
+      legalCards,
+      currentTrick: state.currentTrick,
+      capturedCards: state.capturedCards,
+      litCards,
+      redDoubled: litCards.includes(encodeCard('♥', 14)),
+      teamScores: state.teamScores,
+      totalPigHeads: state.totalPigHeads,
+      wins: state.wins,
+      roundNumber: state.roundNumber,
+      dealNumber: state.dealNumber,
+      trickNumber: state.trickNumber,
+      firstLedSuitStatus: state.firstLedSuitStatus,
+      playedCards: state.playedCards,
+      handCounts: Object.fromEntries(
+        SEATS.map((seat) => [
+          seat,
+          13 - state.playedCards.filter((play) => play.seat === seat).length,
+        ]),
+      ) as Record<Seat, number>,
+      leaderSeat: state.leaderSeat,
+      lightingStatus: state.lightingStatus,
+    };
+  }
+
+  recommendCardDecision(seat: Seat): PlayDecision | null {
     const state = this.currentState;
     if (
       state.phase !== 'PLAYING' ||
@@ -457,17 +661,15 @@ export class MatchController {
       state.firstLedSuitStatus,
     );
     if (legalCards.length === 0) return null;
-    const decision = this.strategies[seat].choosePlay({
-      seat,
-      hand: state.hands[seat],
-      legalCards,
-      currentTrick: state.currentTrick,
-      capturedCards: state.capturedCards,
-      litCards: state.litCards.map(({ card }) => card),
-      redDoubled: state.litCards.some(({ card }) => card === encodeCard('♥', 14)),
-    });
+    const decision = this.strategies[seat].choosePlay(
+      this.buildPlayDecisionContext(seat, legalCards),
+    );
     assertDecisionIsLegal(decision, legalCards);
-    return decision.card;
+    return decision;
+  }
+
+  recommendCard(seat: Seat): CardCode | null {
+    return this.recommendCardDecision(seat)?.card ?? null;
   }
 
   async advanceAi(): Promise<MatchGameState> {
@@ -487,15 +689,9 @@ export class MatchController {
       state.litCards.map(({ card }) => card),
       state.firstLedSuitStatus,
     );
-    const decision = this.strategies[seat].choosePlay({
-      seat,
-      hand: state.hands[seat],
-      legalCards,
-      currentTrick: state.currentTrick,
-      capturedCards: state.capturedCards,
-      litCards: state.litCards.map(({ card }) => card),
-      redDoubled: state.litCards.some(({ card }) => card === encodeCard('♥', 14)),
-    });
+    const decision = this.strategies[seat].choosePlay(
+      this.buildPlayDecisionContext(seat, legalCards),
+    );
     assertDecisionIsLegal(decision, legalCards);
     await this.commitPlay(seat, decision.card, decision);
     return this.state;
@@ -507,30 +703,30 @@ export class MatchController {
       throw new Error('A trick can only be settled after all four cards are played');
     }
 
-    const winner = resolveTrickWinner(state.currentTrick);
-    const leadSuit = cardSuit(state.currentTrick[0].card);
-    const capturedCards = {
-      ...state.capturedCards,
-      [winner]: [
-        ...state.capturedCards[winner],
-        ...state.currentTrick.map(({ card }) => card),
-      ],
-    };
-    const firstLedSuitStatus = state.firstLedSuitStatus[leadSuit] === 'NOT_LED'
-      ? { ...state.firstLedSuitStatus, [leadSuit]: 'LED' as const }
-      : state.firstLedSuitStatus;
-    const trickState: InternalGameState = {
-      ...state,
-      capturedCards,
-      currentTrick: [],
-      firstLedSuitStatus,
-      leaderSeat: winner,
-      turnSeat: winner,
-      trickNumber: state.trickNumber + 1,
-    };
+    const trickState = buildSettledTrickState(state);
+    if (state.playedCards.length === 52) {
+      await this.finishDeal(trickState);
+    } else {
+      this.currentState = trickState;
+      if (this.currentState.fastFinishEnabled && detectFastFinish(trickState)) {
+        await this.completeFastFinish();
+      }
+    }
+    return this.state;
+  }
 
-    if (state.playedCards.length === 52) await this.finishDeal(trickState);
-    else this.currentState = trickState;
+  /**
+   * 完成已满足快速收尾条件的剩余牌。
+   *
+   * 正常出牌流程会在最后一墩结算后自动调用；恢复快照等场景也可以显式调用。
+   * 关闭快速收尾（`fastFinish: false`）时不做任何事。
+   */
+  async completeFastFinish(): Promise<MatchGameState> {
+    if (this.currentState.phase !== 'PLAYING') return this.state;
+    if (!this.currentState.fastFinishEnabled) return this.state;
+    if (!detectFastFinish(this.currentState)) return this.state;
+    const completed = simulateRemainingPlay(this.currentState);
+    await this.finishDeal(completed);
     return this.state;
   }
 
@@ -560,6 +756,7 @@ export class MatchController {
   private static async createDealState(args: {
     readonly mode: ControlMode;
     readonly dealLimit: number;
+    readonly fastFinishEnabled: boolean;
     readonly roundNumber: number;
     readonly dealNumber: number;
     readonly seed: string;
@@ -583,6 +780,7 @@ export class MatchController {
       roundNumber: args.roundNumber,
       dealNumber: args.dealNumber,
       dealLimit: args.dealLimit,
+      fastFinishEnabled: args.fastFinishEnabled,
       hands,
       originalHands: {
         S: [...hands.S],
@@ -630,11 +828,18 @@ export class MatchController {
     const seats = SEATS.filter((seat) => !this.humanSeats.has(seat));
     for (const seat of seats) {
       if (this.lightingState.submissions[seat]) continue;
-      const decision = this.strategies[seat].chooseLighting(this.currentState.hands[seat]);
+      const decision = this.strategies[seat].chooseLighting(
+        this.currentState.hands[seat],
+        this.buildLightingContext(seat),
+      );
       this.lightingState = submitLighting(this.lightingState, seat, decision.cards);
+      // Refresh public status after every submission so later AI seats see the
+      // latest public submission count rather than the pre-loop snapshot.
+      this.currentState = {
+        ...this.currentState,
+        lightingStatus: getPublicLightingStatus(this.lightingState),
+      };
     }
-    const state = this.currentState;
-    this.currentState = { ...state, lightingStatus: getPublicLightingStatus(this.lightingState) };
   }
 
   private maybeRevealLighting(): void {
@@ -717,6 +922,7 @@ export class MatchController {
       const nextStateArgs = {
         mode: state.mode,
         dealLimit: state.dealLimit,
+        fastFinishEnabled: state.fastFinishEnabled,
         roundNumber: state.roundNumber,
         dealNumber: state.dealNumber + 1,
         seed: await deriveDealSeed(state.dealSeeds[0] as string, state.roundNumber, state.dealNumber + 1),
@@ -779,6 +985,7 @@ export class MatchController {
       const { state: nextState, lightingState } = await MatchController.createDealState({
         mode: state.mode,
         dealLimit: state.dealLimit,
+        fastFinishEnabled: state.fastFinishEnabled,
         roundNumber: state.roundNumber + 1,
         dealNumber: 1,
         seed: nextSeed,

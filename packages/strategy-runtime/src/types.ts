@@ -133,6 +133,7 @@ export interface IntegerParamSpec {
   enum?: number[];
   default: number;
   'x-label'?: string;
+  'x-description'?: string;
   'x-labels'?: Record<string, string>;
 }
 

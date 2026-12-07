@@ -177,7 +177,7 @@ describe('baseline lighting and play strategy', () => {
   it('locks the selected extension in an immutable strategy session snapshot', async () => {
     const extension = parseStrategyExtensionProfile(EMPTY_PROFILE_JSON);
     const session = await createStrategySession(extension);
-    expect(session.strategyId).toBe('baseline+test-extension');
+    expect(session.strategyId).toBe('v15-core+test-extension');
     expect(session.configurationHash).toMatch(/^[a-f\d]{64}$/);
     expect(Object.isFrozen(session.extension)).toBe(true);
     expect(Object.isFrozen(session.extension?.playBias)).toBe(true);

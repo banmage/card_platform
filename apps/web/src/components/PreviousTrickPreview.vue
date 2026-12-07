@@ -1,123 +1,62 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
-import { SEATS, cardLabel, type CardCode, type Seat } from '@card-platform/pig-domain';
-import type { DealRecord } from '@card-platform/pig-domain';
-import { resolveTrickWinner, type TrickPlay } from '@card-platform/pig-domain';
+import { computed } from 'vue';
+import {
+  cardLabel,
+  resolveTrickWinner,
+  type CardCode,
+  type RevealedLight,
+  type Seat,
+  type TrickPlay,
+} from '@card-platform/pig-domain';
 import PlayingCard from './PlayingCard.vue';
 
 const props = defineProps<{
-  deal: DealRecord | null;
+  trick: readonly TrickPlay[] | null;
+  litCards: readonly RevealedLight[];
+  roundNumber: number;
+  dealNumber: number;
+  trickNumber: number;
 }>();
 
 const SEAT_NAMES: Record<Seat, string> = { S: '南', E: '东', N: '北', W: '西' };
-const TRICK_INTERVAL_MS = 1600;
-const trickIndex = ref(0);
-let timer: number | undefined;
 
-interface TrickView {
-  index: number;
-  leader: Seat;
-  winner: Seat;
-  plays: readonly TrickPlay[];
-}
-
-const tricks = computed<TrickView[]>(() => {
-  const plays = props.deal?.playedCards ?? [];
-  const result: TrickView[] = [];
-  for (let offset = 0; offset + 4 <= plays.length; offset += 4) {
-    const trickPlays = plays.slice(offset, offset + 4);
-    result.push({
-      index: result.length,
-      leader: trickPlays[0].seat,
-      winner: resolveTrickWinner(trickPlays),
-      plays: trickPlays,
-    });
-  }
-  return result;
-});
-
-const currentTrick = computed(() => tricks.value[trickIndex.value] ?? null);
-const litSet = computed(() => new Set(props.deal?.litCards.map(({ card }) => card) ?? []));
+const leader = computed(() => props.trick?.[0]?.seat ?? null);
+const winner = computed(() =>
+  props.trick && props.trick.length === 4 ? resolveTrickWinner(props.trick) : null,
+);
+const litSet = computed(() => new Set(props.litCards.map(({ card }) => card)));
 const autoLitSet = computed(
-  () => new Set(props.deal?.litCards.filter(({ isAuto }) => isAuto).map(({ card }) => card) ?? []),
+  () => new Set(props.litCards.filter(({ isAuto }) => isAuto).map(({ card }) => card)),
 );
-const seatScores = computed(() =>
-  SEATS.map((seat) => ({
-    seat,
-    name: SEAT_NAMES[seat],
-    finalScore: props.deal?.score.players[seat].finalScore ?? 0,
-  })),
-);
-const teamScores = computed(() => props.deal?.score.teams ?? { A: 0, B: 0 });
-
-function formatSigned(value: number): string {
-  return value > 0 ? `+${value}` : String(value);
-}
 
 const playedBySeat = computed(() => {
   const result: Partial<Record<Seat, CardCode>> = {};
-  for (const play of currentTrick.value?.plays ?? []) result[play.seat] = play.card;
+  for (const play of props.trick ?? []) result[play.seat] = play.card;
   return result;
 });
 
 const orderBySeat = computed(() => {
   const result: Partial<Record<Seat, number>> = {};
-  (currentTrick.value?.plays ?? []).forEach((play, index) => {
+  (props.trick ?? []).forEach((play, index) => {
     result[play.seat] = index + 1;
   });
   return result;
 });
-
-function stopTimer(): void {
-  if (timer !== undefined) {
-    window.clearInterval(timer);
-    timer = undefined;
-  }
-}
-
-function startTimer(): void {
-  stopTimer();
-  if (tricks.value.length <= 1) return;
-  timer = window.setInterval(() => {
-    trickIndex.value = (trickIndex.value + 1) % tricks.value.length;
-  }, TRICK_INTERVAL_MS);
-}
-
-function step(delta: number): void {
-  if (tricks.value.length === 0) return;
-  trickIndex.value = (trickIndex.value + delta + tricks.value.length) % tricks.value.length;
-  startTimer();
-}
-
-watch(
-  () => props.deal,
-  () => {
-    trickIndex.value = 0;
-    startTimer();
-  },
-);
-
-onMounted(startTimer);
-onBeforeUnmount(stopTimer);
 </script>
 
 <template>
-  <div class="previous-deal-preview">
-    <div v-if="!deal || tricks.length === 0" class="preview-empty">暂无已完成的牌副</div>
+  <div class="previous-trick-preview">
+    <div v-if="!trick || trick.length === 0" class="preview-empty">暂无上一墩</div>
 
     <template v-else>
       <header class="preview-header">
         <div>
-          <strong>上一副 · 第 {{ deal.roundNumber }} 局 · 第 {{ deal.dealNumber }} 副</strong>
-          <span>第 {{ trickIndex + 1 }} / {{ tricks.length }} 墩</span>
-        </div>
-        <div class="preview-step">
-          <button type="button" aria-label="上一墩" @click="step(-1)">‹</button>
-          <button type="button" aria-label="下一墩" @click="step(1)">›</button>
+          <strong>上一墩 · 第 {{ roundNumber }} 局 · 第 {{ dealNumber }} 副</strong>
+          <span>第 {{ trickNumber }} 墩</span>
         </div>
       </header>
 
-      <div v-if="currentTrick" class="mini-trick-board">
+      <div class="mini-trick-board">
         <div class="mini-slot mini-slot-n">
           <PlayingCard
             v-if="playedBySeat.N !== undefined"
@@ -160,30 +99,21 @@ onBeforeUnmount(stopTimer);
         </div>
       </div>
 
-      <footer v-if="currentTrick" class="preview-footer">
-        <span>领出 {{ SEAT_NAMES[currentTrick.leader] }}家</span>
-        <span>赢家 {{ SEAT_NAMES[currentTrick.winner] }}家</span>
+      <footer class="preview-footer">
+        <span v-if="leader">领出 {{ SEAT_NAMES[leader] }}家</span>
+        <span v-if="winner">赢家 {{ SEAT_NAMES[winner] }}家</span>
         <span class="preview-order-list">
-          <template v-for="(play, index) in currentTrick.plays" :key="`order-${index}`">
-            <b>{{ SEAT_NAMES[play.seat] }}</b>{{ cardLabel(play.card) }}<i v-if="index < currentTrick.plays.length - 1">→</i>
+          <template v-for="(play, index) in trick" :key="`order-${index}`">
+            <b>{{ SEAT_NAMES[play.seat] }}</b>{{ cardLabel(play.card) }}<i v-if="index < trick.length - 1">→</i>
           </template>
         </span>
       </footer>
-
-      <div class="preview-scores" aria-label="本副个人与队伍小分">
-        <span v-for="row in seatScores" :key="`score-${row.seat}`">
-          {{ row.name }} <b>{{ formatSigned(row.finalScore) }}</b>
-        </span>
-        <span class="preview-team-score">
-          A 队 {{ formatSigned(teamScores.A) }} · B 队 {{ formatSigned(teamScores.B) }}
-        </span>
-      </div>
     </template>
   </div>
 </template>
 
 <style scoped>
-.previous-deal-preview {
+.previous-trick-preview {
   width: 276px;
   padding: 10px;
   border: 1px solid rgba(255, 255, 255, 0.22);
@@ -224,31 +154,6 @@ onBeforeUnmount(stopTimer);
 .preview-header span {
   color: rgba(234, 245, 238, 0.7);
   font-size: 10px;
-}
-
-.preview-step {
-  display: flex;
-  gap: 3px;
-}
-
-.preview-step button {
-  display: grid;
-  width: 22px;
-  height: 22px;
-  place-items: center;
-  padding: 0;
-  border: 1px solid rgba(255, 255, 255, 0.25);
-  border-radius: 5px;
-  background: rgba(255, 255, 255, 0.08);
-  color: #eaf5ee;
-  font-size: 16px;
-  line-height: 1;
-  cursor: pointer;
-}
-
-.preview-step button:hover {
-  background: rgba(255, 225, 154, 0.18);
-  color: #ffe19a;
 }
 
 .mini-trick-board {
@@ -352,27 +257,5 @@ onBeforeUnmount(stopTimer);
   margin: 0 2px;
   color: rgba(234, 245, 238, 0.4);
   font-style: normal;
-}
-
-.preview-scores {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 3px 9px;
-  margin-top: 6px;
-  padding-top: 6px;
-  border-top: 1px solid rgba(255, 255, 255, 0.14);
-  color: rgba(234, 245, 238, 0.72);
-  font-size: 10px;
-}
-
-.preview-scores b {
-  color: #ffe19a;
-  font-weight: 800;
-}
-
-.preview-team-score {
-  flex-basis: 100%;
-  color: #eaf5ee;
-  font-weight: 700;
 }
 </style>

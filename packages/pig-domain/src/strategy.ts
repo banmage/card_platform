@@ -1,5 +1,7 @@
 import type { CardCode, Seat } from './cards';
-import type { TrickPlay } from './legality';
+import type { FirstLedStatus, TrickPlay } from './legality';
+import type { PublicLightingStatus } from './lighting';
+import type { TeamValues } from './scoring';
 
 /**
  * Headless strategy boundary owned by the game domain.
@@ -14,6 +16,20 @@ export interface LightingDecision {
   readonly reasons: readonly string[];
 }
 
+/**
+ * Public lighting-phase observation. Contains no hidden hands and no other
+ * players' unrevealed cards. `lightingStatus` is the public submission status.
+ */
+export interface LightingContext {
+  readonly seat: Seat;
+  readonly teamScores: TeamValues;
+  readonly totalPigHeads: TeamValues;
+  readonly wins: TeamValues;
+  readonly roundNumber: number;
+  readonly dealNumber: number;
+  readonly lightingStatus: readonly PublicLightingStatus[];
+}
+
 export interface PlayDecisionContext {
   readonly seat: Seat;
   readonly hand: readonly CardCode[];
@@ -23,6 +39,20 @@ export interface PlayDecisionContext {
   readonly litCards: readonly CardCode[];
   readonly redDoubled: boolean;
   readonly signals?: readonly StrategyHint[];
+
+  // V1.5-lite public observation. Optional in Phase 1 so older callers and
+  // tests keep compiling; Phase 2 makes these required.
+  readonly teamScores?: TeamValues;
+  readonly totalPigHeads?: TeamValues;
+  readonly wins?: TeamValues;
+  readonly roundNumber?: number;
+  readonly dealNumber?: number;
+  readonly trickNumber?: number;
+  readonly firstLedSuitStatus?: FirstLedStatus;
+  readonly playedCards?: readonly TrickPlay[];
+  readonly handCounts?: Readonly<Record<Seat, number>>;
+  readonly leaderSeat?: Seat;
+  readonly lightingStatus?: readonly PublicLightingStatus[];
 }
 
 export interface StrategyHint {
@@ -41,7 +71,7 @@ export interface StrategySession {
   readonly strategyId: string;
   readonly strategyVersion: string;
   readonly configurationHash: string;
-  chooseLighting(hand: readonly CardCode[]): LightingDecision;
+  chooseLighting(hand: readonly CardCode[], context?: LightingContext): LightingDecision;
   choosePlay(context: PlayDecisionContext): PlayDecision;
 }
 

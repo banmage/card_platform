@@ -6,7 +6,7 @@ import {
 } from '@card-platform/pig-domain';
 import type { ResolvedStrategy } from '@card-platform/strategy-runtime';
 import type { StrategySession } from '@card-platform/pig-domain';
-import { createStrategySession } from './strategySession';
+import { createStrategySession, type StrategyImplementation } from './strategySession';
 import type { StrategyExtensionProfile } from './strategyProfile';
 
 function profileIdFor(packageId: string): string {
@@ -19,8 +19,8 @@ function profileIdFor(packageId: string): string {
 
 /**
  * Transitional bridge between the formal strategy package/Profile model and
- * the MVP baseline strategy. The MVP profile is the first, deliberately small
- * subset of the declarative parameter model:
+ * the parameter-adapter baseline. The MVP profile is the first, deliberately
+ * small subset of the declarative parameter model:
  *
  *   light.*                -> lightingBias
  *   play.preserveKeyCards  -> playBias.preserveKeyCards
@@ -29,9 +29,15 @@ function profileIdFor(packageId: string): string {
  *
  * A later declarative interpreter can replace this adapter without changing
  * registry, package or profile storage.
+ *
+ * Bound packages keep the baseline adapter by default so Profile play
+ * parameters remain effective. The platform-wide `v15-core` default applies to
+ * unbound matches; callers can still pass an explicit implementation for
+ * experiments that understand the reduced parameter scope.
  */
 export async function createSessionFromResolvedStrategy(
   resolved: ResolvedStrategy,
+  implementation: StrategyImplementation = 'baseline',
 ): Promise<StrategySession> {
   const parameters = resolved.parameters;
   const extension: StrategyExtensionProfile = {
@@ -53,5 +59,5 @@ export async function createSessionFromResolvedStrategy(
     },
     signalBias: {},
   };
-  return createStrategySession(extension);
+  return createStrategySession(extension, implementation);
 }

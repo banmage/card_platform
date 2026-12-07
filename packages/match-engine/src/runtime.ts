@@ -8,8 +8,10 @@ import {
   getLegalCards,
   pickTimeoutCard,
   type CardCode,
+  type LightingContext,
   type MatchControllerSnapshot,
   type MatchGameState,
+  type PlayDecisionContext,
   type Seat,
   type StrategySession,
 } from '@card-platform/pig-domain';
@@ -356,6 +358,48 @@ export class MatchRuntime {
    * own hand and public table state reach the recommendation strategy, and the
    * result is validated against the same legal sets as a real action.
    */
+  private buildLightingContext(seat: Seat): LightingContext {
+    const state = this.controller.state;
+    return {
+      seat,
+      teamScores: state.teamScores,
+      totalPigHeads: state.totalPigHeads,
+      wins: state.wins,
+      roundNumber: state.roundNumber,
+      dealNumber: state.dealNumber,
+      lightingStatus: state.lightingStatus,
+    };
+  }
+
+  private buildPlayContext(
+    seat: Seat,
+    hand: readonly CardCode[],
+    legalCards: readonly CardCode[],
+  ): PlayDecisionContext {
+    const state = this.controller.state;
+    const litCards = state.litCards.map(({ card }) => card);
+    return {
+      seat,
+      hand,
+      legalCards,
+      currentTrick: state.currentTrick,
+      capturedCards: state.capturedCards,
+      litCards,
+      redDoubled: litCards.includes(HEART_A),
+      teamScores: state.teamScores,
+      totalPigHeads: state.totalPigHeads,
+      wins: state.wins,
+      roundNumber: state.roundNumber,
+      dealNumber: state.dealNumber,
+      trickNumber: state.trickNumber,
+      firstLedSuitStatus: state.firstLedSuitStatus,
+      playedCards: state.playedCards,
+      handCounts: state.handCounts,
+      leaderSeat: state.leaderSeat,
+      lightingStatus: state.lightingStatus,
+    };
+  }
+
   recommend(principalId: string, options: RecommendationOptions = {}): Recommendation {
     const seat = this.requireHumanSeat(principalId);
     this.requireHumanControl(seat);
@@ -395,7 +439,7 @@ export class MatchRuntime {
         if (submitted) {
           failProtocol('INVALID_ACTION', `Seat ${seat} has already submitted lighting`);
         }
-        const choice = strategy.chooseLighting(hand);
+        const choice = strategy.chooseLighting(hand, this.buildLightingContext(seat));
         assertLightingDecisionIsLegal(hand, choice.cards);
         return {
           seat,
@@ -416,15 +460,9 @@ export class MatchRuntime {
           litCards,
           state.firstLedSuitStatus,
         );
-        const choice = strategy.choosePlay({
-          seat,
-          hand,
-          legalCards,
-          currentTrick: state.currentTrick,
-          capturedCards: state.capturedCards,
-          litCards,
-          redDoubled: litCards.includes(HEART_A),
-        });
+        const choice = strategy.choosePlay(
+          this.buildPlayContext(seat, hand, legalCards),
+        );
         assertDecisionIsLegal(choice, legalCards);
         return {
           seat,
@@ -541,7 +579,7 @@ export class MatchRuntime {
         this.claimDecision(seat, decision, 'AI', now);
         const choice = this.controller
           .strategyFor(seat)
-          .chooseLighting(this.controller.handFor(seat));
+          .chooseLighting(this.controller.handFor(seat), this.buildLightingContext(seat));
         this.controller.submitLighting(seat, choice.cards);
         this.settleDecision(seat, decision, 'AI', now);
         this.revision += 1;

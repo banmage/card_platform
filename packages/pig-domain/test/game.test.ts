@@ -1,6 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { HEART_A, PIG, SHEEP, TRANSFORMER } from '../src/cards';
-import { MatchController } from '../src/game';
+import {
+  HEART_A,
+  PIG,
+  SHEEP,
+  TRANSFORMER,
+  encodeCard,
+  type CardCode,
+  type Seat,
+} from '../src/cards';
+import { MatchController, detectFastFinish } from '../src/game';
 import { getLegalCards } from '../src/legality';
 
 const SEED = '000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f';
@@ -152,5 +160,97 @@ describe('match controller', () => {
     expect(legalCards).toContain(match.recommendHumanCard());
     await match.playHumanCard(legalCards[0]);
     expect(match.recommendHumanCard()).toBeNull();
+  });
+
+  it('exposes strategy reasons for human lighting and play recommendations', async () => {
+    const match = await MatchController.create({
+      mode: 'HUMAN_SOUTH',
+      seed: SEED,
+      dealLimit: 1,
+    });
+
+    const lighting = match.recommendHumanLighting();
+    expect(lighting).not.toBeNull();
+    expect(lighting?.reasons.length).toBeGreaterThan(0);
+    for (const card of lighting?.cards ?? []) {
+      expect(match.state.hand).toContain(card);
+    }
+
+    match.submitHumanLighting(lighting?.cards ?? []);
+    let guard = 0;
+    while (match.state.turnSeat !== 'S') {
+      if (guard++ > 200) throw new Error('did not reach the human turn');
+      if (match.state.currentTrick.length === 4) await match.settleCurrentTrick();
+      else await match.advanceAi();
+    }
+
+    const play = match.recommendHumanPlayDecision();
+    expect(play).not.toBeNull();
+    expect(play?.reason.length).toBeGreaterThan(0);
+    expect(match.recommendHumanCard()).toBe(play?.card);
+
+    await match.playHumanCard(play!.card);
+    expect(match.recommendHumanPlayDecision()).toBeNull();
+    expect(match.recommendHumanLighting()).toBeNull();
+  });
+});
+
+describe('fast finish detection', () => {
+  function hands(overrides: Partial<Record<Seat, CardCode[]>>): Record<Seat, CardCode[]> {
+    return { S: [], E: [], N: [], W: [], ...overrides };
+  }
+
+  function detect(overrides: Partial<Record<Seat, CardCode[]>>, leaderSeat: Seat = 'S') {
+    return detectFastFinish({
+      phase: 'PLAYING',
+      hands: hands(overrides),
+      leaderSeat,
+      currentTrick: [],
+    });
+  }
+
+  it('ends the deal when only non-scoring cards remain', () => {
+    expect(
+      detect({
+        S: [encodeCard('♠', 2)],
+        E: [encodeCard('♥', 5), PIG, SHEEP, TRANSFORMER],
+      }),
+    ).toBeNull();
+
+    expect(
+      detect({
+        S: [encodeCard('♠', 2)],
+        E: [encodeCard('♦', 2)],
+        N: [encodeCard('♣', 3)],
+      }),
+    ).toEqual({ mode: 'DEAL_END', reason: 'NO_SCORING_CARDS', leaderSeat: 'S' });
+  });
+
+  it('auto-plays when the leader holds every top remaining card', () => {
+    expect(
+      detect({
+        S: [encodeCard('♠', 14), encodeCard('♥', 14)],
+        E: [encodeCard('♠', 13), encodeCard('♥', 13)],
+        N: [encodeCard('♦', 2)],
+      }),
+    ).toEqual({ mode: 'AUTO_PLAY', reason: 'UNBEATABLE_LEADER', leaderSeat: 'S' });
+
+    expect(
+      detect({
+        S: [encodeCard('♠', 14), encodeCard('♥', 12)],
+        E: [encodeCard('♥', 13)],
+      }),
+    ).toBeNull();
+  });
+
+  it('does not fast-finish in the middle of a trick', () => {
+    expect(
+      detectFastFinish({
+        phase: 'PLAYING',
+        hands: hands({ S: [encodeCard('♠', 2)], E: [encodeCard('♦', 2)] }),
+        leaderSeat: 'S',
+        currentTrick: [{ seat: 'S', card: encodeCard('♠', 2) }],
+      }),
+    ).toBeNull();
   });
 });

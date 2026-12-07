@@ -49,6 +49,21 @@ describe('strategy binding integration', () => {
     expect(final.matchResult).not.toBeNull();
   });
 
+  it('honors an explicit baseline rollback selector for a bound package', async () => {
+    const { registry, pkg } = await openRegistryWithFactory();
+    const resolved = registry.resolveBinding({
+      packageId: pkg.manifest.packageId,
+      version: pkg.manifest.version,
+    });
+
+    const platformDefault = await createSessionFromResolvedStrategy(resolved);
+    const v15 = await createSessionFromResolvedStrategy(resolved, 'v15-core');
+    const baseline = await createSessionFromResolvedStrategy(resolved, 'baseline');
+    expect(platformDefault.strategyId.startsWith('baseline+')).toBe(true);
+    expect(v15.strategyId.startsWith('v15-core+')).toBe(true);
+    expect(baseline.strategyId.startsWith('baseline+')).toBe(true);
+  });
+
   it('reproduces the full match from the same seed and binding', async () => {
     const { registry, pkg } = await openRegistryWithFactory();
     const resolved = registry.resolveBinding({

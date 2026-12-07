@@ -11,6 +11,7 @@ import {
   type Seat,
 } from '@card-platform/pig-domain';
 import type {
+  LightingContext,
   LightingDecision,
   PlayDecision,
   PlayDecisionContext,
@@ -20,6 +21,7 @@ import type {
 import type { StrategyExtensionProfile } from './strategyProfile';
 
 export type {
+  LightingContext,
   LightingDecision,
   PlayDecision,
   PlayDecisionContext,
@@ -91,6 +93,7 @@ function lightingBaseScore(card: CardCode, hand: readonly CardCode[]): { score: 
 export function chooseLighting(
   hand: readonly CardCode[],
   extension: StrategyExtensionProfile | null = null,
+  _context?: LightingContext,
 ): LightingDecision {
   assertCardCodes(hand, 'Hand');
   const cards: CardCode[] = [];

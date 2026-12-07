@@ -7,43 +7,57 @@
       "type": "integer",
       "minimum": 0,
       "maximum": 5,
-      "default": 0
+      "default": 0,
+      "x-label": "补充亮猪",
+      "x-description": "在规则基线之外，追加亮出猪 ♠Q 的倾向。"
     },
     "light.sheep": {
       "type": "integer",
       "minimum": 0,
       "maximum": 5,
-      "default": 0
+      "default": 0,
+      "x-label": "补充亮羊",
+      "x-description": "在规则基线之外，追加亮出羊 ♦J 的倾向。"
     },
     "light.transformer": {
       "type": "integer",
       "minimum": 0,
       "maximum": 5,
-      "default": 0
+      "default": 0,
+      "x-label": "补充亮变",
+      "x-description": "在规则基线之外，追加亮出变压器 ♣10 的倾向。"
     },
     "light.heartA": {
       "type": "integer",
       "minimum": 0,
       "maximum": 5,
-      "default": 0
+      "default": 0,
+      "x-label": "补充亮红",
+      "x-description": "在规则基线之外，追加亮出红桃 A 的倾向。"
     },
     "play.preserveKeyCards": {
       "type": "integer",
       "minimum": 0,
       "maximum": 5,
-      "default": 1
+      "default": 1,
+      "x-label": "保留关键牌",
+      "x-description": "调整猪、羊、变压器、红桃 A 在出牌排序中的保留强度。"
     },
     "play.preferLowerRank": {
       "type": "integer",
       "minimum": 0,
       "maximum": 5,
-      "default": 1
+      "default": 1,
+      "x-label": "优先低牌",
+      "x-description": "调整同等级候选牌中先出小牌的强度。"
     },
     "play.dumpPenalty": {
       "type": "integer",
       "minimum": 0,
       "maximum": 5,
-      "default": 1
+      "default": 1,
+      "x-label": "主动弃罚分牌",
+      "x-description": "调整非搭档领先时主动打出猪或红桃等罚分牌的倾向。"
     }
   }
 }

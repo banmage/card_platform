@@ -34,7 +34,7 @@ const props = withDefaults(
 );
 
 const emit = defineEmits<{
-  (e: 'click'): void;
+  (e: 'click', event: MouseEvent): void;
   (e: 'contextmenu', event: MouseEvent): void;
   (e: 'dblclick', event: MouseEvent): void;
 }>();
@@ -63,7 +63,7 @@ const keyIcon = computed(() => (validCard.value ? KEY_CARD_ICONS[props.card!] ??
     :class="[`size-${size}`, red ? 'red' : 'black', { clickable, selected, 'auto-lit': autoLit }]"
     :disabled="!clickable"
     :aria-label="`${suit}${rank}${keyName ? ` ${keyName}` : ''}${autoLit ? ' 自动亮牌' : ''}`"
-    @click="emit('click')"
+    @click="emit('click', $event)"
     @contextmenu="emit('contextmenu', $event)"
     @dblclick="emit('dblclick', $event)"
   >

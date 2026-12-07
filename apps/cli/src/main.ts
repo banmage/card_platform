@@ -18,7 +18,10 @@ import {
   writePackageToZipFile,
 } from '@card-platform/strategy-runtime/node';
 import { MatchController } from '@card-platform/pig-domain';
-import { createSessionFromResolvedStrategy } from '@card-platform/pig-strategy';
+import {
+  createSessionFromResolvedStrategy,
+  runAbComparison,
+} from '@card-platform/pig-strategy';
 
 const DEFAULT_ROOT = path.resolve('.card-platform/strategies');
 
@@ -148,6 +151,22 @@ async function main(): Promise<void> {
   const [group, action] = args.command;
   if (!group || group === 'help' || hasFlag(args, 'help')) {
     printHelp();
+    return;
+  }
+
+  // A/B does not touch the package registry; keep it usable even when the
+  // local registry is absent or invalid.
+  if (group === 'ab') {
+    const seedCount = Number(flag(args, 'seeds') ?? '10');
+    const deals = Number(flag(args, 'deals') ?? '1');
+    if (!Number.isSafeInteger(seedCount) || seedCount < 1 || seedCount > 1000) {
+      throw new StrategyError('INVALID_ARGUMENT', '--seeds must be an integer in [1, 1000]');
+    }
+    if (!Number.isSafeInteger(deals) || deals < 1 || deals > 100) {
+      throw new StrategyError('INVALID_ARGUMENT', '--deals must be an integer in [1, 100]');
+    }
+    const report = await runAbComparison({ seedCount, dealLimit: deals });
+    console.log(JSON.stringify(report, null, 2));
     return;
   }
 
@@ -446,6 +465,7 @@ Defaults and validation:
   factory-reset
   bind <id@version>[#profileId@revision]
   run <id@version>[#profileId@revision] [--seed <64 hex>] [--deals N]
+  ab [--seeds N] [--deals N]
 
 Global:
   --root <dir>        Registry root (default .card-platform/strategies)

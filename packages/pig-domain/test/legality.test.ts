@@ -35,13 +35,33 @@ describe('getLegalCards', () => {
     ]);
   });
 
-  it('allows following with a lit card on the suit’s first lead (R-30)', () => {
+  it('filters a lit card from the forced follow on the suit’s first lead', () => {
     const pig = card('♠', 12);
     const three = card('♠', 3);
     const trick: TrickPlay[] = [{ seat: 'S', card: card('♠', 2) }];
     expect(
       getLegalCards([pig, three], trick, [pig], EMPTY_FIRST_LED_STATUS),
-    ).toEqual([pig, three]);
+    ).toEqual([three]);
+  });
+
+  it('forces the lit card when it is the only card left in the led suit', () => {
+    const pig = card('♠', 12);
+    const trick: TrickPlay[] = [{ seat: 'S', card: card('♠', 2) }];
+    expect(getLegalCards([pig], trick, [pig], EMPTY_FIRST_LED_STATUS)).toEqual([pig]);
+  });
+
+  it('allows following with a lit card after the suit has been led once', () => {
+    const sheep = card('♦', 11);
+    const three = card('♦', 3);
+    const status: FirstLedStatus = { ...EMPTY_FIRST_LED_STATUS, '♦': 'LED' };
+    const trick: TrickPlay[] = [{ seat: 'S', card: card('♦', 2) }];
+    expect(getLegalCards([sheep, three], trick, [sheep], status)).toEqual([sheep, three]);
+  });
+
+  it('allows discarding a lit card off-suit on a suit’s first lead', () => {
+    const sheep = card('♦', 11);
+    const trick: TrickPlay[] = [{ seat: 'S', card: card('♠', 2) }];
+    expect(getLegalCards([sheep], trick, [sheep], EMPTY_FIRST_LED_STATUS)).toEqual([sheep]);
   });
 
   it('requires following suit when possible and permits discards when void', () => {

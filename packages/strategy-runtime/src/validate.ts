@@ -606,6 +606,9 @@ export function validateParamsSchema(raw: JsonValue): ParamsSchema {
       ...(enumValues ? { enum: enumValues } : {}),
       default: specRaw.default,
       ...(typeof specRaw['x-label'] === 'string' ? { 'x-label': specRaw['x-label'] } : {}),
+      ...(typeof specRaw['x-description'] === 'string'
+        ? { 'x-description': specRaw['x-description'] }
+        : {}),
       ...(isObject(specRaw['x-labels'])
         ? { 'x-labels': specRaw['x-labels'] as unknown as Record<string, string> }
         : {}),

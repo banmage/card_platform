@@ -1,0 +1,294 @@
+import { describe, expect, it } from 'vitest';
+import {
+  HEART_A,
+  PIG,
+  SHEEP,
+  TRANSFORMER,
+  encodeCard,
+  type CardCode,
+  type LightingContext,
+  type TeamValues,
+} from '@card-platform/pig-domain';
+import { chooseLightingV15 } from '../src/v15/lighting';
+import { evaluateLightingPosture } from '../src/v15/posture';
+import { createStrategySession } from '../src/strategySession';
+import { MatchController } from '@card-platform/pig-domain';
+
+const C = encodeCard;
+
+function ctx(
+  scores: TeamValues = { A: 0, B: 0 },
+  seat: LightingContext['seat'] = 'S',
+  dealNumber = 1,
+): LightingContext {
+  return {
+    seat,
+    teamScores: scores,
+    totalPigHeads: { A: 0, B: 0 },
+    wins: { A: 0, B: 0 },
+    roundNumber: 1,
+    dealNumber,
+    lightingStatus: [],
+  };
+}
+
+function cards(codes: ReadonlyArray<readonly [Parameters<typeof C>[0], number]>): CardCode[] {
+  return codes.map(([suit, rank]) => C(suit, rank));
+}
+
+describe('V1.5-lite posture', () => {
+  it('covers every score band and applies the fixed merge order', () => {
+    expect(evaluateLightingPosture({ A: -800, B: 0 }, 'S', 1).kind).toBe('OWN_DANGER');
+    expect(evaluateLightingPosture({ A: -700, B: 0 }, 'S', 1).kind).toBe('OWN_BUFFER');
+    expect(evaluateLightingPosture({ A: -600, B: 0 }, 'S', 1).kind).toBe('OWN_BUFFER');
+    expect(evaluateLightingPosture({ A: 0, B: 900 }, 'S', 1).kind).toBe('OPP_SURGE');
+    expect(evaluateLightingPosture({ A: 0, B: -600 }, 'S', 1).kind).toBe('OPP_BUFFER');
+    expect(evaluateLightingPosture({ A: 900, B: 0 }, 'S', 1).kind).toBe('OWN_SURGE');
+    expect(evaluateLightingPosture({ A: 0, B: -900 }, 'S', 1).kind).toBe('OPP_DANGER');
+    expect(evaluateLightingPosture({ A: 600, B: 0 }, 'S', 1).kind).toBe('OWN_SAFE');
+    expect(evaluateLightingPosture({ A: 600, B: 0 }, 'E', 1).kind).toBe('OPP_SAFE');
+    expect(evaluateLightingPosture({ A: 0, B: 0 }, 'S', 1).kind).toBe('EVEN');
+    expect(evaluateLightingPosture({ A: 0, B: 0 }, 'E', 1).kind).toBe('EVEN');
+  });
+
+  it('marks deal 18+ as late-deal risk', () => {
+    expect(evaluateLightingPosture({ A: 0, B: 0 }, 'S', 17).lateDeal).toBe(false);
+    expect(evaluateLightingPosture({ A: 0, B: 0 }, 'S', 18).lateDeal).toBe(true);
+  });
+});
+
+describe('V1.5-lite lighting golden vectors', () => {
+  it('lights a full-control sheep as S', () => {
+    const hand = [
+      SHEEP,
+      C('♦', 14),
+      C('♦', 13),
+      C('♦', 12),
+      ...cards([['♠', 2], ['♠', 3], ['♠', 4], ['♠', 5]]),
+      ...cards([['♥', 2], ['♥', 3], ['♥', 4]]),
+      C('♣', 2),
+      C('♣', 3),
+    ];
+    const decision = chooseLightingV15(hand, ctx());
+    expect(decision.cards).toEqual([SHEEP]);
+    expect(decision.reasons.join('\n')).toContain('档位S');
+  });
+
+  it('vetoes a sheep with a two-card diamond suit', () => {
+    const hand = [
+      SHEEP,
+      C('♦', 2),
+      ...cards([['♠', 2], ['♠', 3], ['♠', 4], ['♠', 5], ['♠', 6]]),
+      ...cards([['♥', 2], ['♥', 3], ['♥', 4]]),
+      ...cards([['♣', 2], ['♣', 3], ['♣', 4]]),
+    ];
+    const decision = chooseLightingV15(hand, ctx());
+    expect(decision.cards).toEqual([]);
+    expect(decision.reasons.join('\n')).toContain('策略否决');
+  });
+
+  it('lights AKQJ five-card hearts as S', () => {
+    const hand = [
+      HEART_A,
+      C('♥', 13),
+      C('♥', 12),
+      C('♥', 11),
+      C('♥', 2),
+      ...cards([['♠', 2], ['♠', 3], ['♠', 4], ['♠', 5]]),
+      ...cards([['♦', 2], ['♦', 3], ['♦', 4]]),
+      C('♣', 2),
+    ];
+    const decision = chooseLightingV15(hand, ctx());
+    expect(decision.cards).toEqual([HEART_A]);
+  });
+
+  it('vetoes AKQ-without-J when hearts are exactly four', () => {
+    const hand = [
+      HEART_A,
+      C('♥', 13),
+      C('♥', 12),
+      C('♥', 2),
+      ...cards([['♠', 2], ['♠', 3], ['♠', 4], ['♠', 5]]),
+      ...cards([['♦', 2], ['♦', 3], ['♦', 4]]),
+      C('♣', 2),
+      C('♣', 3),
+    ];
+    const decision = chooseLightingV15(hand, ctx());
+    expect(decision.cards).toEqual([]);
+    expect(decision.reasons.join('\n')).toContain('♥AKQ缺J');
+  });
+
+  it('lights a solo transformer with side control and a short exit suit', () => {
+    const hand = [
+      TRANSFORMER,
+      C('♣', 2),
+      C('♣', 3),
+      C('♦', 14),
+      ...cards([['♦', 2], ['♦', 3], ['♦', 4], ['♦', 5], ['♦', 6], ['♦', 7], ['♦', 8]]),
+      C('♠', 2),
+      C('♠', 3),
+    ];
+    const decision = chooseLightingV15(hand, ctx());
+    expect(decision.cards).toEqual([TRANSFORMER]);
+  });
+
+  it('vetoes a transformer that carries other scoring cards and no club top', () => {
+    const hand = [
+      PIG,
+      TRANSFORMER,
+      C('♣', 2),
+      C('♣', 3),
+      ...cards([['♠', 2], ['♠', 3]]),
+      ...cards([['♦', 2], ['♦', 3], ['♦', 4], ['♦', 5], ['♦', 6], ['♦', 7], ['♦', 8]]),
+    ];
+    const decision = chooseLightingV15(hand, ctx());
+    expect(decision.cards).toEqual([]);
+    expect(decision.reasons.join('\n')).toContain('梅花≤3');
+  });
+
+  it('lights a long weak spade suit as S', () => {
+    const hand = [
+      PIG,
+      ...cards([['♠', 2], ['♠', 3], ['♠', 4], ['♠', 5], ['♠', 6]]),
+      C('♦', 14),
+      ...cards([['♦', 2], ['♦', 3], ['♦', 4], ['♦', 5], ['♦', 6]]),
+      C('♣', 2),
+    ];
+    const decision = chooseLightingV15(hand, ctx());
+    expect(decision.cards).toEqual([PIG]);
+  });
+
+  it('vetoes a non-single pig when own side is in danger', () => {
+    const hand = [
+      PIG,
+      ...cards([['♠', 2], ['♠', 3], ['♠', 4], ['♠', 5], ['♠', 6]]),
+      C('♦', 14),
+      ...cards([['♦', 2], ['♦', 3], ['♦', 4], ['♦', 5], ['♦', 6]]),
+      C('♣', 2),
+    ];
+    const decision = chooseLightingV15(hand, ctx({ A: -800, B: 0 }));
+    expect(decision.cards).toEqual([]);
+    expect(decision.reasons.join('\n')).toContain('禁自我放大');
+  });
+
+  it('forbids lighting sheep when the opponent is surging', () => {
+    const hand = [
+      SHEEP,
+      C('♦', 14),
+      C('♦', 13),
+      C('♦', 12),
+      ...cards([['♠', 2], ['♠', 3], ['♠', 4], ['♠', 5]]),
+      ...cards([['♥', 2], ['♥', 3], ['♥', 4]]),
+      C('♣', 2),
+      C('♣', 3),
+    ];
+    const decision = chooseLightingV15(hand, ctx({ A: 0, B: 900 }));
+    expect(decision.cards).toEqual([]);
+    expect(decision.reasons.join('\n')).toContain('禁亮羊');
+  });
+
+  it('keeps the stronger of pig and sheep when both clear the gate', () => {
+    const hand = [
+      PIG,
+      SHEEP,
+      ...cards([['♠', 2], ['♠', 3], ['♠', 4], ['♠', 5], ['♠', 6]]),
+      C('♦', 14),
+      C('♦', 13),
+      C('♦', 12),
+      C('♦', 2),
+      ...cards([['♣', 2], ['♣', 3]]),
+      C('♥', 2),
+    ];
+    // Pig is B-grade here, so it needs a favorable score window.
+    const decision = chooseLightingV15(hand, ctx({ A: 900, B: 0 }));
+    expect(decision.cards).toHaveLength(1);
+    expect(decision.reasons.join('\n')).toContain('猪+羊默认不同亮');
+  });
+
+  it('keeps B-grade hearts and pigs out of an even score window', () => {
+    const heartB = [
+      HEART_A,
+      C('♥', 13),
+      ...cards([['♥', 5], ['♥', 6], ['♥', 7]]),
+      ...cards([['♠', 2], ['♠', 3], ['♠', 4], ['♠', 5]]),
+      ...cards([['♦', 2], ['♦', 3]]),
+      ...cards([['♣', 2], ['♣', 3]]),
+    ];
+    const pigB = [
+      PIG,
+      ...cards([['♠', 2], ['♠', 3], ['♠', 4], ['♠', 5], ['♠', 6]]),
+      ...cards([['♦', 14], ['♦', 13], ['♦', 12], ['♦', 2]]),
+      ...cards([['♣', 2], ['♣', 3]]),
+      C('♥', 2),
+    ];
+
+    expect(chooseLightingV15(heartB, ctx()).cards).toEqual([]);
+    expect(chooseLightingV15(pigB, ctx()).cards).toEqual([]);
+    expect(chooseLightingV15(heartB, ctx({ A: 900, B: 0 })).cards).toEqual([HEART_A]);
+    expect(chooseLightingV15(pigB, ctx({ A: 900, B: 0 })).cards).toEqual([PIG]);
+  });
+
+  it('is deterministic for the same public input', () => {
+    const hand = [
+      SHEEP,
+      C('♦', 14),
+      C('♦', 13),
+      C('♦', 12),
+      ...cards([['♠', 2], ['♠', 3], ['♠', 4], ['♠', 5]]),
+      ...cards([['♥', 2], ['♥', 3], ['♥', 4]]),
+      C('♣', 2),
+      C('♣', 3),
+    ];
+    expect(chooseLightingV15(hand, ctx())).toEqual(chooseLightingV15(hand, ctx()));
+  });
+});
+
+describe('v15-core session', () => {
+  it('exposes implementation-specific identity and falls back without public context', async () => {
+    const session = await createStrategySession(null, 'v15-core');
+    expect(session.strategyId).toBe('v15-core');
+    expect(session.strategyVersion).toBe('1.0.0');
+    expect(session.configurationHash).toMatch(/^[a-f\d]{64}$/);
+
+    const hand = [SHEEP, C('♦', 2)];
+    const decision = session.chooseLighting(hand);
+    expect(decision.reasons.join('\n')).toContain('v15-core 回退 baseline');
+  });
+
+  it('uses v15 lighting when public context is present', async () => {
+    const session = await createStrategySession(null, 'v15-core');
+    const hand = [
+      SHEEP,
+      C('♦', 14),
+      C('♦', 13),
+      C('♦', 12),
+      ...cards([['♠', 2], ['♠', 3], ['♠', 4], ['♠', 5]]),
+      ...cards([['♥', 2], ['♥', 3], ['♥', 4]]),
+      C('♣', 2),
+      C('♣', 3),
+    ];
+    const decision = session.chooseLighting(hand, ctx());
+    expect(decision.cards).toEqual([SHEEP]);
+    expect(decision.reasons.join('\n')).toContain('V1.5-lite');
+  });
+
+  it('keeps baseline and v15 configuration hashes distinct', async () => {
+    const baseline = await createStrategySession(null, 'baseline');
+    const v15 = await createStrategySession(null, 'v15-core');
+    expect(baseline.configurationHash).not.toBe(v15.configurationHash);
+  });
+
+  it('runs a full four-AI match without illegal lighting decisions', async () => {
+    const session = await createStrategySession(null, 'v15-core');
+    const match = await MatchController.create({
+      mode: 'FOUR_AI',
+      seed: '000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f',
+      dealLimit: 1,
+      strategy: session,
+    });
+    const result = await match.automateMatch();
+    expect(result.phase).toBe('MATCH_END');
+    expect(result.strategyId).toBe('v15-core');
+    expect(result.strategyVersion).toBe('1.0.0');
+  });
+});

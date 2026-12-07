@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue';
-import { HEART_A, PIG, SHEEP, TRANSFORMER, type CardCode, type Seat } from '@card-platform/pig-domain';
-import { MatchController, type ControlMode, type MatchGameState } from '@card-platform/pig-domain';
+import { HEART_A, PIG, SHEEP, TRANSFORMER, cardSuit, type CardCode, type Seat } from '@card-platform/pig-domain';
+import { MatchController, type ControlMode, type MatchGameState, type TrickPlay } from '@card-platform/pig-domain';
 import { getLegalCards } from '@card-platform/pig-domain';
 import {
   createSessionFromResolvedStrategy,
   createStrategySession,
+  resolveStrategyImplementation,
 } from '@card-platform/pig-strategy';
 import type { ResolvedStrategy } from '@card-platform/strategy-runtime';
 import PlayingCard from './components/PlayingCard.vue';
@@ -14,16 +15,19 @@ import CapturedCards from './components/CapturedCards.vue';
 import SeatLitCards from './components/SeatLitCards.vue';
 import TurnArrow from './components/TurnArrow.vue';
 import DealDetailsDialog from './components/DealDetailsDialog.vue';
-import PreviousDealPreview from './components/PreviousDealPreview.vue';
+import PreviousTrickPreview from './components/PreviousTrickPreview.vue';
 import StrategyPanel from './components/StrategyPanel.vue';
+import { buildRecommendationDetail } from './recommendation';
 
 const keyCards = [PIG, SHEEP, TRANSFORMER, HEART_A];
 const requestedSeed = new URLSearchParams(window.location.search).get('seed') ?? undefined;
+const requestedImplementation = resolveStrategyImplementation(import.meta.env.VITE_STRATEGY_IMPL);
 const activeBinding = shallowRef<ResolvedStrategy | null>(null);
 const gameMode = ref<ControlMode>('HUMAN_SOUTH');
 const matchController = shallowRef<MatchController | null>(null);
 const gameState = shallowRef<MatchGameState | null>(null);
 const selectedLighting = ref<CardCode[]>([]);
+const prefilledLightingDeal = ref<string | null>(null);
 const selectedPlayCard = ref<CardCode | null>(null);
 const gameError = ref('');
 const gameBusy = ref(false);
@@ -44,6 +48,26 @@ const DEAL_SEAT_ORDER: readonly Seat[] = ['S', 'E', 'N', 'W'];
 const lastCompletedDeal = computed(() => {
   const deals = gameState.value?.deals ?? [];
   return deals.length > 0 ? deals[deals.length - 1] : null;
+});
+
+/**
+ * Only the most recent settled trick of the current deal is previewable.
+ * `playedCards` also contains the in-progress trick, so subtract it first.
+ * At the first trick of a deal this is null; never fall back to a previous deal.
+ */
+const previousTrick = computed<readonly TrickPlay[] | null>(() => {
+  const state = gameState.value;
+  if (!state) return null;
+  const settledPlayCount = state.playedCards.length - state.currentTrick.length;
+  const completedTricks = Math.floor(settledPlayCount / 4);
+  if (completedTricks === 0) return null;
+  return state.playedCards.slice((completedTricks - 1) * 4, completedTricks * 4);
+});
+
+const previousTrickNumber = computed(() => {
+  const state = gameState.value;
+  if (!state) return 0;
+  return Math.floor((state.playedCards.length - state.currentTrick.length) / 4);
 });
 const roundRows = computed(() =>
   Array.from({ length: 5 }, (_, index) => {
@@ -127,6 +151,36 @@ const humanHandInteractive = computed(() => {
 const handSelectableCards = computed(() =>
   humanLightingPending.value ? humanLightableCards.value : legalHumanCards.value,
 );
+/**
+ * R-28/R-30：某花色首次被领出的那一墩，该花色的已亮牌不能主动领出或跟出。
+ * 领出时若过滤后没有任何合法领出牌（R-31 兜底），不标记禁出；
+ * 跟牌时若手中该花色只剩这张亮牌，则强制跟出，不标记禁出；
+ * 缺门垫牌不受此限制。
+ */
+const firstRoundBannedCards = computed<readonly CardCode[]>(() => {
+  const state = gameState.value;
+  if (!state || dealing.value || state.phase !== 'PLAYING' || state.mode !== 'HUMAN_SOUTH') return [];
+  const lit = new Set(state.litCards.map(({ card }) => card));
+
+  if (state.currentTrick.length === 0) {
+    const canLeadAny = state.hand.some(
+      (card) => !lit.has(card) || state.firstLedSuitStatus[cardSuit(card)] === 'LED',
+    );
+    if (!canLeadAny) return [];
+    return state.hand.filter(
+      (card) => lit.has(card) && state.firstLedSuitStatus[cardSuit(card)] === 'NOT_LED',
+    );
+  }
+
+  const leadSuit = cardSuit(state.currentTrick[0].card);
+  if (state.firstLedSuitStatus[leadSuit] !== 'NOT_LED') return [];
+  const followingSuit = state.hand.filter((card) => cardSuit(card) === leadSuit);
+  if (followingSuit.length === 0) return [];
+  if (followingSuit.some((card) => !lit.has(card))) {
+    return followingSuit.filter((card) => lit.has(card));
+  }
+  return [];
+});
 const handSelectedCards = computed<readonly CardCode[]>(() => {
   if (humanLightingPending.value) return selectedLighting.value;
   return selectedPlayCard.value === null ? [] : [selectedPlayCard.value];
@@ -159,7 +213,12 @@ const playOrderBySeat = computed(() => {
     Record<'S' | 'E' | 'N' | 'W', number>
   >;
 });
-const recommendedHumanCard = computed(() => {
+const recommendedLighting = computed(() => {
+  const state = gameState.value;
+  if (!state || dealing.value || !humanLightingPending.value) return null;
+  return matchController.value?.recommendHumanLighting() ?? null;
+});
+const recommendedPlay = computed(() => {
   const state = gameState.value;
   if (
     !showRecommendation.value ||
@@ -171,7 +230,19 @@ const recommendedHumanCard = computed(() => {
   ) {
     return null;
   }
-  return matchController.value?.recommendHumanCard() ?? null;
+  return matchController.value?.recommendHumanPlayDecision() ?? null;
+});
+const recommendedHumanCard = computed(() => recommendedPlay.value?.card ?? null);
+const recommendedPlayDetail = computed(() => {
+  const state = gameState.value;
+  const decision = recommendedPlay.value;
+  return state && decision ? buildRecommendationDetail(state, decision) : null;
+});
+const lightingMatchesRecommendation = computed(() => {
+  const recommended = recommendedLighting.value?.cards ?? [];
+  if (recommended.length !== selectedLighting.value.length) return false;
+  const selected = new Set(selectedLighting.value);
+  return recommended.every((card) => selected.has(card));
 });
 
 function isSeatTurn(seat: Seat): boolean {
@@ -340,6 +411,32 @@ watch(
   { flush: 'post' },
 );
 
+/**
+ * Pre-select the strategy's recommended lights once per deal so the player can
+ * confirm immediately. The guard key prevents re-selecting after the player
+ * manually deselects a recommended card.
+ */
+watch(
+  () => [
+    humanLightingPending.value,
+    humanLightableCards.value.length,
+    dealing.value,
+    gameBusy.value,
+    autoPilot.value,
+    `${gameState.value?.roundNumber ?? 0}-${gameState.value?.dealNumber ?? 0}`,
+  ] as const,
+  ([pending, lightable, isDealing, busy, pilot, key]) => {
+    if (!pending || isDealing || busy || pilot || lightable === 0) return;
+    if (prefilledLightingDeal.value === key) return;
+    prefilledLightingDeal.value = key;
+    const recommendation = recommendedLighting.value;
+    selectedLighting.value = recommendation
+      ? recommendation.cards.filter((card) => humanLightableCards.value.includes(card))
+      : [];
+  },
+  { flush: 'post' },
+);
+
 watch(autoPilot, (enabled) => {
   if (!enabled) return;
   const controller = matchController.value;
@@ -368,7 +465,7 @@ async function startMatch(): Promise<void> {
   try {
     const strategy = activeBinding.value
       ? await createSessionFromResolvedStrategy(activeBinding.value)
-      : await createStrategySession(null);
+      : await createStrategySession(null, requestedImplementation);
     controller = await MatchController.create({
       mode: gameMode.value,
       strategy,
@@ -376,6 +473,7 @@ async function startMatch(): Promise<void> {
     });
     matchController.value = controller;
     selectedLighting.value = [];
+    prefilledLightingDeal.value = null;
     selectedPlayCard.value = null;
     refreshGameState();
     if (gameState.value) startDealAnimation();
@@ -397,6 +495,7 @@ function returnToStart(): void {
   matchController.value = null;
   gameState.value = null;
   selectedLighting.value = [];
+  prefilledLightingDeal.value = null;
   selectedPlayCard.value = null;
   gameError.value = '';
   autoPilot.value = false;
@@ -431,13 +530,13 @@ async function submitAutoLighting(): Promise<void> {
   }
 }
 
-async function submitLighting(): Promise<void> {
+async function submitLighting(cards: readonly CardCode[] = selectedLighting.value): Promise<void> {
   const controller = matchController.value;
   if (!controller) return;
   gameError.value = '';
   gameBusy.value = true;
   try {
-    controller.submitHumanLighting(selectedLighting.value);
+    controller.submitHumanLighting(cards);
     selectedLighting.value = [];
     refreshGameState();
     if (gameState.value?.phase === 'PLAYING') {
@@ -575,7 +674,7 @@ watch(singleLegalCardKey, () => {
           :disabled="!lastCompletedDeal"
           @click="detailsVisible = true"
         >
-          查看出牌详情
+          查看前副
         </button>
         <button class="primary-button" type="button" :disabled="gameBusy" @click="startMatch">
           {{ gameBusy ? '准备中' : '新建对局' }}
@@ -613,13 +712,15 @@ watch(singleLegalCardKey, () => {
         <aside class="table-info" aria-label="对局比分与局数">
           <div class="score-board">
             <div class="score-board-row score-board-current">
-              <span class="score-row-label" title="本局各副小分累计，不是单副分数">本局累计</span>
+              <span class="score-row-label score-row-label-empty" aria-hidden="true"></span>
+              <span class="score-column-divider is-major" aria-hidden="true"></span>
               <div class="score-team team-a">
                 <span class="score-team-name">A 队</span>
                 <strong class="score-value" :class="scoreSignClass(gameState.teamScores.A)">
                   {{ formatSignedScore(gameState.teamScores.A) }}
                 </strong>
               </div>
+              <span class="score-column-divider" aria-hidden="true"></span>
               <div class="score-team team-b">
                 <span class="score-team-name">B 队</span>
                 <strong class="score-value" :class="scoreSignClass(gameState.teamScores.B)">
@@ -634,6 +735,7 @@ watch(singleLegalCardKey, () => {
               :class="{ current: gameState.phase !== 'MATCH_END' && gameState.roundNumber === row.roundNumber }"
             >
               <span class="score-row-label">{{ row.roundNumber }}局</span>
+              <span class="score-column-divider is-major" aria-hidden="true"></span>
               <div class="round-cell">
                 <strong
                   v-if="row.record"
@@ -653,6 +755,7 @@ watch(singleLegalCardKey, () => {
                   >🐷</span>
                 </span>
               </div>
+              <span class="score-column-divider" aria-hidden="true"></span>
               <div class="round-cell">
                 <strong
                   v-if="row.record"
@@ -691,6 +794,7 @@ watch(singleLegalCardKey, () => {
             <Hand :cards="[]" :count="dealtCountFor('N')" face-down position="N" />
             <CapturedCards :cards="gameState.capturedCards.N" :auto-lit-cards="autoLitCardCodes" :lit-cards="litCardCodes" />
           </div>
+          <TurnArrow v-if="isSeatTurn('N')" position="N" />
         </div>
 
         <div class="table-seat seat-west">
@@ -706,6 +810,7 @@ watch(singleLegalCardKey, () => {
           />
           <div class="seat-hand-row">
             <Hand :cards="[]" :count="dealtCountFor('W')" face-down position="W" />
+            <TurnArrow v-if="isSeatTurn('W')" position="W" />
           </div>
           <CapturedCards :cards="gameState.capturedCards.W" :auto-lit-cards="autoLitCardCodes" :lit-cards="litCardCodes" />
         </div>
@@ -773,9 +878,6 @@ watch(singleLegalCardKey, () => {
           </template>
         </div>
 
-        <TurnArrow v-if="isSeatTurn('N')" position="N" />
-        <TurnArrow v-if="isSeatTurn('W')" position="W" />
-        <TurnArrow v-if="isSeatTurn('E')" position="E" />
         <TurnArrow
           v-if="isSeatTurn('S') && gameState.mode === 'FOUR_AI'"
           position="S"
@@ -794,6 +896,7 @@ watch(singleLegalCardKey, () => {
           />
           <div class="seat-hand-row">
             <Hand :cards="[]" :count="dealtCountFor('E')" face-down position="E" />
+            <TurnArrow v-if="isSeatTurn('E')" position="E" />
           </div>
           <CapturedCards :cards="gameState.capturedCards.E" :auto-lit-cards="autoLitCardCodes" :lit-cards="litCardCodes" />
         </div>
@@ -816,7 +919,9 @@ watch(singleLegalCardKey, () => {
               :lighting="humanLightingPending"
               :lit-cards="gameState.litCards.map(({ card }) => card)"
               :auto-lit-cards="autoLitCardCodes"
+              :first-round-banned-cards="firstRoundBannedCards"
               :recommended-card="recommendedHumanCard"
+              :recommendation="recommendedPlayDetail"
               @card-click="handleHandCard"
               @card-contextmenu="handleHandContextMenu"
               @card-dblclick="handleHandDoubleClick"
@@ -835,11 +940,26 @@ watch(singleLegalCardKey, () => {
                 class="lighting-submit"
                 type="button"
                 :disabled="gameBusy || dealing"
-                @click="submitLighting"
+                @click="submitLighting()"
               >
                 {{ selectedLighting.length > 0 ? '提交亮牌' : '不亮' }}
               </button>
-              <span v-if="humanLightingPending" class="turn-hint">点击可亮的关键牌</span>
+              <button
+                v-if="humanLightingPending && humanLightableCards.length > 0 && selectedLighting.length > 0"
+                class="lighting-skip"
+                type="button"
+                :disabled="gameBusy || dealing"
+                @click="submitLighting([])"
+              >
+                不亮
+              </button>
+              <span v-if="humanLightingPending" class="turn-hint">
+                {{
+                  lightingMatchesRecommendation && selectedLighting.length > 0
+                    ? '已按推荐预选亮牌，可点击调整；取消全部选择后可选择不亮'
+                    : '点击可亮的关键牌'
+                }}
+              </span>
               <span v-else-if="gameState.phase === 'PLAYING' && gameState.turnSeat === 'S'" class="turn-hint">
                 轮到你出牌 · 点击选中后右键打出，或双击直接出牌
               </span>
@@ -855,14 +975,20 @@ watch(singleLegalCardKey, () => {
               <button
                 class="previous-deal-button"
                 type="button"
-                :disabled="!lastCompletedDeal"
+                :disabled="!previousTrick"
                 @focus="previousPreviewOpen = true"
                 @blur="previousPreviewOpen = false"
               >
-                上一副出牌
+                查看上墩牌
               </button>
-              <div v-if="previousPreviewOpen && lastCompletedDeal" class="previous-deal-popover">
-                <PreviousDealPreview :deal="lastCompletedDeal" />
+              <div v-if="previousPreviewOpen && previousTrick" class="previous-deal-popover">
+                <PreviousTrickPreview
+                  :trick="previousTrick"
+                  :lit-cards="gameState?.litCards ?? []"
+                  :round-number="gameState?.roundNumber ?? 0"
+                  :deal-number="gameState?.dealNumber ?? 0"
+                  :trick-number="previousTrickNumber"
+                />
               </div>
             </div>
           </div>
@@ -909,6 +1035,11 @@ watch(singleLegalCardKey, () => {
       <span>单用户对局与四 AI 自动对弈共用规则核心</span>
     </footer>
 
-    <DealDetailsDialog v-model="detailsVisible" :deal="lastCompletedDeal" />
+    <DealDetailsDialog
+      v-model="detailsVisible"
+      :deals="gameState?.deals ?? []"
+      :current-round-number="gameState?.roundNumber ?? null"
+      :current-deal-number="gameState?.dealNumber ?? null"
+    />
   </main>
 </template>
