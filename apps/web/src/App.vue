@@ -34,6 +34,7 @@ const gameBusy = ref(false);
 const dealing = ref(false);
 const dealProgress = ref(0);
 const autoPilot = ref(false);
+const autoContinue = ref(false);
 const showRecommendation = ref(true);
 const detailsVisible = ref(false);
 const previousPreviewOpen = ref(false);
@@ -80,11 +81,23 @@ const roundRows = computed(() =>
   }),
 );
 
+/** True when the table advances from DEAL_END without waiting for a click. */
+const autoAdvanceDeal = computed(
+  () => autoContinue.value || autoPilot.value || gameState.value?.mode === 'FOUR_AI',
+);
+
 function onAutoPilotChange(event: Event): void {
   const target = event.target;
   if (target instanceof HTMLInputElement) {
     autoPilot.value = target.checked;
     if (autoPilot.value) selectedPlayCard.value = null;
+  }
+}
+
+function onAutoContinueChange(event: Event): void {
+  const target = event.target;
+  if (target instanceof HTMLInputElement) {
+    autoContinue.value = target.checked;
   }
 }
 
@@ -284,11 +297,13 @@ async function advanceCpuUntilHuman(controller: MatchController): Promise<void> 
       const state = gameState.value;
       if (!state) break;
       if (state.phase === 'DEAL_END') {
-        // Four-AI and auto-pilot keep flowing; a human table pauses here and
-        // waits for the explicit「下一副」button.
-        if (state.mode !== 'FOUR_AI' && !autoPilot.value) break;
+        // Four-AI, auto-pilot and the explicit「自动续开」switch keep flowing;
+        // a human table otherwise pauses here for the「下一副」button.
+        if (!autoAdvanceDeal.value) break;
         await wait(AI_PLAY_DELAY_MS);
         if (matchController.value !== controller) break;
+        // The switch may have been turned off during the short display delay.
+        if (gameState.value?.phase === 'DEAL_END' && !autoAdvanceDeal.value) break;
         await controller.advanceToNextDeal();
         refreshGameState();
         continue;
@@ -462,6 +477,15 @@ watch(autoPilot, (enabled) => {
   if (state.phase === 'PLAYING') void advanceCpuUntilHuman(controller);
 });
 
+/** Turning the switch on while a deal is already settled continues immediately. */
+watch(autoContinue, (enabled) => {
+  if (!enabled) return;
+  const controller = matchController.value;
+  const state = gameState.value;
+  if (!controller || !state || state.phase !== 'DEAL_END') return;
+  void advanceCpuUntilHuman(controller);
+});
+
 onBeforeUnmount(() => {
   stopDealAnimation();
   stopSingleCardAutoPlay();
@@ -523,6 +547,7 @@ function returnToStart(): void {
   selectedPlayCard.value = null;
   gameError.value = '';
   autoPilot.value = false;
+  autoContinue.value = false;
   detailsVisible.value = false;
   previousPreviewOpen.value = false;
 }
@@ -584,7 +609,8 @@ async function playCard(card: CardCode): Promise<void> {
     await controller.playHumanCard(card);
     refreshGameState();
     await settleDisplayedTrick(controller);
-    if (gameState.value?.phase === 'PLAYING') {
+    const phase = gameState.value?.phase;
+    if (phase === 'PLAYING' || phase === 'DEAL_END') {
       await advanceCpuUntilHuman(controller);
     }
   } catch (error) {
@@ -687,6 +713,23 @@ watch(singleLegalCardKey, () => {
       </div>
       <span v-else class="build-status">MVP 可玩</span>
       <div v-if="gameState" class="header-actions">
+        <label
+          class="pilot-switch"
+          :class="{
+            on: autoContinue || gameState.mode === 'FOUR_AI',
+            disabled: gameState.mode === 'FOUR_AI',
+          }"
+          title="开启后本副结束不显示「下一副」，自动发下一副"
+        >
+          <input
+            type="checkbox"
+            :checked="autoContinue || gameState.mode === 'FOUR_AI'"
+            :disabled="gameState.mode === 'FOUR_AI'"
+            @change="onAutoContinueChange"
+          >
+          <span class="pilot-track" aria-hidden="true"><i /></span>
+          <span>自动续开</span>
+        </label>
         <label
           class="pilot-switch"
           :class="{ on: autoPilot || gameState.mode === 'FOUR_AI', disabled: gameState.mode === 'FOUR_AI' }"
@@ -1017,12 +1060,16 @@ watch(singleLegalCardKey, () => {
                 等待 {{ gameState.turnSeat }} 家行动
               </span>
               <span v-else-if="gameState.phase === 'DEAL_END'" class="turn-hint">
-                本副结束，点击右下方「下一副」继续
+                {{
+                  autoAdvanceDeal
+                    ? '本副结束，正在自动续开下一副…'
+                    : '本副结束，点击右下方「下一副」继续'
+                }}
               </span>
             </div>
             <div class="south-meta-actions">
               <button
-                v-if="gameState.phase === 'DEAL_END'"
+                v-if="gameState.phase === 'DEAL_END' && !autoAdvanceDeal"
                 class="next-deal-button"
                 type="button"
                 :disabled="gameBusy || dealing"
