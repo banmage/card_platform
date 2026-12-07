@@ -15,9 +15,11 @@ import CapturedCards from './components/CapturedCards.vue';
 import SeatLitCards from './components/SeatLitCards.vue';
 import TurnArrow from './components/TurnArrow.vue';
 import DealDetailsDialog from './components/DealDetailsDialog.vue';
+import DealSummary from './components/DealSummary.vue';
 import PreviousTrickPreview from './components/PreviousTrickPreview.vue';
 import StrategyPanel from './components/StrategyPanel.vue';
 import { buildRecommendationDetail } from './recommendation';
+import { buildDealRoundScore } from './dealReview';
 
 const keyCards = [PIG, SHEEP, TRANSFORMER, HEART_A];
 const requestedSeed = new URLSearchParams(window.location.search).get('seed') ?? undefined;
@@ -52,6 +54,15 @@ const DEAL_SEAT_ORDER: readonly Seat[] = ['S', 'E', 'N', 'W'];
 const lastCompletedDeal = computed(() => {
   const deals = gameState.value?.deals ?? [];
   return deals.length > 0 ? deals[deals.length - 1] : null;
+});
+/**
+ * A/B 队在本副产生的小分变化。普通副直接取本副团队分；满贯置分会重置
+ * 本局累计，因此复用复盘口径的 after-before，避免结算卡显示为 0。
+ */
+const lastCompletedDealTeamScores = computed(() => {
+  const deal = lastCompletedDeal.value;
+  if (!deal) return null;
+  return buildDealRoundScore(gameState.value?.deals, deal)?.deal ?? deal.score.teams;
 });
 
 /**
@@ -969,6 +980,11 @@ watch(singleLegalCardKey, () => {
           </template>
 
           <template v-else>
+            <DealSummary
+              v-if="gameState.phase === 'DEAL_END' && lastCompletedDeal"
+              :deal="lastCompletedDeal"
+              :team-scores="lastCompletedDealTeamScores"
+            />
             <div v-if="gameState.phase === 'PLAYING'" class="trick-area">
               <div class="trick-slot slot-n">
                 <PlayingCard
