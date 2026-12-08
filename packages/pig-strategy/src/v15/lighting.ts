@@ -3,6 +3,7 @@ import {
   PIG,
   SHEEP,
   TRANSFORMER,
+  cardLabel,
   cardRank,
   cardSuit,
   encodeCard,
@@ -26,6 +27,11 @@ const KEY_CARDS = [PIG, SHEEP, TRANSFORMER, HEART_A] as const;
 interface Graded {
   readonly grade: LightGrade;
   readonly reasons: readonly string[];
+  /**
+   * A five-card key suit is a hard convention light: it must survive the
+   * normal posture gates and the multi-light combination review.
+   */
+  readonly mandatory?: boolean;
 }
 
 function has(hand: readonly CardCode[], card: CardCode): boolean {
@@ -78,6 +84,91 @@ function encodeSpade(rank: number): CardCode {
 }
 function encodeClub(rank: number): CardCode {
   return encodeCard('♣', rank);
+}
+
+/** Non-key side cards at 10 or below; these are the cards used to shed goods. */
+function protectedExits(hand: readonly CardCode[], exclude: Suit): number {
+  return hand.filter(
+    (card) => cardSuit(card) !== exclude && cardRank(card) <= 10,
+  ).length;
+}
+
+/** A five-card suit whose three side suits are exactly 3-3-2 in some order. */
+function isFiveThreeThreeTwo(s: HandStructure): boolean {
+  if (s.spades !== 5) return false;
+  const sideLengths = [s.hearts, s.diamonds, s.clubs].sort((left, right) => left - right);
+  return sideLengths[0] === 2 && sideLengths[1] === 3 && sideLengths[2] === 3;
+}
+
+/**
+ * V1.5.1-lite five-card key-suit conventions (2026-12-08):
+ *
+ * - A five-card or longer sheep suit is always lit.
+ * - A five-card or longer transformer suit is lit when the hand has no
+ *   negative goods (no pig, no ♥5+ hearts); otherwise the self-drop hard
+ *   condition is unavailable and the transformer is a strategy veto.
+ * - A five-card or longer pig suit is lit except when our side is already in
+ *   danger, or it is exactly 5-3-3-2 with fewer than four protected side exits.
+ * - A five-card or longer heart suit is lit except when our side is in danger.
+ *
+ * "Force" elevates a weak structural grade but never downgrades an existing
+ * S/A/B grade; "forbid" becomes a V (strategy veto). The convention is applied
+ * before the generic posture gates.
+ */
+type MandatoryRule =
+  | { readonly mode: 'force'; readonly reason: string }
+  | { readonly mode: 'forbid'; readonly reason: string };
+
+function mandatoryRule(
+  card: CardCode,
+  hand: readonly CardCode[],
+  s: HandStructure,
+  posture: LightingPosture,
+): MandatoryRule | null {
+  const ownDanger = posture.kind === 'OWN_DANGER';
+
+  if (card === SHEEP && s.diamonds >= 5) {
+    return { mode: 'force', reason: `方块${s.diamonds}张（含羊）：五张套约定必亮` };
+  }
+
+  if (card === TRANSFORMER && s.clubs >= 5) {
+    /*
+     * The five-card transformer convention only overrides the normal gates
+     * when the hand has no negative goods. The hard self-drop condition is
+     * "no pig/negative hearts, clubs <= 3"; a five-card club suit can never
+     * satisfy the club-length half, so forcing the light with a pig or ♥A in
+     * hand would invite a ×4 self-capture on an already negative pile.
+     */
+    const negatives = transformerNegativeGoods(hand);
+    if (negatives.length === 0) {
+      return {
+        mode: 'force',
+        reason: `梅花${s.clubs}张（含变）且无负分困难张：五张套约定必亮`,
+      };
+    }
+  }
+
+  if (card === PIG && s.spades >= 5) {
+    if (ownDanger) {
+      return { mode: 'forbid', reason: '五张猪牌但己方分值濒危，按约定不亮' };
+    }
+    if (isFiveThreeThreeTwo(s) && protectedExits(hand, '♠') < 4) {
+      return {
+        mode: 'forbid',
+        reason: '五张猪牌为5332且受保护脱手张不足4张，按约定不亮',
+      };
+    }
+    return { mode: 'force', reason: `黑桃${s.spades}张（含猪）：五张套约定必亮` };
+  }
+
+  if (card === HEART_A && s.hearts >= 5) {
+    if (ownDanger) {
+      return { mode: 'forbid', reason: '五张红桃但己方分值濒危，按约定不亮' };
+    }
+    return { mode: 'force', reason: `红桃${s.hearts}张：五张套约定必亮` };
+  }
+
+  return null;
 }
 
 function gradeSheep(s: HandStructure): Graded {
@@ -161,7 +252,38 @@ function gradeHearts(
   return { grade: 'D', reasons: ['未命中亮红有利结构'] };
 }
 
+/**
+ * Negative goods that make a lit-transformer self-drop unsafe. Zero hearts
+ * (♥2~♥4) count as scoring cards for solo accounting but carry no negative
+ * value, so the self-drop rule does not treat them as difficulties.
+ */
+function transformerNegativeGoods(hand: readonly CardCode[]): readonly CardCode[] {
+  return hand.filter(
+    (card) =>
+      card !== TRANSFORMER &&
+      (card === PIG || (cardSuit(card) === '♥' && cardRank(card) >= 5)),
+  );
+}
+
 function gradeTransformer(hand: readonly CardCode[], s: HandStructure): Graded {
+  const negatives = transformerNegativeGoods(hand);
+  if (negatives.length > 0) {
+    /*
+     * The original self-drop rule is explicit: light + self-drop requires no
+     * difficulties and clubs <= 3. A hand that still carries the pig or
+     * negative hearts cannot use that route, and speculating on a ×4
+     * transformer with an already negative pile is exactly the tail risk the
+     * rule forbids. Keep it unlit even in an otherwise favourable window.
+     */
+    return {
+      grade: 'V',
+      reasons: [
+        `持有${negatives.map((card) => cardLabel(card)).join('、')}等负分困难张`,
+        '不满足亮变自己落硬条件（无困难且♣≤3），×4风险过高',
+      ],
+    };
+  }
+
   const clubTop = s.hasClubA || s.hasClubK || has(hand, encodeClub(12)) || has(hand, encodeClub(11));
   const sideControl = hasSideControl(hand, '♣');
   const shortSuit = hasSideShortSuitExcluding(s, '♣');
@@ -213,9 +335,7 @@ function gradePig(
   const middle = hand.filter(
     (card) => cardSuit(card) === '♠' && cardRank(card) >= 5 && cardRank(card) <= 10,
   ).length;
-  const protectedExits = hand.filter(
-    (card) => cardSuit(card) !== '♠' && cardRank(card) <= 10,
-  ).length;
+  const sideProtectedExits = protectedExits(hand, '♠');
   const sideControl = hasSideControl(hand, '♠');
   const sideShort = hasSideShortSuitExcluding(s, '♠');
 
@@ -261,7 +381,7 @@ function gradePig(
   if (
     s.spades >= 6 &&
     controls <= 1 &&
-    protectedExits >= 5 &&
+    sideProtectedExits >= 5 &&
     middle <= 3 &&
     sideControl &&
     !s.singleSpade
@@ -306,7 +426,7 @@ function gradePig(
   if (
     s.spades >= 5 &&
     controls <= 2 &&
-    protectedExits >= 5 &&
+    sideProtectedExits >= 5 &&
     middle <= 4 &&
     sideControl &&
     !s.singleSpade
@@ -316,7 +436,7 @@ function gradePig(
   if (s.spades === 4 && sideShort && (s.hasSpadeA || s.hasSpadeK || sideControl)) {
     return { grade: 'B', reasons: ['黑桃4张含♠Q且有单缺门', '猪门有A/K级保护或别门强控'] };
   }
-  if (s.spades >= 5 && middle <= 5 && protectedExits >= 4 && sideControl) {
+  if (s.spades >= 5 && middle <= 5 && sideProtectedExits >= 4 && sideControl) {
     return { grade: 'B', reasons: ['黑桃≥5但trap中等'] };
   }
   if (s.singleSpade) {
@@ -328,7 +448,7 @@ function gradePig(
   if (handControls >= 4 || middle >= 5) {
     return { grade: 'V', reasons: ['强手（控制≥4或中间张≥5），亮猪易自收'] };
   }
-  if (middle >= 5 && protectedExits < 5) {
+  if (middle >= 5 && sideProtectedExits < 5) {
     return { grade: 'V', reasons: ['trap_risk高：中间张多且脱手不足'] };
   }
   if (s.spades === 4) {
@@ -376,7 +496,11 @@ function postureAllows(
   card: CardCode,
   grade: LightGrade,
   posture: LightingPosture,
+  mandatory = false,
 ): { readonly allowed: boolean; readonly note?: string } {
+  // The five-card key-suit convention is a team agreement, not a speculative
+  // posture bet, so it runs before every score-window gate.
+  if (mandatory) return { allowed: true };
   if (grade === 'V') return { allowed: false, note: '策略否决' };
   if (grade === 'D') return { allowed: false, note: '低期望档' };
   if (card === HEART_A && grade === 'B' && !isFavorableWindow(posture)) {
@@ -413,10 +537,25 @@ function gradeFor(
   s: HandStructure,
   posture: LightingPosture,
 ): Graded {
-  if (card === PIG) return gradePig(hand, s, posture);
-  if (card === SHEEP) return gradeSheep(s);
-  if (card === TRANSFORMER) return gradeTransformer(hand, s);
-  return gradeHearts(hand, s, posture);
+  const base = card === PIG
+    ? gradePig(hand, s, posture)
+    : card === SHEEP
+      ? gradeSheep(s)
+      : card === TRANSFORMER
+        ? gradeTransformer(hand, s)
+        : gradeHearts(hand, s, posture);
+  const rule = mandatoryRule(card, hand, s, posture);
+  if (rule === null) return base;
+  if (rule.mode === 'forbid') {
+    return { grade: 'V', reasons: [rule.reason, ...base.reasons] };
+  }
+  const grade: LightGrade =
+    base.grade === 'V' || base.grade === 'C' || base.grade === 'D' ? 'A' : base.grade;
+  return {
+    grade,
+    reasons: [rule.reason, ...base.reasons],
+    mandatory: true,
+  };
 }
 
 function assertHand(hand: readonly CardCode[]): void {
@@ -434,42 +573,80 @@ function reviewCombination(
   for (const candidate of pool) byCard.set(candidate.card, candidate);
 
   const drop = (card: CardCode, reason: string): void => {
-    if (!byCard.has(card)) return;
+    const candidate = byCard.get(card);
+    if (candidate === undefined || candidate.mandatory) return;
     byCard.delete(card);
     reasons.push(reason);
   };
 
-  const pig = byCard.get(PIG);
-  const sheep = byCard.get(SHEEP);
-  const transformer = byCard.get(TRANSFORMER);
+  if (byCard.has(PIG) && byCard.has(SHEEP)) {
+    const pig = byCard.get(PIG)!;
+    const sheep = byCard.get(SHEEP)!;
+    if (pig.mandatory && sheep.mandatory) {
+      reasons.push('猪+羊均为五张套强制亮，保留双亮');
+    } else if (pig.mandatory) {
+      drop(SHEEP, '五张猪强制亮：放弃非强制羊以控方差');
+    } else if (sheep.mandatory) {
+      drop(PIG, '五张羊强制亮：放弃非强制猪以控方差');
+    } else {
+      const weaker = pig.score >= sheep.score ? SHEEP : PIG;
+      drop(weaker, '猪+羊默认不同亮：保留评分更高的一张以控方差');
+    }
+  }
 
-  if (pig && sheep) {
-    const weaker = pig.score >= sheep.score ? SHEEP : PIG;
-    drop(weaker, '猪+羊默认不同亮：保留评分更高的一张以控方差');
+  const pigTransformerSolo =
+    hand.filter((card) => card !== TRANSFORMER && isScoringCard(card)).length === 0;
+  if (byCard.has(PIG) && byCard.has(TRANSFORMER) && !pigTransformerSolo) {
+    const pig = byCard.get(PIG)!;
+    const transformer = byCard.get(TRANSFORMER)!;
+    if (transformer.mandatory && pig.mandatory) {
+      reasons.push('猪+变均为五张套强制亮，保留双亮');
+    } else if (transformer.mandatory) {
+      drop(PIG, '五张变强制亮：♣10非独拿，放弃非强制猪以避开×4');
+    } else if (pig.mandatory) {
+      drop(TRANSFORMER, '五张猪强制亮：♣10非独拿，非强制变让路');
+    } else {
+      drop(TRANSFORMER, '猪+变：♣10非独拿，保留猪、放弃变以避开×4');
+    }
   }
-  if (pig && transformer) {
-    const solo = hand.filter((card) => card !== TRANSFORMER && isScoringCard(card)).length === 0;
-    if (!solo) drop(TRANSFORMER, '猪+变：♣10非独拿，保留猪、放弃变以避开×4');
+  if (byCard.has(SHEEP) && byCard.has(TRANSFORMER) && !pigTransformerSolo) {
+    const sheep = byCard.get(SHEEP)!;
+    const transformer = byCard.get(TRANSFORMER)!;
+    if (transformer.mandatory && sheep.mandatory) {
+      reasons.push('羊+变均为五张套强制亮，保留双亮');
+    } else if (transformer.mandatory) {
+      drop(SHEEP, '五张变强制亮：♣10非独拿，放弃非强制羊');
+    } else {
+      drop(TRANSFORMER, '羊+变：♣10非独拿×4风险高，放弃变');
+    }
   }
-  if (sheep && transformer && byCard.has(TRANSFORMER)) {
-    const solo = hand.filter((card) => card !== TRANSFORMER && isScoringCard(card)).length === 0;
-    if (!solo) drop(TRANSFORMER, '羊+变：♣10非独拿×4风险高，放弃变');
-  }
-  if (pig && byCard.has(HEART_A)) {
-    drop(HEART_A, '猪+红默认不同亮：红桃翻倍会放大猪的负向方差');
+  if (byCard.has(PIG) && byCard.has(HEART_A)) {
+    const pig = byCard.get(PIG)!;
+    const heartA = byCard.get(HEART_A)!;
+    if (heartA.mandatory && pig.mandatory) {
+      reasons.push('猪+红均为五张套强制亮，保留双亮');
+    } else if (heartA.mandatory) {
+      drop(PIG, '五张红桃强制亮：放弃非强制猪，避免负向方差叠加');
+    } else {
+      drop(HEART_A, '猪+红默认不同亮：红桃翻倍会放大猪的负向方差');
+    }
   }
 
   pool = [...byCard.values()].sort(compareCandidates);
   if (pool.length > MAX_DEFAULT_LIGHTS) {
-    for (const candidate of pool.slice(MAX_DEFAULT_LIGHTS)) {
+    const mandatory = pool.filter((candidate) => candidate.mandatory);
+    const optional = pool.filter((candidate) => !candidate.mandatory);
+    const optionalSlots = Math.max(0, MAX_DEFAULT_LIGHTS - mandatory.length);
+    for (const candidate of optional.slice(optionalSlots)) {
       drop(candidate.card, `产品护栏：常规最多亮${MAX_DEFAULT_LIGHTS}张`);
     }
-    pool = pool.slice(0, MAX_DEFAULT_LIGHTS);
+    pool = [...mandatory, ...optional.slice(0, optionalSlots)].sort(compareCandidates);
   }
   return { selected: pool, reasons };
 }
 
 function compareCandidates(left: LightingCandidate, right: LightingCandidate): number {
+  if (left.mandatory !== right.mandatory) return left.mandatory ? -1 : 1;
   if (left.score !== right.score) return right.score - left.score;
   return left.card - right.card;
 }
@@ -492,7 +669,7 @@ export function chooseLightingV15(
   for (const card of KEY_CARDS) {
     if (!has(hand, card)) continue;
     const graded = gradeFor(card, hand, structure, posture);
-    const gate = postureAllows(card, graded.grade, posture);
+    const gate = postureAllows(card, graded.grade, posture, graded.mandatory);
     if (!gate.allowed) {
       notes.push(
         `${card} ${graded.grade}：${graded.reasons.join('；')}；不亮（${gate.note ?? '阈值不允许'}）`,
@@ -505,9 +682,11 @@ export function chooseLightingV15(
       card,
       grade: graded.grade,
       score,
+      mandatory: graded.mandatory === true,
       reasons: [
         `档位${graded.grade}`,
         ...graded.reasons,
+        ...(graded.mandatory === true ? ['五张套约定：强制亮牌'] : []),
         `姿态${posture.kind}`,
         ...(extensionBias > 0 ? [`扩展偏好+${extensionBias}`] : []),
       ],

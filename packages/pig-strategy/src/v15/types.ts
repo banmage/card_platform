@@ -6,6 +6,8 @@ export interface LightingCandidate {
   readonly card: CardCode;
   readonly grade: LightGrade;
   readonly score: number;
+  /** Five-card key-suit convention: must survive posture gates and combo review. */
+  readonly mandatory?: boolean;
   readonly reasons: readonly string[];
 }
 

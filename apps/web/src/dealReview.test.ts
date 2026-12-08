@@ -6,6 +6,8 @@ import {
   buildDealRoundScore,
   buildPlayRows,
   buildSeatGoods,
+  makeDealId,
+  makeTrickId,
   type DealExportSource,
 } from './dealReview';
 
@@ -223,7 +225,7 @@ describe('deal play-data export', () => {
   it('declares seat player names and team names first', () => {
     const data = buildDealExportData(
       [deal1],
-      { kind: 'deal', roundNumber: 1, dealNumber: 1 },
+      { kind: 'deal', matchNumber: 1, roundNumber: 1, dealNumber: 1 },
       { humanSeats: ['S'] },
     );
 
@@ -238,14 +240,18 @@ describe('deal play-data export', () => {
   it('exports one deal with the pre-deal score and raw light/play data only', () => {
     const data = buildDealExportData([deal1, deal2], {
       kind: 'deal',
+      matchNumber: 3,
       roundNumber: 1,
       dealNumber: 2,
     });
 
     expect(data.scope).toBe('deal');
+    expect(data.matchNumber).toBe(3);
     expect(data.roundNumber).toBe(1);
     expect(data.deals).toEqual([
       {
+        dealId: '3_1_2',
+        matchNumber: 3,
         roundNumber: 1,
         dealNumber: 2,
         scoresBefore: { A: 100, B: -100 },
@@ -255,6 +261,8 @@ describe('deal play-data export', () => {
       },
     ]);
     expect(Object.keys(data.deals[0]!)).toEqual([
+      'dealId',
+      'matchNumber',
       'roundNumber',
       'dealNumber',
       'scoresBefore',
@@ -267,7 +275,7 @@ describe('deal play-data export', () => {
   it('exports human corrections with the selected deal only', () => {
     const data = buildDealExportData(
       [deal1, deal2],
-      { kind: 'deal', roundNumber: 1, dealNumber: 2 },
+      { kind: 'deal', matchNumber: 1, roundNumber: 1, dealNumber: 2 },
       {
         corrections: [
           {
@@ -300,6 +308,8 @@ describe('deal play-data export', () => {
 
     expect(data.deals[0]?.corrections).toEqual([
       {
+        dealId: '1_1_2',
+        trickId: '1_1_2.01',
         playIndex: 1,
         trickNumber: 1,
         playInTrick: 1,
@@ -312,22 +322,34 @@ describe('deal play-data export', () => {
     ]);
   });
 
-  it('exports a whole round or all completed rounds in order', () => {
+  it('builds 盘_局_副 and deal.trick identifiers', () => {
+    expect(makeDealId(1, 1, 1)).toBe('1_1_1');
+    expect(makeTrickId('1_1_1', 3)).toBe('1_1_1.03');
+    expect(makeTrickId('12_5_20', 13)).toBe('12_5_20.13');
+  });
+
+  it('exports a whole round in order', () => {
     const round = buildDealExportData([round2Deal1, deal2, deal1], {
       kind: 'round',
+      matchNumber: 1,
       roundNumber: 1,
     });
+    expect(round.scope).toBe('round');
+    expect(round.roundNumber).toBe(1);
     expect(round.deals.map(({ dealNumber }) => dealNumber)).toEqual([1, 2]);
     expect(round.deals[1]?.scoresBefore).toEqual({ A: 100, B: -100 });
+  });
 
-    const all = buildDealExportData([round2Deal1, deal2, deal1], { kind: 'all' });
-    expect(all.scope).toBe('all');
-    expect(all.deals.map(({ roundNumber, dealNumber }) => `${roundNumber}-${dealNumber}`)).toEqual([
-      '1-1',
-      '1-2',
-      '2-1',
-    ]);
-    expect(all.deals[2]?.scoresBefore).toEqual({ A: 0, B: 0 });
+  it('exports every completed deal of the selected 盘 in 局/副 order', () => {
+    const match = buildDealExportData([round2Deal1, deal2, deal1], {
+      kind: 'match',
+      matchNumber: 2,
+    });
+    expect(match.scope).toBe('match');
+    expect(match.matchNumber).toBe(2);
+    expect(match.roundNumber).toBeUndefined();
+    expect(match.deals.map(({ dealId }) => dealId)).toEqual(['2_1_1', '2_1_2', '2_2_1']);
+    expect(match.deals[2]?.scoresBefore).toEqual({ A: 0, B: 0 });
   });
 });
 

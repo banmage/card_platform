@@ -75,6 +75,12 @@ export const PLAY_SCORE = {
   WIN_NEGATIVE_PENALTY: -60,
   WIN_POSITIVE_BONUS: 40,
   DISCARD_SHEEP_TO_OPPONENT: -200,
+  /**
+   * Even when the projection leans toward partner, the sheep is a ~100-point
+   * swing and keeping it costs nothing because another card can be shed. Only
+   * a near-certain partner control makes discarding it worthwhile.
+   */
+  SHEEP_CAPTURE_RISK: -220,
   DISCARD_HEART_A_PROTECT: -30,
   /** Holding the sheep: win a non-negative trick back with a non-sheep card. */
   PROTECT_SHEEP_WIN: 50,
@@ -82,6 +88,18 @@ export const PLAY_SCORE = {
   ENDGAME_SHED: 10,
   /** Do not throw away a live diamond control under a trick already lost. */
   SHEEP_CONTROL_WASTE: -80,
+  /**
+   * Positive remaining-goods pool: keep controls for a later sheep capture,
+   * so the lowest cards are the preferred discards and boss cards are not shed.
+   */
+  POSITIVE_POOL_KEEP_LOW: 24,
+  POSITIVE_POOL_KEEP_HIGH: -24,
+  /**
+   * Partner owns the transformer and is safe to take the lit sheep alone:
+   * dump boss cards of the sheep suit, keep the low cards.
+   */
+  PARTNER_SHEEP_DUMP_HIGH: 24,
+  PARTNER_SHEEP_KEEP_LOW: -24,
 } as const;
 
 export const PLAY_PARAMETER_VERSION = 'V1.5.1-lite';

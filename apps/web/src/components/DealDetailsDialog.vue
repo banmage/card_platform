@@ -18,6 +18,8 @@ import {
   buildDealRoundScore,
   buildPlayRows,
   buildSeatGoods,
+  makeDealId,
+  type CompletedMatchExport,
   type DealExportScope,
 } from '../dealReview';
 import {
@@ -39,6 +41,10 @@ const props = defineProps<{
   humanSeats?: readonly Seat[];
   /** Stable key for the current match so annotations survive reloads with a seed. */
   matchKey?: string | null;
+  /** 1-based 盘号 of the current match; falls back to 1 when unknown. */
+  currentMatchNumber?: number | null;
+  /** 已打完的盘，供“按盘导出”选择。 */
+  completedMatches?: readonly CompletedMatchExport[];
 }>();
 
 const emit = defineEmits<{ (e: 'update:modelValue', value: boolean): void }>();
@@ -68,6 +74,31 @@ interface DealOption {
 const selectedRoundNumber = ref<number | null>(null);
 const selectedDealNumber = ref<number | null>(null);
 const exportMenuOpen = ref(false);
+const selectedMatchNumber = ref<number | null>(null);
+
+const completedMatches = computed(() => props.completedMatches ?? []);
+const currentMatchNumber = computed(() => props.currentMatchNumber ?? 1);
+const selectedMatch = computed(
+  () =>
+    completedMatches.value.find((match) => match.matchNumber === selectedMatchNumber.value) ??
+    null,
+);
+
+/** Default the 盘 selector to the most recently finished match. */
+watch(
+  () => [props.modelValue, completedMatches.value.length] as const,
+  ([visible]) => {
+    if (!visible) return;
+    if (completedMatches.value.length === 0) {
+      selectedMatchNumber.value = null;
+      return;
+    }
+    if (selectedMatch.value !== null) return;
+    selectedMatchNumber.value =
+      completedMatches.value[completedMatches.value.length - 1]?.matchNumber ?? null;
+  },
+  { immediate: true },
+);
 
 /**
  * The live deal is not part of `deals` until it settles. Keep it selectable so
@@ -276,18 +307,30 @@ function close(): void {
   emit('update:modelValue', false);
 }
 
-function exportDealData(kind: DealExportScope['kind']): void {
+function downloadExport(data: unknown, fileName: string): void {
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = fileName;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  URL.revokeObjectURL(url);
+  exportMenuOpen.value = false;
+}
+
+function exportDealData(kind: 'deal' | 'round'): void {
   const roundNumber = selectedRoundNumber.value;
   const dealNumber = selectedDealNumber.value;
+  const matchNumber = currentMatchNumber.value;
   let scope: DealExportScope;
-  if (kind === 'all') {
-    scope = { kind: 'all' };
-  } else if (roundNumber === null) {
+  if (roundNumber === null) {
     return;
   } else if (kind === 'round') {
-    scope = { kind: 'round', roundNumber };
+    scope = { kind: 'round', matchNumber, roundNumber };
   } else if (dealNumber !== null) {
-    scope = { kind: 'deal', roundNumber, dealNumber };
+    scope = { kind: 'deal', matchNumber, roundNumber, dealNumber };
   } else {
     return;
   }
@@ -299,20 +342,22 @@ function exportDealData(kind: DealExportScope['kind']): void {
   if (data.deals.length === 0) return;
   const fileName =
     kind === 'deal'
-      ? `gongzhu-round-${roundNumber}-deal-${dealNumber}.json`
-      : kind === 'round'
-        ? `gongzhu-round-${roundNumber}.json`
-        : 'gongzhu-all-rounds.json';
-  const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement('a');
-  anchor.href = url;
-  anchor.download = fileName;
-  document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
-  URL.revokeObjectURL(url);
-  exportMenuOpen.value = false;
+      ? `gongzhu-${makeDealId(matchNumber, roundNumber, dealNumber ?? 0)}.json`
+      : `gongzhu-match-${matchNumber}-round-${roundNumber}.json`;
+  downloadExport(data, fileName);
+}
+
+/** 导出一个已打完的盘：该盘 5 局内全部已完成牌副。 */
+function exportMatchData(): void {
+  const match = selectedMatch.value;
+  if (!match) return;
+  const data = buildDealExportData(
+    match.deals,
+    { kind: 'match', matchNumber: match.matchNumber },
+    { humanSeats: match.humanSeats, corrections: match.corrections },
+  );
+  if (data.deals.length === 0) return;
+  downloadExport(data, `gongzhu-match-${match.matchNumber}.json`);
 }
 
 function reloadCorrections(): void {
@@ -497,13 +542,33 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
                 >
                   导出第 {{ selectedRoundNumber }} 局全部副
                 </button>
+                <div class="export-menu-separator" role="separator"></div>
+                <label class="export-menu-field">
+                  <span>选择已打完的盘</span>
+                  <select
+                    v-model.number="selectedMatchNumber"
+                    aria-label="选择要导出的盘"
+                    :disabled="completedMatches.length === 0"
+                  >
+                    <option v-if="completedMatches.length === 0" :value="null" disabled>
+                      暂无已打完的盘
+                    </option>
+                    <option
+                      v-for="match in completedMatches"
+                      :key="match.matchNumber"
+                      :value="match.matchNumber"
+                    >
+                      第 {{ match.matchNumber }} 盘（{{ match.deals.length }} 副）
+                    </option>
+                  </select>
+                </label>
                 <button
                   type="button"
                   role="menuitem"
-                  :disabled="deals.length === 0"
-                  @click="exportDealData('all')"
+                  :disabled="selectedMatch === null"
+                  @click="exportMatchData()"
                 >
-                  导出当前所有局
+                  导出第 {{ selectedMatchNumber ?? '-' }} 盘（5 局全部牌副）
                 </button>
               </div>
             </div>
@@ -908,6 +973,38 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
 }
 
 .export-menu button:disabled {
+  color: #a6b3aa;
+  cursor: not-allowed;
+}
+
+.export-menu-separator {
+  height: 1px;
+  margin: 4px 2px;
+  background: #e6eee4;
+}
+
+.export-menu-field {
+  display: grid;
+  gap: 4px;
+  padding: 4px 6px 2px;
+  color: #5c6c62;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.export-menu-field select {
+  width: 100%;
+  padding: 5px 8px;
+  border: 1px solid #d2dfd1;
+  border-radius: 6px;
+  background: #fff;
+  color: #23382c;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.export-menu-field select:disabled {
   color: #a6b3aa;
   cursor: not-allowed;
 }

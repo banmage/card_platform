@@ -5,6 +5,7 @@ export {
   knownPlayedSet,
   knownTrickWinner,
   projectTrickWinner,
+  remainingGoodsValue,
   trickRawValue,
   trickTeamValue,
   type TrickWinnerProjection,

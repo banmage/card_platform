@@ -7,6 +7,7 @@ import {
   resolveTrickWinner,
   slamRoundScores,
   type CardCode,
+  type DealRecord,
   type RevealedLight,
   type Seat,
   type TeamValues,
@@ -148,11 +149,32 @@ export interface DealExportSource extends DealRoundScoreSource {
 }
 
 export type DealExportScope =
-  | { readonly kind: 'deal'; readonly roundNumber: number; readonly dealNumber: number }
-  | { readonly kind: 'round'; readonly roundNumber: number }
-  | { readonly kind: 'all' };
+  | {
+    readonly kind: 'deal';
+    readonly matchNumber: number;
+    readonly roundNumber: number;
+    readonly dealNumber: number;
+  }
+  | { readonly kind: 'round'; readonly matchNumber: number; readonly roundNumber: number }
+  | { readonly kind: 'match'; readonly matchNumber: number };
+
+/** 牌副编号：`盘号_局号_副号`，例如 `1_1_1`。 */
+export function makeDealId(
+  matchNumber: number,
+  roundNumber: number,
+  dealNumber: number,
+): string {
+  return `${matchNumber}_${roundNumber}_${dealNumber}`;
+}
+
+/** 墩编号：`牌副编号.两位墩号`，例如 `1_1_1.03`。 */
+export function makeTrickId(dealId: string, trickNumber: number): string {
+  return `${dealId}.${String(trickNumber).padStart(2, '0')}`;
+}
 
 export interface ExportedDeal {
+  readonly dealId: string;
+  readonly matchNumber: number;
   readonly roundNumber: number;
   readonly dealNumber: number;
   /** 本副亮牌前的本局累计小分。 */
@@ -169,6 +191,8 @@ export interface ExportedDeal {
  * storage format.
  */
 export interface ExportedCorrection {
+  readonly dealId: string;
+  readonly trickId: string;
   readonly playIndex: number;
   readonly trickNumber: number;
   readonly playInTrick: number;
@@ -185,6 +209,8 @@ export interface DealExportData {
     Record<Seat, { readonly name: string; readonly team: string }>
   >;
   readonly scope: DealExportScope['kind'];
+  /** 盘号（盘序号），用于导出编号。 */
+  readonly matchNumber: number;
   readonly roundNumber?: number;
   readonly deals: readonly ExportedDeal[];
 }
@@ -194,6 +220,21 @@ export interface DealExportOptions {
   readonly humanSeats?: readonly Seat[];
   /** Human correction annotations loaded for the current match. */
   readonly corrections?: readonly DealCorrection[];
+}
+
+/**
+ * A finished 盘 (match) snapshotted for play-data export. Only completed
+ * matches can be exported so every 盘 always contains its full five rounds.
+ */
+export interface CompletedMatchExport {
+  /** 1-based 盘号 within this browser session. */
+  readonly matchNumber: number;
+  /** Stable annotation key for this match. */
+  readonly matchKey: string;
+  readonly humanSeats: readonly Seat[];
+  readonly deals: readonly DealRecord[];
+  /** Corrections snapshotted when the match finished. */
+  readonly corrections: readonly DealCorrection[];
 }
 
 const EXPORT_SEAT_NAMES: Readonly<Record<Seat, string>> = {
@@ -218,9 +259,10 @@ function exportSeat(seat: Seat, humanSeats: readonly Seat[]): { name: string; te
 }
 
 /**
- * Build the raw play-data export for one deal, one round, or every completed
- * deal. The payload intentionally omits strategy recommendations, scores after
- * the deal, captured cards and hand breakdowns.
+ * Build the raw play-data export for one deal, one round, or one whole match
+ * (盘). A match export contains every completed deal of that 盘's five rounds.
+ * The payload intentionally omits strategy recommendations, scores after the
+ * deal, captured cards and hand breakdowns.
  */
 export function buildDealExportData(
   deals: readonly DealExportSource[] | null | undefined,
@@ -229,12 +271,13 @@ export function buildDealExportData(
 ): DealExportData {
   const humanSeats = options.humanSeats ?? [];
   const corrections = options.corrections ?? [];
+  const matchNumber = scope.matchNumber;
   const sorted = [...(deals ?? [])].sort(
     (left, right) =>
       left.roundNumber - right.roundNumber || left.dealNumber - right.dealNumber,
   );
   const selected = sorted.filter((deal) => {
-    if (scope.kind === 'all') return true;
+    if (scope.kind === 'match') return true;
     if (deal.roundNumber !== scope.roundNumber) return false;
     return scope.kind === 'round' || deal.dealNumber === scope.dealNumber;
   });
@@ -246,10 +289,14 @@ export function buildDealExportData(
       N: exportSeat('N', humanSeats),
     },
     scope: scope.kind,
-    ...(scope.kind === 'all' ? {} : { roundNumber: scope.roundNumber }),
+    matchNumber,
+    ...(scope.kind === 'match' ? {} : { roundNumber: scope.roundNumber }),
     deals: selected.map((deal) => {
+      const dealId = makeDealId(matchNumber, deal.roundNumber, deal.dealNumber);
       const roundScore = buildDealRoundScore(sorted, deal);
       return {
+        dealId,
+        matchNumber,
         roundNumber: deal.roundNumber,
         dealNumber: deal.dealNumber,
         scoresBefore: { ...(roundScore?.before ?? { A: 0, B: 0 }) },
@@ -263,6 +310,8 @@ export function buildDealExportData(
           )
           .sort((left, right) => left.playIndex - right.playIndex)
           .map((correction) => ({
+            dealId,
+            trickId: makeTrickId(dealId, correction.trickNumber),
             playIndex: correction.playIndex,
             trickNumber: correction.trickNumber,
             playInTrick: correction.playInTrick,

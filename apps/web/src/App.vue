@@ -19,7 +19,8 @@ import DealSummary from './components/DealSummary.vue';
 import PreviousTrickPreview from './components/PreviousTrickPreview.vue';
 import StrategyPanel from './components/StrategyPanel.vue';
 import { buildRecommendationDetail } from './recommendation';
-import { buildDealRoundScore } from './dealReview';
+import { buildDealRoundScore, type CompletedMatchExport } from './dealReview';
+import { loadDealCorrections } from './dealAnnotations';
 
 const keyCards = [PIG, SHEEP, TRANSFORMER, HEART_A];
 const requestedSeed = new URLSearchParams(window.location.search).get('seed') ?? undefined;
@@ -42,6 +43,10 @@ const showRecommendation = ref(true);
 const detailsVisible = ref(false);
 const previousPreviewOpen = ref(false);
 const matchKey = ref<string | null>(null);
+/** 已打完的盘快照，供复盘“按盘导出”选择；只保存本次浏览器会话。 */
+const completedMatches = ref<CompletedMatchExport[]>([]);
+/** 当前盘的盘号；未打完时先占用“下一个盘号”。 */
+const activeMatchNumber = ref<number | null>(null);
 let advancingCpu = false;
 let advancePending = false;
 const AI_PLAY_DELAY_MS = 500;
@@ -546,6 +551,34 @@ function refreshGameState(): void {
   gameState.value = matchController.value?.state ?? null;
 }
 
+/** Each completed 盘 is snapshotted once, even when the same seed is replayed. */
+const archivedControllers = new WeakSet<MatchController>();
+watch(
+  () => gameState.value?.phase,
+  (phase) => {
+    if (phase !== 'MATCH_END') return;
+    const state = gameState.value;
+    const controller = matchController.value;
+    const key = matchKey.value;
+    if (!state || !controller || !key) return;
+    if (archivedControllers.has(controller)) return;
+    archivedControllers.add(controller);
+    completedMatches.value = [
+      ...completedMatches.value,
+      {
+        matchNumber: activeMatchNumber.value ?? completedMatches.value.length + 1,
+        matchKey: key,
+        humanSeats: [...controller.humanSeatList],
+        deals: [...state.deals],
+        corrections: loadDealCorrections(key),
+      },
+    ];
+  },
+);
+
+/** The current match keeps its archived 盘号 after it finishes. */
+const currentMatchNumber = computed(() => activeMatchNumber.value);
+
 /** Scope human annotations to one match; seeded matches stay recoverable after reload. */
 function createMatchKey(): string {
   if (requestedSeed) return `seed:${requestedSeed}`;
@@ -572,6 +605,7 @@ async function startMatch(): Promise<void> {
     });
     matchController.value = controller;
     matchKey.value = createMatchKey();
+    activeMatchNumber.value = completedMatches.value.length + 1;
     selectedLighting.value = [];
     prefilledLightingDeal.value = null;
     selectedPlayCard.value = null;
@@ -580,6 +614,7 @@ async function startMatch(): Promise<void> {
   } catch (error) {
     matchController.value = null;
     gameState.value = null;
+    activeMatchNumber.value = null;
     gameError.value = error instanceof Error ? error.message : String(error);
   } finally {
     gameBusy.value = false;
@@ -595,6 +630,7 @@ function returnToStart(): void {
   matchController.value = null;
   gameState.value = null;
   matchKey.value = null;
+  activeMatchNumber.value = null;
   selectedLighting.value = [];
   prefilledLightingDeal.value = null;
   selectedPlayCard.value = null;
@@ -1212,6 +1248,8 @@ watch(singleLegalCardKey, () => {
       :current-deal-number="gameState?.dealNumber ?? null"
       :human-seats="matchController?.humanSeatList ?? []"
       :match-key="matchKey"
+      :current-match-number="currentMatchNumber"
+      :completed-matches="completedMatches"
     />
   </main>
 </template>

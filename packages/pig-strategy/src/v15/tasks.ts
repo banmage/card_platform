@@ -19,6 +19,7 @@ import {
 import {
   isTeammate,
   knownPlayedSet,
+  originalHandSpadeCount,
   projectTrickWinner,
   suitLength,
 } from './evaluate';
@@ -108,6 +109,13 @@ export const TASK_PRIORITY = {
   PUSH_PIG_TO_OPPONENT: 420,
   CAPTURE_OPP_SHEEP: 400,
   AVOID_PIG: 520,
+  /**
+   * The pig lighter capturing its own lit pig is a 窝猪: -400 instead of the
+   * usual -200 (single-spade hands keep the -200 exception). That is larger
+   * than a full-red (+200) or sheep (+100/+200) swing, so the avoidance task
+   * must outrank ordinary sell/clear tasks whenever the catastrophe is live.
+   */
+  AVOID_PIG_STUCK: 780,
   AVOID_HEARTS: 460,
   TRANSFORMER_MANAGEMENT: 500,
   DUMP_NEGATIVE: 260,
@@ -171,6 +179,22 @@ function remainingHearts(context: PlayDecisionContext): number {
   );
   const inTrick = context.currentTrick.filter(({ card }) => cardSuit(card) === '♥').length;
   return 13 - captured - inTrick;
+}
+
+/**
+ * True when the acting seat lit the pig itself, still holds it, and did not
+ * start with the single-spade exception. Capturing it now would score -400
+ * (窝猪), so the avoidance task deserves the elevated priority.
+ */
+function selfStuckPigRisk(
+  context: PlayDecisionContext,
+  seat: Seat,
+  lit: ReadonlySet<CardCode>,
+  lightsBySeat: Readonly<Record<Seat, readonly CardCode[]>>,
+): boolean {
+  if (!lit.has(PIG) || !context.hand.includes(PIG)) return false;
+  if (!lightsBySeat[seat].includes(PIG)) return false;
+  return originalHandSpadeCount(context, seat) !== 1;
 }
 
 function ownLeadFacts(context: PlayDecisionContext): {
@@ -330,6 +354,12 @@ function fullRedFacts(
    * unseen hearts, so a full red is not a credible primary plan.
    */
   readonly blockedByOwnHearts: boolean;
+  /**
+   * Broader credibility gate for a partner full-red. Four captured hearts with
+   * seven still in the other hands is not a live plan just because no single
+   * high-heart blocker exists.
+   */
+  readonly notCredible: boolean;
 } {
   const captured = heartsBySeat[target].length;
   const otherHearts = SEATS
@@ -342,6 +372,7 @@ function fullRedFacts(
       captured,
       relevant: true,
       blockedByOwnHearts: false,
+      notCredible: false,
     };
   }
   if (captured === 13) {
@@ -351,6 +382,7 @@ function fullRedFacts(
       captured,
       relevant: true,
       blockedByOwnHearts: false,
+      notCredible: false,
     };
   }
 
@@ -366,31 +398,80 @@ function fullRedFacts(
     ? 0
     : ownHandHearts.filter((card) => cardRank(card) >= 10).length;
   /*
-   * A partner full red is only credible when the target already shows enough
-   * high-heart control. If we hold two or more hearts at 10+, the target must
-   * beat all of them; with at most one public high heart that is close to
-   * impossible (e.g. this deal: South has captured only ♥J while North still
-   * holds ♥Q/♥10 and East holds ♥K). Suppress the task instead of letting a
-   * captured-heart count alone make it the top priority.
+   * A partner full red is only blocked by our own high hearts when partner
+   * would still have to win most of the remaining hearts from the opponents.
+   * When almost every heart partner still needs is already in our hand, those
+   * cards are exactly what we can shed onto partner's winning tricks: holding
+   * them is the resource, not the obstacle. This is the recorded
+   * `gongzhu-1_1_5` position where South has captured seven hearts and North
+   * holds the other five (♥A/♥J/♥10/♥5/♥3); marking the partner plan
+   * impossible made North dump ♥A to East and break the all-red.
    */
+  const unseenHearts = 13 - captured - ownHandHearts.length;
+  const ownHeartsAreFeedable =
+    target !== seat &&
+    isTeammate(seat, target) &&
+    unseenHearts <= ownHandHearts.length;
   const blockedByOwnHearts =
     target !== seat &&
     ownHighHearts >= 2 &&
-    targetHighHearts <= 1;
+    targetHighHearts <= 1 &&
+    !ownHeartsAreFeedable;
+
+  /*
+   * Counting only already-captured hearts overstates a partner full-red. In
+   * `gongzhu-1_1_3` T7 South had captured four hearts while North still held
+   * ♥A/♥8 and East/West held six more; the old code treated that as a live
+   * plan because North had only one high heart. The bogus task led North to
+   * keep ♥A and later win the trick on which South shed the lit pig.
+   *
+   * A partner plan is credible when most hearts are already under our combined
+   * control (captured by partner, in our hand to feed, or in the current heart
+   * trick partner is winning), or when partner has shown real heart control.
+   * Opponents keep the older, more cautious treatment.
+   */
+  const heartsInCurrentTrick = context.currentTrick.filter(
+    (play) => cardSuit(play.card) === '♥',
+  ).length;
+  const targetIsProjectedWinner =
+    context.currentTrick.length > 0 &&
+    projectTrickWinner(
+      context,
+      context.currentTrick,
+      knownPlayedSet(context.playedCards ?? [], context.capturedCards),
+    ).winner === target;
+  const projectedHearts = targetIsProjectedWinner ? heartsInCurrentTrick : 0;
+  const controlledHearts = captured + ownHandHearts.length + projectedHearts;
+  const currentTrickHighHeartByTarget = context.currentTrick.some(
+    (play) =>
+      play.seat === target &&
+      cardSuit(play.card) === '♥' &&
+      cardRank(play.card) >= 10,
+  );
+  const partnerFullRedNotCredible =
+    target !== seat &&
+    isTeammate(seat, target) &&
+    !ownHeartsAreFeedable &&
+    controlledHearts < 8 &&
+    unseenHearts > 2 &&
+    !litHeartA &&
+    targetHighHearts < 2 &&
+    !currentTrickHighHeartByTarget;
+  const notCredible = blockedByOwnHearts || partnerFullRedNotCredible;
 
   const remaining = context.handCounts?.[seat] ?? context.hand.length;
   let probability = 0.03 + captured * 0.07 + controls * 0.05 + (litHeartA ? 0.12 : 0);
   if (remaining <= 5) probability += 0.05;
   if (target !== seat) probability *= 0.8;
-  if (blockedByOwnHearts) probability = Math.min(probability, 0.02);
+  if (notCredible) probability = Math.min(probability, 0.02);
   probability = clamp(probability, 0, 0.9);
 
-  const relevant = !blockedByOwnHearts && (
+  const relevant = !notCredible && (
     captured > 0 ||
     litHeartA ||
     (target === seat && ownHandHearts.length >= 4)
   );
-  return { status: 'ACTIVE', probability, captured, relevant, blockedByOwnHearts };
+  return { status: 'ACTIVE', probability, captured, relevant, blockedByOwnHearts, notCredible };
 }
 
 function slamFacts(
@@ -628,7 +709,7 @@ export function buildTaskPlan(context: PlayDecisionContext): TaskPlan {
         ['♠', '♦', '♣'],
       ));
     }
-  } else if (partnerFullRed.blockedByOwnHearts && ownFullRed.status !== 'ACTIVE') {
+  } else if (partnerFullRed.notCredible && ownFullRed.status !== 'ACTIVE') {
     push(makeTask(
       'HELP_PARTNER_FULL_RED',
       partner,
@@ -638,7 +719,9 @@ export function buildTaskPlan(context: PlayDecisionContext): TaskPlan {
       remainingTricks,
       posture,
       'IMPOSSIBLE',
-      `同伴${partner}收全红概率极低：己方持有高红桃`,
+      partnerFullRed.blockedByOwnHearts
+        ? `同伴${partner}收全红概率极低：己方持有高红桃`
+        : `同伴${partner}收全红概率极低：剩余红桃过多或缺乏控制`,
     ));
   }
 
@@ -750,16 +833,19 @@ export function buildTaskPlan(context: PlayDecisionContext): TaskPlan {
   }
 
   if (pigOwner === null) {
+    const stuckPig = selfStuckPigRisk(context, seat, lit, lightsBySeat);
     push(makeTask(
       'AVOID_PIG',
       seat,
       seat,
-      TASK_PRIORITY.AVOID_PIG,
+      stuckPig ? TASK_PRIORITY.AVOID_PIG_STUCK : TASK_PRIORITY.AVOID_PIG,
       1,
       remainingTricks,
       posture,
       'ACTIVE',
-      '避免己方收猪',
+      stuckPig
+        ? '避免己方收猪（亮猪自收触发窝猪-400）'
+        : '避免己方收猪',
       ['♠'],
     ));
   } else {

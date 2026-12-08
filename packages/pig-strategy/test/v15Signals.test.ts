@@ -162,6 +162,61 @@ describe('V1.5-lite signal log', () => {
     expect(ids(logs)).toContain('S-22');
   });
 
+  it('records S-11 for the first-round small diamond that keeps ♦A', () => {
+    const hand = [
+      C('♦', 14), C('♦', 7),
+      C('♠', 5), C('♠', 8), C('♥', 5), C('♥', 8), C('♣', 6), C('♣', 9),
+    ];
+    const trace = choosePlayV15WithTrace(context({
+      seat: 'W',
+      hand,
+      legalCards: hand,
+      litCards: [C('♦', 11)],
+      revealedLights: [{ card: C('♦', 11), seat: 'E', isAuto: false }],
+    }));
+    expect(trace.decision.card).toBe(C('♦', 7));
+    expect(ids(trace.signals)).toContain('S-11');
+    expect(trace.decision.reason).toContain('呆傻牵羊');
+  });
+
+  it('does not emit S-11/S-02 for a diamond after an earlier non-diamond lead', () => {
+    /*
+     * The declaration only exists on the seat's first lead of the deal and
+     * before any diamond is seen. South led ♠A and ♠6 first, so the later ♦9,
+     * even though it is the deal's first diamond, is an ordinary lead.
+     */
+    const played: TrickPlay[] = [
+      { seat: 'S', card: C('♠', 14) }, { seat: 'E', card: C('♠', 9) },
+      { seat: 'N', card: C('♠', 10) }, { seat: 'W', card: C('♠', 8) },
+      { seat: 'S', card: C('♠', 6) }, { seat: 'E', card: C('♠', 7) },
+      { seat: 'N', card: C('♥', 12) }, { seat: 'W', card: C('♠', 4) },
+      { seat: 'E', card: C('♣', 7) }, { seat: 'N', card: C('♣', 9) },
+      { seat: 'W', card: C('♣', 6) }, { seat: 'S', card: C('♣', 12) },
+    ];
+    const hand = [
+      C('♦', 14), C('♦', 9), C('♦', 5), C('♥', 10),
+      C('♥', 4), C('♣', 10), C('♠', 2), C('♥', 2),
+    ];
+    const logs = collectSignalLogsV15(
+      context({
+        seat: 'S',
+        hand,
+        legalCards: hand,
+        playedCards: played,
+        litCards: [PIG, C('♦', 11)],
+        revealedLights: [
+          { card: PIG, seat: 'E', isAuto: false },
+          { card: C('♦', 11), seat: 'N', isAuto: false },
+        ],
+        trickNumber: 4,
+        leaderSeat: 'S',
+      }),
+      { card: C('♦', 9), reason: 'test' },
+    );
+    expect(ids(logs)).not.toContain('S-11');
+    expect(ids(logs)).not.toContain('S-02');
+  });
+
   it('gates unique and forced-lead decisions', () => {
     const forcedLead = context({
       seat: 'S',

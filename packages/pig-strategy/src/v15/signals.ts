@@ -6,6 +6,7 @@ import {
   cardLabel,
   cardRank,
   cardSuit,
+  encodeCard,
   isScoringCard,
   type CardCode,
   type PlayDecision,
@@ -34,14 +35,24 @@ export interface SignalLogEntry {
 
 const SIGNAL_CONFIDENCE = {
   S01: 0.6,
+  S02: 0.6,
   S06: 0.6,
+  S11: 0.7,
   S12_MAJOR: 0.6,
   S12_DIAMOND: 0.3,
   S13: 0.6,
   S14: 0.4,
   S15: 0.5,
   S22: 0.5,
+  S25: 0.6,
 } as const;
+
+function partnerSeat(seat: Seat): Seat {
+  if (seat === 'S') return 'N';
+  if (seat === 'N') return 'S';
+  if (seat === 'E') return 'W';
+  return 'E';
+}
 
 function completedTricks(context: PlayDecisionContext): readonly (readonly TrickPlay[])[] {
   const played = context.playedCards ?? [];
@@ -179,6 +190,24 @@ export function collectSignalLogsV15(
   const logs: SignalLogEntry[] = [];
   const expires = (context.trickNumber ?? 1) + 2;
 
+  // S-25: a 2 declares the last card of its suit. When the seat still holds a
+  // bigger card of the same suit, the play is a tactical exception (must-lose
+  // negative trick or boss-control retention) and is labelled as such.
+  if (rank === 2) {
+    const lastOfSuit = context.hand.filter(
+      (held) => cardSuit(held) === suit,
+    ).length === 1;
+    logs.push(entry(
+      'S-25',
+      context,
+      lastOfSuit
+        ? `座位${context.seat}出${cardLabel(card)}，示${suit}最后一张`
+        : `座位${context.seat}出${cardLabel(card)}，战术例外：仍持${suit}更大牌`,
+      SIGNAL_CONFIDENCE.S25,
+      expires,
+    ));
+  }
+
   if (leading) {
     // S-01: first non-pig spade lead by this seat, unless it still holds ♠A/K
     // with a very short spade suit (that is not the "no pig" convention).
@@ -211,6 +240,56 @@ export function collectSignalLogsV15(
         SIGNAL_CONFIDENCE.S13,
         expires,
       ));
+    }
+
+    /*
+     * S-02 / S-11B: the first-round small diamond keeps ♦A in hand and tells
+     * partner "you may throw the lit sheep to my ace". This is the 呆傻牵羊
+     * declaration.
+     */
+    const diamondA = encodeCard('♦', 14);
+    /*
+     * The declaration is only valid on the seat's very first lead of the deal,
+     * and only before any diamond has appeared. A small diamond led after the
+     * seat already led another suit (or after someone else played a diamond) is
+     * an ordinary play, not "I kept ♦A". This is `gongzhu-1_1_2`: South led ♠A
+     * and ♠6 first, then later ♦9, which must not emit S-11/S-02.
+     */
+    const diamondSeen =
+      (context.playedCards ?? []).some((play) => cardSuit(play.card) === '♦') ||
+      context.currentTrick.some((play) => cardSuit(play.card) === '♦') ||
+      Object.values(context.capturedCards).some((cards) =>
+        cards.some((captured) => cardSuit(captured) === '♦'),
+      );
+    const firstLeadOfDeal = !hasPriorLead(context, context.seat, () => true);
+    if (
+      suit === '♦' &&
+      card !== diamondA &&
+      cardRank(card) <= 10 &&
+      firstLeadOfDeal &&
+      !diamondSeen
+    ) {
+      const partner = partnerSeat(context.seat);
+      const partnerLitSheep = (context.revealedLights ?? []).some(
+        (light) => light.card === SHEEP && light.seat === partner,
+      );
+      if (partnerLitSheep && context.hand.includes(diamondA)) {
+        logs.push(entry(
+          'S-11',
+          context,
+          `座位${context.seat}在同伴亮羊后首轮领小方片${cardLabel(card)}示♦A（呆傻牵羊），保留♦A擒羊`,
+          SIGNAL_CONFIDENCE.S11,
+          expires,
+        ));
+      } else {
+        logs.push(entry(
+          'S-02',
+          context,
+          `座位${context.seat}首轮领小方片${cardLabel(card)}，示可能仍持♦A`,
+          SIGNAL_CONFIDENCE.S02,
+          expires,
+        ));
+      }
     }
   } else {
     const leadSuit = cardSuit(context.currentTrick[0].card);

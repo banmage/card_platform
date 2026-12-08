@@ -1,16 +1,19 @@
 import {
   HEART_A,
   PIG,
+  SEATS,
   SHEEP,
   TRANSFORMER,
   cardLabel,
   cardRank,
   cardSuit,
+  encodeCard,
   isScoringCard,
   type CardCode,
   type PlayDecision,
   type PlayDecisionContext,
   type Seat,
+  type Suit,
   type TrickPlay,
 } from '@card-platform/pig-domain';
 import { assertDecisionIsLegal } from '@card-platform/pig-domain';
@@ -20,12 +23,15 @@ import {
   POSTURE_WEIGHT,
 } from './constants';
 import {
+  expectedTrickTeamValue,
   isHighestRemaining,
   isSheepCaptureControl,
   isTeammate,
   knownPlayedSet,
   knownTrickWinner,
   projectTrickWinner,
+  remainingGoodsValue,
+  shownVoidIn,
   suitLength,
   trickRawValue,
   trickTeamValue,
@@ -36,7 +42,7 @@ import {
   shouldUseLookahead,
   type PolicyChooser,
 } from './lookahead';
-import { evaluateCardWithTaskPlan } from './planner';
+import { evaluateCardWithTaskPlan, partnerShowedDiamondAce } from './planner';
 import { collectSignalLogsV15, type SignalLogEntry } from './signals';
 import { buildTaskPlan, formatTaskPlan } from './tasks';
 
@@ -105,6 +111,326 @@ function isMiddle(rank: number): boolean {
 
 function isEndgame(context: PlayDecisionContext): boolean {
   return context.hand.length <= 5;
+}
+
+/**
+ * Positive remaining goods mean the team still has something worth winning,
+ * typically a lit sheep. In that state the endgame discard order flips: small
+ * cards go first and boss cards stay as future controls. If the pool is
+ * negative, the old "shed the boss" order still applies.
+ */
+function positiveEndgamePoolValue(
+  context: PlayDecisionContext,
+  knownPlayed: ReadonlySet<CardCode>,
+): number | null {
+  const value = remainingGoodsValue(context, knownPlayed);
+  if (value <= 0) return null;
+  if (knownPlayed.has(SHEEP) ||
+    context.currentTrick.some((play) => play.card === SHEEP)) {
+    return null;
+  }
+  return value;
+}
+
+/**
+ * Partner already captured the transformer, the lit sheep is still live, and
+ * both opponents are publicly void in diamonds. In this safe sheep-route the
+ * partner should take the sheep, so we dump big diamonds and keep small ones
+ * instead of competing for the lead. If partner has a visible difficulty
+ * (pig/negative hearts), keep the controls to protect that transformer pile.
+ */
+function partnerTransformerTakesSheepSafely(
+  context: PlayDecisionContext,
+  knownPlayed: ReadonlySet<CardCode>,
+): boolean {
+  if (knownPlayed.has(SHEEP)) return false;
+  if (context.currentTrick.some((play) => play.card === SHEEP)) return false;
+  if (!new Set(context.litCards).has(SHEEP)) return false;
+  const partner = SEATS.find(
+    (candidate) => candidate !== context.seat && isTeammate(context.seat, candidate),
+  );
+  if (partner === undefined) return false;
+  const transformerOwner = SEATS.find(
+    (candidate) => context.capturedCards[candidate].includes(TRANSFORMER),
+  );
+  if (transformerOwner !== partner) return false;
+  const opponents = SEATS.filter((candidate) => !isTeammate(context.seat, candidate));
+  if (!opponents.every((opponent) => shownVoidIn(context, opponent, '♦'))) return false;
+  return !context.capturedCards[partner].some(
+    (card) =>
+      card === PIG ||
+      (cardSuit(card) === '♥' && cardRank(card) >= 5),
+  );
+}
+
+const DIAMOND_A = encodeCard('♦', 14);
+const DIAMOND_K = encodeCard('♦', 13);
+const DIAMOND_Q = encodeCard('♦', 12);
+/** J or better counts as a "big card" for the slam convention. */
+const BIG_CARD_MIN_RANK = 11;
+
+interface OpeningPermission {
+  readonly allowed: boolean;
+  readonly reason: string;
+}
+
+function completedTrickPlays(
+  context: PlayDecisionContext,
+): readonly (readonly TrickPlay[])[] {
+  const played = context.playedCards ?? [];
+  const current = context.currentTrick;
+  let completed = played;
+  if (current.length > 0 && played.length >= current.length) {
+    const tail = played.slice(played.length - current.length);
+    const matchesCurrent = tail.every(
+      (play, index) => play.seat === current[index].seat && play.card === current[index].card,
+    );
+    if (matchesCurrent) completed = played.slice(0, played.length - current.length);
+  }
+  const tricks: TrickPlay[][] = [];
+  for (let index = 0; index + 3 < completed.length; index += 4) {
+    tricks.push(completed.slice(index, index + 4));
+  }
+  return tricks;
+}
+
+/**
+ * Principle a: on our first voluntary lead of the deal, a diamond is only
+ * allowed for the five team agreements below. The gate is card-aware because
+ * the ♦A declaration (a.4) is a specific card, while the other routes may use
+ * any diamond in the suit.
+ */
+function openingDiamondPermission(
+  card: CardCode,
+  context: PlayDecisionContext,
+  plan: ReturnType<typeof buildTaskPlan>,
+): OpeningPermission {
+  const { hand } = context;
+  const knownPlayed = knownPlayedSet(context.playedCards ?? [], context.capturedCards);
+  const lit = new Set(context.litCards);
+  const sheepUnlit = !lit.has(SHEEP);
+  const partnerLights = plan.lightsBySeat[plan.partner];
+  const ownLights = plan.lightsBySeat[plan.seat];
+  const partnerLitSheep = partnerLights.includes(SHEEP);
+  const ownLitPig = ownLights.includes(PIG) && hand.includes(PIG);
+  const diamondCount = suitLength(hand, '♦');
+  const hasDiamondA = hand.includes(DIAMOND_A);
+  const hasDiamondK = hand.includes(DIAMOND_K);
+  const hasDiamondQ = hand.includes(DIAMOND_Q);
+
+  if (card === SHEEP) {
+    if (isHighestRemaining(SHEEP, hand, knownPlayed)) {
+      return { allowed: true, reason: '羊已是最大剩余方片，首轮可直接落羊' };
+    }
+    if (partnerShowedDiamondAce(context, plan)) {
+      return {
+        allowed: true,
+        reason: '同伴首圈小方片示♦A，领♦J让同伴♦A收羊（呆傻牵羊）',
+      };
+    }
+    return { allowed: false, reason: '羊仍可能被更大方片压住，首轮不主动送羊' };
+  }
+
+  /*
+   * Principle b: once partner has opened diamonds, continuing that suit is a
+   * response to partner intent rather than a fresh declaration, so the
+   * first-lead gate does not apply.
+   */
+  const partnerOpenedDiamond = completedTrickPlays(context).some(
+    (trick) =>
+      trick[0]?.seat === plan.partner && cardSuit(trick[0].card) === '♦',
+  );
+  if (partnerOpenedDiamond) {
+    return { allowed: true, reason: '同伴已领方片，续领方片与同伴意图一致' };
+  }
+
+  const hasSmallDiamond = hand.some(
+    (held) => cardSuit(held) === '♦' && held !== DIAMOND_A && cardRank(held) <= 10,
+  );
+  if (partnerLitSheep && hasDiamondA) {
+    if (card === DIAMOND_A && hasSmallDiamond) {
+      return {
+        allowed: false,
+        reason: '同伴亮羊且持♦A：首轮应出小方片示♦A（呆傻牵羊），保留♦A擒羊',
+      };
+    }
+    return {
+      allowed: true,
+      reason: card === DIAMOND_A
+        ? '同伴亮羊且仅持♦A，可直接领羊'
+        : '同伴亮羊且持♦A，首轮小方片示♦A（保留♦A）',
+    };
+  }
+  if (partnerLitSheep && hasDiamondK && hasDiamondQ && diamondCount >= 2) {
+    return { allowed: true, reason: '同伴亮羊且持♦KQ，先♦K否认♦A，续♦Q肃清羊圈' };
+  }
+  if (
+    partnerLitSheep &&
+    !hasDiamondA &&
+    diamondCount === 2 &&
+    hasDiamondK &&
+    card === DIAMOND_K
+  ) {
+    return { allowed: true, reason: '同伴亮羊且持♦K+小双张，先♦K否认♦A，续小♦示D短卖货' };
+  }
+  if (sheepUnlit && ownLitPig && diamondCount <= 2) {
+    return { allowed: true, reason: '自己亮猪且羊未亮，短方片领出表示从羊门卖猪' };
+  }
+  if (sheepUnlit && card === DIAMOND_A && hasDiamondA && hasDiamondK && diamondCount >= 3) {
+    return { allowed: true, reason: '羊未亮且持♦AK，领♦A后换门示控' };
+  }
+  if (
+    sheepUnlit &&
+    hand.includes(SHEEP) &&
+    hand.every((held) => held === SHEEP || cardRank(held) >= BIG_CARD_MIN_RANK)
+  ) {
+    return { allowed: true, reason: '除羊外全是大牌，领方片冲满贯' };
+  }
+  return {
+    allowed: false,
+    reason: '首次上手方片闸门：未满足同伴亮羊、亮猪短门、♦AK示控或满贯条件',
+  };
+}
+
+/** True when partner has already led `suit` in at least two completed tricks. */
+function partnerLedSuitTwice(
+  context: PlayDecisionContext,
+  partner: Seat,
+  suit: Suit,
+): boolean {
+  return completedTrickPlays(context).filter(
+    (trick) => trick[0]?.seat === partner && cardSuit(trick[0].card) === suit,
+  ).length >= 2;
+}
+
+/**
+ * Endgame sheep-capture exception for the 2 convention. When partner still
+ * owns the lit sheep and can shed it on the led suit, a lost trick is a
+ * "keep the boss, dump the lowest" moment. Playing the 2 here is the correct
+ * low discard even though another card of the suit remains in hand.
+ */
+function losingTwoKeepsSheepControl(
+  card: CardCode,
+  context: PlayDecisionContext,
+  plan: ReturnType<typeof buildTaskPlan>,
+): boolean {
+  if (context.currentTrick.length === 0) return false;
+  if (!plan.lightsBySeat[plan.partner].includes(SHEEP)) return false;
+  if (plan.sheepOwner !== null) return false;
+  const leadSuit = cardSuit(context.currentTrick[0].card);
+  if (cardSuit(card) !== leadSuit) return false;
+  if (leadSuit !== '♦' && !shownVoidIn(context, plan.partner, leadSuit)) {
+    return false;
+  }
+  const suitRanks = context.hand
+    .filter((held) => cardSuit(held) === leadSuit)
+    .map((held) => cardRank(held));
+  if (suitRanks.length < 2 || cardRank(card) !== Math.min(...suitRanks)) {
+    return false;
+  }
+  const candidateTrick: readonly TrickPlay[] = [
+    ...context.currentTrick,
+    { seat: context.seat, card },
+  ];
+  const winner = projectTrickWinner(
+    context,
+    candidateTrick,
+    knownPlayedSet(context.playedCards ?? [], context.capturedCards),
+  ).winner;
+  return winner !== context.seat && !isTeammate(context.seat, winner);
+}
+
+/**
+ * Principle c: a 2 means "last card of this suit", except for the agreed
+ * exceptions:
+ *
+ * - partner has led the short suit twice, so the third-round 2 helps sell;
+ * - every other card in hand is big, so the 2 is part of a slam sprint;
+ * - partner still owns the lit sheep and this lost trick should preserve the
+ *   higher card for the future sheep-capture trick.
+ *
+ * The caller still keeps a 2 that is the strictly best card of its suit; this
+ * preserves must-lose negative tricks and boss-control retention (see
+ * `applyTwoSignalRule`).
+ */
+function twoAllowedDespiteSignal(
+  card: CardCode,
+  context: PlayDecisionContext,
+  plan: ReturnType<typeof buildTaskPlan>,
+  leading: boolean,
+): boolean {
+  const suit = cardSuit(card);
+  if (suitLength(context.hand, suit) === 1) return true;
+  /*
+   * The first-round small diamond is the explicit S-02 / 呆傻牵羊 declaration.
+   * Keep a 2 in that role even when the ordinary "2 = last card" convention
+   * would otherwise filter it.
+   */
+  if (
+    leading &&
+    suit === '♦' &&
+    card !== DIAMOND_A &&
+    plan.lightsBySeat[plan.partner].includes(SHEEP) &&
+    plan.sheepOwner === null &&
+    context.hand.includes(DIAMOND_A) &&
+    context.firstLedSuitStatus?.['♦'] === 'NOT_LED'
+  ) {
+    return true;
+  }
+  const leadSuit = leading ? null : cardSuit(context.currentTrick[0].card);
+  if (partnerLedSuitTwice(context, plan.partner, suit) && (leading || leadSuit === suit)) {
+    return true;
+  }
+  if (losingTwoKeepsSheepControl(card, context, plan)) return true;
+  /*
+   * A two-card hand such as ♠A + ♠2 is a must-lose trick, not a slam. Require
+   * a genuinely big hand before treating the 2 as a slam-sprint exception.
+   */
+  return (
+    context.hand.length >= 5 &&
+    context.hand.every(
+      (held) => held === card || cardRank(held) >= BIG_CARD_MIN_RANK,
+    )
+  );
+}
+
+/** Drops misleading 2s unless they are last, an agreed exception, or strictly best. */
+function applyTwoSignalRule(
+  context: PlayDecisionContext,
+  plan: ReturnType<typeof buildTaskPlan>,
+  candidates: readonly Candidate[],
+): Candidate[] {
+  const leading = context.currentTrick.length === 0;
+  const kept: Candidate[] = [];
+  for (const candidate of candidates) {
+    if (cardRank(candidate.card) !== 2) {
+      kept.push(candidate);
+      continue;
+    }
+    if (twoAllowedDespiteSignal(candidate.card, context, plan, leading)) {
+      kept.push(candidate);
+      continue;
+    }
+    const sameSuitAlternatives = candidates.filter(
+      (other) =>
+        other.card !== candidate.card &&
+        cardSuit(other.card) === cardSuit(candidate.card),
+    );
+    if (sameSuitAlternatives.length === 0) {
+      kept.push(candidate);
+      continue;
+    }
+    const bestAlternative = Math.max(
+      ...sameSuitAlternatives.map((other) => other.score),
+    );
+    if (candidate.score > bestAlternative) {
+      kept.push({
+        ...candidate,
+        reasons: [...candidate.reasons, '2字约定战术例外：本门唯一更优解'],
+      });
+    }
+  }
+  return kept.length > 0 ? kept : [...candidates];
 }
 
 function addReason(reasons: string[], condition: boolean, text: string): void {
@@ -301,10 +627,19 @@ function scoreLead(
     reasons.push('P-37 己方冲线：正分牌加权');
   }
 
-  if (isEndgame(context) && !isScoringCard(card) &&
-    isHighestRemaining(card, hand, knownPlayed)) {
-    score += PLAY_SCORE.ENDGAME_SHED;
-    reasons.push('P-34 残局：优先脱手场最大非计分张');
+  if (isEndgame(context) && !isScoringCard(card)) {
+    if (positiveEndgamePoolValue(context, knownPlayed) !== null) {
+      if (rank <= 5) {
+        score += PLAY_SCORE.POSITIVE_POOL_KEEP_LOW;
+        reasons.push('P-52 正剩余货值：先领小牌，保留大牌后续控羊');
+      } else if (rank >= 11) {
+        score += PLAY_SCORE.POSITIVE_POOL_KEEP_HIGH;
+        reasons.push('P-52 正剩余货值：不轻易领出大牌，留作后续控羊');
+      }
+    } else if (isHighestRemaining(card, hand, knownPlayed)) {
+      score += PLAY_SCORE.ENDGAME_SHED;
+      reasons.push('P-34 残局：优先脱手场最大非计分张');
+    }
   }
 
   return score * POSTURE_WEIGHT[posture.kind];
@@ -336,15 +671,21 @@ function scoreFollow(
    * last play. Otherwise a pending opponent may still beat it; use the public
    * projection so the immediate value reflects the likely winner.
    */
-  const winner = projectTrickWinner(context, candidateTrick, knownPlayed).winner;
-  const immediate = trickTeamValue(
-    candidateTrick,
-    winner,
-    seat,
-    capturedCards,
-    lit,
-    redDoubled,
+  const projection = projectTrickWinner(context, candidateTrick, knownPlayed);
+  const winner = projection.winner;
+  const ourTeamWinProbability = SEATS.reduce(
+    (total, candidateSeat) => isTeammate(seat, candidateSeat)
+      ? total + (projection.probabilities[candidateSeat] ?? 0)
+      : total,
+    0,
   );
+  const opponentWinProbability = 1 - ourTeamWinProbability;
+  /*
+   * Price the whole win-probability distribution, not just the most likely
+   * winner. A lit pig dumped on a 54%-likely opponent is not worth its full
+   * face value because the remaining 46% self-captures it.
+   */
+  const immediate = expectedTrickTeamValue(context, candidateTrick, seat, knownPlayed);
   const raw = trickRawValue(candidateTrick, lit, redDoubled);
   const partnerWinning = existingWinner !== seat && isTeammate(seat, existingWinner);
   const opponentWinning = !isTeammate(seat, existingWinner);
@@ -386,7 +727,12 @@ function scoreFollow(
     if (raw < 0 && !firstHeartCover) {
       score += PLAY_SCORE.WIN_NEGATIVE_PENALTY;
       reasons.push('P-23 对手赢墩且本墩为负分，不抢');
-    } else if (raw > 0) {
+    } else if (raw > 0 && ourTeamWinProbability >= 0.5) {
+      /*
+       * "能赢则争" is only a bonus when our side is actually the more likely
+       * winner. A 37.5% partner branch behind an opponent's second-highest
+       * card is not a reason to throw the sheep at the trick.
+       */
       score += PLAY_SCORE.WIN_POSITIVE_BONUS;
       reasons.push('P-23 对手赢墩且本墩为正分，能赢则争');
     }
@@ -407,11 +753,32 @@ function scoreFollow(
     reasons.push('P-55 持羊且对手当前赢墩：用非羊牌夺回，避免羊被擒');
   }
 
-  if (!weWin && projectedOpponentWins) {
-    if (card === SHEEP) {
-      score += PLAY_SCORE.DISCARD_SHEEP_TO_OPPONENT;
-      reasons.push('P-26 不把羊垫给对手');
+  /*
+   * Do not price sheep safety off the single most-likely winner. Even when the
+   * projection leans toward partner, the opponent's share still loses the
+   * sheep, so scale the discard penalty by that probability. This is
+   * `gongzhu-1_2_4` T7: East's ♥10 is already the second-highest heart, only
+   * ♥K beats it, and nothing public says South holds that king; the old
+   * point-estimate called South the winner and let North shed ♦J.
+   *
+   * Keep the sheep unless partner is essentially certain to control the trick:
+   * shedding it has no upside over discarding another card, while a capture is
+   * a full 100-point swing. This mirrors the documented P-26 threshold ("do
+   * not discard the sheep when the team win probability is below 0.92"). A
+   * probability-scaled discount alone still let the 46%-risk line win, so add a
+   * hard risk premium once the opponent's share is non-trivial.
+   */
+  if (card === SHEEP && ourTeamWinProbability < 0.92) {
+    score += PLAY_SCORE.DISCARD_SHEEP_TO_OPPONENT * opponentWinProbability;
+    if (opponentWinProbability >= 0.25) {
+      score += PLAY_SCORE.SHEEP_CAPTURE_RISK;
     }
+    reasons.push(
+      `P-26 羊有${Math.round(opponentWinProbability * 100)}%概率被对手收下，不轻易垫出`,
+    );
+  }
+
+  if (!weWin && projectedOpponentWins) {
     if (card === HEART_A && leadSuit !== '♥') {
       score += PLAY_SCORE.DISCARD_HEART_A_PROTECT;
       reasons.push('P-55 敌方赢墩时不轻易弃♥A');
@@ -459,7 +826,22 @@ function scoreFollow(
       existingWinner !== null &&
       !isTeammate(seat, existingWinner) &&
       winner === existingWinner;
-    if (!isScoringCard(card) && isSheepCaptureControl(card, context, knownPlayed)) {
+    const keepBig = positiveEndgamePoolValue(context, knownPlayed) !== null;
+    const partnerSheepRoute = partnerTransformerTakesSheepSafely(context, knownPlayed);
+    if (!isScoringCard(card) && keepBig && partnerSheepRoute) {
+      /*
+       * Safe partner-sheep route: both opponents are publicly out of diamonds,
+       * so the lit sheep cannot be stolen. Dump the boss cards and keep the low
+       * ones instead of competing with the transformer-holding partner.
+       */
+      if (rank >= 11) {
+        score += PLAY_SCORE.PARTNER_SHEEP_DUMP_HIGH;
+        reasons.push('P-52/P-53 同伴持变且独占方片：扔大牌，留小牌给同伴收羊');
+      } else if (rank <= 5) {
+        score += PLAY_SCORE.PARTNER_SHEEP_KEEP_LOW;
+        reasons.push('P-52/P-53 同伴持变且独占方片：保留小牌作安全垫');
+      }
+    } else if (!isScoringCard(card) && isSheepCaptureControl(card, context, knownPlayed)) {
       /*
        * When the trick is already gone, dumping the boss diamond looks like
        * "shedding" but actually throws away the only card that can overtake a
@@ -468,6 +850,14 @@ function scoreFollow(
       if (alreadyLost) {
         score += PLAY_SCORE.SHEEP_CONTROL_WASTE;
         reasons.push('P-34 残局：本墩已失，保留可擒亮羊的♦控制张');
+      }
+    } else if (!isScoringCard(card) && keepBig) {
+      if (rank <= 5) {
+        score += PLAY_SCORE.POSITIVE_POOL_KEEP_LOW;
+        reasons.push('P-52 正剩余货值：留大牌控羊，先垫小牌');
+      } else if (rank >= 11) {
+        score += PLAY_SCORE.POSITIVE_POOL_KEEP_HIGH;
+        reasons.push('P-52 正剩余货值：不轻易垫大牌，留作后续控羊');
       }
     } else if (!isScoringCard(card) && isHighestRemaining(card, hand, knownPlayed)) {
       score += PLAY_SCORE.ENDGAME_SHED;
@@ -492,7 +882,7 @@ function buildCandidates(
   leading: boolean,
 ): Candidate[] {
   const knownPlayed = knownPlayedSet(context.playedCards ?? [], context.capturedCards);
-  const candidates = context.legalCards.map((card): Candidate => {
+  const evaluated = context.legalCards.map((card): Candidate => {
     const reasons: string[] = [];
     const baseScore = leading
       ? scoreLead(card, context, posture, knownPlayed, reasons)
@@ -504,8 +894,26 @@ function buildCandidates(
       reasons: [...reasons, ...taskEvaluation.reasons],
     };
   });
-  candidates.sort((left, right) => right.score - left.score || left.card - right.card);
-  return candidates;
+
+  /*
+   * Principle a: the first voluntary lead is a declaring moment. Keep a
+   * diamond only when the five-card / partner-sheep / pig-short-suit / ♦AK /
+   * slam route applies, or when only diamonds are legal.
+   */
+  let pool = evaluated;
+  if (leading && taskPlan.firstLead) {
+    const nonDiamond = pool.filter(
+      (candidate) =>
+        cardSuit(candidate.card) !== '♦' ||
+        openingDiamondPermission(candidate.card, context, taskPlan).allowed,
+    );
+    if (nonDiamond.length > 0) pool = nonDiamond;
+  }
+
+  // Principle c: keep the 2 signal trustworthy.
+  pool = applyTwoSignalRule(context, taskPlan, pool);
+  pool.sort((left, right) => right.score - left.score || left.card - right.card);
+  return pool;
 }
 
 /**
@@ -635,10 +1043,23 @@ export function choosePlayV15WithTrace(context: PlayDecisionContext): PlayTrace 
   if (!selected) throw new Error('No legal play candidate was produced');
 
   const reasons = dedupeReasons(selected.reasons);
+  const diamondCandidates = leading && taskPlan.firstLead
+    ? context.legalCards.filter((card) => cardSuit(card) === '♦')
+    : [];
+  const allDiamondsDenied =
+    diamondCandidates.length > 0 &&
+    diamondCandidates.every(
+      (card) => !openingDiamondPermission(card, context, taskPlan).allowed,
+    );
+  const openingGateNote =
+    allDiamondsDenied && cardSuit(selected.card) !== '♦'
+      ? '首次上手方片闸门：未满足五条允许条件，改领其他花色'
+      : null;
   const baseReason = [
     `V1.5-lite 出牌：姿态=${posture.kind}，${leading ? '领出' : '跟牌'}，选择${cardLabel(selected.card)}`,
     `任务计划：${formatTaskPlan(taskPlan)}`,
     ...(reasons.length > 0 ? reasons : ['P-51 常规：保留控制与安全脱手张']),
+    ...(openingGateNote === null ? [] : [openingGateNote]),
     `参数版本：${PLAY_PARAMETER_VERSION}`,
   ].join('；');
 

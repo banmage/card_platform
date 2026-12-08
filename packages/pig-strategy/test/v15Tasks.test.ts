@@ -12,6 +12,7 @@ import {
   type TrickPlay,
 } from '@card-platform/pig-domain';
 import { choosePlayV15 } from '../src/v15/play';
+import { evaluateCardWithTaskPlan } from '../src/v15/planner';
 import { buildTaskPlan, formatTaskPlan } from '../src/v15/tasks';
 
 const C = encodeCard;
@@ -174,6 +175,90 @@ describe('V1.5 task planner', () => {
     );
     expect(resolved?.status).toBe('IMPOSSIBLE');
     expect(resolved?.reason).toContain('概率极低');
+  });
+
+  it('keeps hearts when a partner has already captured most of the suit', () => {
+    /*
+     * Regression from `gongzhu-1_1_5`: South has won two heart tricks and
+     * captured seven hearts; North holds the other five. The old
+     * `blockedByOwnHearts` guard treated North's ♥A/♥J/♥10 as proof that the
+     * partner full-red was impossible, so North sold its lit ♥A to East and
+     * destroyed the all-red. With most remaining hearts in our own hand they
+     * are feedable: discard ♠A now, then shed every heart onto South's spade
+     * tricks.
+     */
+    const completed: readonly TrickPlay[] = [
+      { seat: 'S', card: C('♣', 6) },
+      { seat: 'E', card: C('♣', 9) },
+      { seat: 'N', card: C('♣', 5) },
+      { seat: 'W', card: C('♣', 7) },
+      { seat: 'E', card: C('♥', 2) },
+      { seat: 'N', card: C('♥', 7) },
+      { seat: 'W', card: C('♥', 6) },
+      { seat: 'S', card: C('♥', 9) },
+      { seat: 'S', card: C('♠', 7) },
+      { seat: 'E', card: C('♠', 5) },
+      { seat: 'N', card: C('♠', 8) },
+      { seat: 'W', card: C('♠', 6) },
+      { seat: 'N', card: C('♥', 8) },
+      { seat: 'W', card: C('♥', 4) },
+      { seat: 'S', card: C('♥', 12) },
+      { seat: 'E', card: TRANSFORMER },
+      { seat: 'S', card: C('♠', 9) },
+      { seat: 'E', card: C('♦', 3) },
+      { seat: 'N', card: C('♠', 2) },
+      { seat: 'W', card: C('♠', 13) },
+    ];
+    const currentTrick: readonly TrickPlay[] = [
+      { seat: 'W', card: C('♣', 4) },
+      { seat: 'S', card: C('♣', 3) },
+      { seat: 'E', card: C('♣', 8) },
+    ];
+    const base = {
+      seat: 'N' as const,
+      hand: [
+        HEART_A, C('♦', 4), C('♦', 12), C('♥', 3),
+        C('♠', 14), C('♥', 5), C('♥', 10), C('♥', 11),
+      ],
+      legalCards: [
+        HEART_A, C('♦', 4), C('♦', 12), C('♥', 3),
+        C('♠', 14), C('♥', 5), C('♥', 10), C('♥', 11),
+      ],
+      currentTrick,
+      capturedCards: {
+        S: [C('♥', 2), C('♥', 7), C('♥', 6), C('♥', 9),
+          C('♥', 8), C('♥', 4), C('♥', 12), TRANSFORMER],
+        E: [C('♣', 6), C('♣', 9), C('♣', 5), C('♣', 7)],
+        N: [C('♠', 7), C('♠', 5), C('♠', 8), C('♠', 6)],
+        W: [C('♠', 9), C('♦', 3), C('♠', 2), C('♠', 13)],
+      },
+      litCards: [PIG, TRANSFORMER, HEART_A, SHEEP],
+      redDoubled: true,
+      teamScores: { A: -680, B: -290 },
+      dealNumber: 5,
+      trickNumber: 6,
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'NOT_LED', '♣': 'LED' },
+      playedCards: completed,
+      handCounts: { S: 7, E: 7, N: 8, W: 7 },
+      leaderSeat: 'W' as const,
+      revealedLights: [
+        { card: PIG, seat: 'S', isAuto: false },
+        { card: TRANSFORMER, seat: 'E', isAuto: false },
+        { card: HEART_A, seat: 'N', isAuto: false },
+        { card: SHEEP, seat: 'S', isAuto: true },
+      ],
+    } satisfies Partial<PlayDecisionContext> & {
+      seat: Seat;
+      hand: readonly CardCode[];
+      legalCards: readonly CardCode[];
+    };
+    const plan = buildTaskPlan(context(base));
+    expect(plan.top?.kind).toBe('HELP_PARTNER_FULL_RED');
+    expect(plan.top?.reason).toContain('已收7张红桃');
+
+    const decision = choosePlayV15(context(base));
+    expect(decision.card).toBe(C('♠', 14));
+    expect(decision.reason).toContain('配合同伴S收全红');
   });
 
   it('runs the deal-4 clear-short-suit pig exit route', () => {
@@ -437,6 +522,233 @@ describe('V1.5 task planner', () => {
     }));
     expect(decision.card).toBe(C('♣', 2));
     expect(decision.reason).toContain('变压器');
+  });
+
+  it('forbids a lit-transformer self-drop while pig or negative hearts remain', () => {
+    /*
+     * The hand from the report (♠Q86 ♥A95 ♣KJ1074 ♦82) lit the transformer
+     * and then played it on the second club trick. With the pig and ♥A still
+     * unresolved, cashing the ×4 transformer turns one negative pile into
+     * four. The hard self-drop condition requires no difficulties.
+     */
+    const hand = [TRANSFORMER, C('♣', 13), C('♣', 7), HEART_A, PIG];
+    const ctx = context({
+      seat: 'S',
+      hand,
+      legalCards: hand,
+      currentTrick: [
+        { seat: 'E', card: C('♣', 6) },
+        { seat: 'N', card: C('♣', 5) },
+        { seat: 'W', card: C('♣', 4) },
+      ],
+      litCards: [TRANSFORMER],
+      revealedLights: [{ card: TRANSFORMER, seat: 'S', isAuto: false }],
+      handCounts: { S: 5, E: 3, N: 3, W: 3 },
+      trickNumber: 2,
+      firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'LED' },
+    });
+    const plan = buildTaskPlan(ctx);
+    const evaluation = evaluateCardWithTaskPlan(ctx, TRANSFORMER, plan, false);
+    expect(evaluation.score).toBeLessThanOrEqual(-400);
+    expect(evaluation.reasons.join('\n')).toContain('×4风险过高');
+  });
+
+  it('forbids a second-seat lit-transformer self-drop even when an opponent is projected to beat it', () => {
+    /*
+     * ♠Q86 ♥A95 ♣KJ1074 ♦82: after East sheds ♣4 on the first trick, South
+     * leads ♣2 and East is second to play. East still holds ♣KJ107 and both
+     * difficulties (pig and negative hearts). The projection expects N/W to
+     * beat ♣10, but it is currently winning and can be captured if they
+     * cannot. The hard self-drop condition must reject it anyway.
+     */
+    const hand = [
+      C('♠', 12), C('♠', 8), C('♠', 6),
+      C('♥', 14), C('♥', 9), C('♥', 5),
+      C('♣', 13), C('♣', 11), C('♣', 10), C('♣', 7),
+      C('♦', 8), C('♦', 2),
+    ];
+    const ctx = context({
+      seat: 'E',
+      hand,
+      legalCards: [C('♣', 13), C('♣', 11), C('♣', 10), C('♣', 7)],
+      currentTrick: [{ seat: 'S', card: C('♣', 2) }],
+      playedCards: [
+        { seat: 'N', card: C('♣', 3) },
+        { seat: 'W', card: C('♣', 6) },
+        { seat: 'S', card: C('♣', 9) },
+        { seat: 'E', card: C('♣', 4) },
+      ],
+      litCards: [TRANSFORMER],
+      revealedLights: [{ card: TRANSFORMER, seat: 'E', isAuto: false }],
+      handCounts: { S: 11, E: 12, N: 11, W: 11 },
+      trickNumber: 2,
+      firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'LED' },
+    });
+    const plan = buildTaskPlan(ctx);
+    const evaluation = evaluateCardWithTaskPlan(ctx, TRANSFORMER, plan, false);
+    expect(evaluation.score).toBeLessThanOrEqual(-400);
+    expect(evaluation.reasons.join('\n')).toContain('×4风险过高');
+  });
+
+  it('forbids a lit-transformer self-drop when the original club suit is longer than three', () => {
+    const hand = [
+      TRANSFORMER,
+      C('♣', 13),
+      C('♣', 11),
+      C('♣', 7),
+      C('♠', 2),
+      C('♠', 3),
+    ];
+    const ctx = context({
+      seat: 'S',
+      hand,
+      legalCards: hand,
+      currentTrick: [
+        { seat: 'E', card: C('♣', 6) },
+        { seat: 'N', card: C('♣', 5) },
+        { seat: 'W', card: C('♣', 4) },
+      ],
+      litCards: [TRANSFORMER],
+      revealedLights: [{ card: TRANSFORMER, seat: 'S', isAuto: false }],
+      handCounts: { S: 6, E: 3, N: 3, W: 3 },
+      trickNumber: 2,
+      firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'LED' },
+    });
+    const plan = buildTaskPlan(ctx);
+    const evaluation = evaluateCardWithTaskPlan(ctx, TRANSFORMER, plan, false);
+    expect(evaluation.score).toBeLessThanOrEqual(-400);
+    expect(evaluation.reasons.join('\n')).toContain('♣>3');
+  });
+
+  it('allows a lit-transformer self-drop on a clean short club suit', () => {
+    const hand = [TRANSFORMER, C('♣', 13), C('♣', 7), C('♠', 2), C('♠', 3)];
+    const ctx = context({
+      seat: 'S',
+      hand,
+      legalCards: hand,
+      currentTrick: [
+        { seat: 'E', card: C('♣', 6) },
+        { seat: 'N', card: C('♣', 5) },
+        { seat: 'W', card: C('♣', 4) },
+      ],
+      litCards: [TRANSFORMER],
+      revealedLights: [{ card: TRANSFORMER, seat: 'S', isAuto: false }],
+      handCounts: { S: 5, E: 3, N: 3, W: 3 },
+      trickNumber: 2,
+      firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'LED' },
+    });
+    const plan = buildTaskPlan(ctx);
+    const evaluation = evaluateCardWithTaskPlan(ctx, TRANSFORMER, plan, false);
+    expect(evaluation.reasons.join('\n')).not.toContain('×4风险过高');
+    expect(evaluation.reasons.join('\n')).not.toContain('♣>3');
+  });
+
+  it('does not choose the lit transformer when a clean club follow is available', () => {
+    const hand = [TRANSFORMER, C('♣', 13), C('♣', 7), HEART_A, PIG];
+    const decision = choosePlayV15(context({
+      seat: 'S',
+      hand,
+      legalCards: [TRANSFORMER, C('♣', 13), C('♣', 7)],
+      currentTrick: [
+        { seat: 'E', card: C('♣', 6) },
+        { seat: 'N', card: C('♣', 5) },
+        { seat: 'W', card: C('♣', 4) },
+      ],
+      litCards: [TRANSFORMER],
+      revealedLights: [{ card: TRANSFORMER, seat: 'S', isAuto: false }],
+      handCounts: { S: 5, E: 3, N: 3, W: 3 },
+      trickNumber: 2,
+      firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'LED' },
+    }));
+    expect(decision.card).not.toBe(TRANSFORMER);
+  });
+
+  it('does not overtake a partner loose lit transformer with a winning high club', () => {
+    /*
+     * `gongzhu-1_1_3`: South lit ♣10, East leads ♣J, North is second with
+     * ♣Q ♣4 ♣5 ♣2. ♣Q currently wins, but South still holds the lit
+     * transformer and will dump it behind; the multiplier would move onto
+     * North's negative hearts. North must duck with a small club instead.
+     */
+    const hand = [
+      C('♣', 12), C('♣', 4), C('♣', 5), C('♣', 2),
+      C('♥', 9), C('♥', 4), C('♠', 13), C('♠', 14), C('♦', 9),
+    ];
+    const ctx = context({
+      seat: 'N',
+      hand,
+      legalCards: [C('♣', 12), C('♣', 4), C('♣', 5), C('♣', 2)],
+      currentTrick: [{ seat: 'E', card: C('♣', 11) }],
+      litCards: [TRANSFORMER],
+      revealedLights: [{ card: TRANSFORMER, seat: 'S', isAuto: false }],
+      handCounts: { S: 9, E: 9, N: 9, W: 9 },
+      trickNumber: 3,
+      firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'NOT_LED', '♦': 'LED', '♣': 'LED' },
+    });
+    const plan = buildTaskPlan(ctx);
+    const queen = evaluateCardWithTaskPlan(ctx, C('♣', 12), plan, false);
+    expect(queen.score).toBeLessThanOrEqual(-400);
+    expect(queen.reasons.join('\n')).toContain('抢收高变');
+
+    const decision = choosePlayV15(ctx);
+    expect(decision.card).not.toBe(C('♣', 12));
+    expect(cardSuit(decision.card)).toBe('♣');
+    expect(decision.card).toBeLessThan(C('♣', 10));
+  });
+
+  it('leads ♣Q before partner dumps the loose lit transformer', () => {
+    const hand = [
+      C('♣', 7), C('♠', 8), C('♣', 12), C('♣', 4), C('♦', 9),
+      C('♥', 9), C('♥', 4), C('♠', 5), C('♠', 13), C('♠', 14),
+      C('♣', 5), C('♣', 14), C('♣', 2),
+    ];
+    const ctx = context({
+      seat: 'N',
+      hand,
+      legalCards: hand,
+      litCards: [TRANSFORMER],
+      revealedLights: [{ card: TRANSFORMER, seat: 'S', isAuto: false }],
+      handCounts: { S: 13, E: 13, N: 13, W: 13 },
+      trickNumber: 1,
+      leaderSeat: 'N',
+    });
+    const decision = choosePlayV15(ctx);
+    expect(decision.card).toBe(C('♣', 12));
+    expect(decision.reason).toContain('先领♣Q脱手');
+    expect(decision.reason).toContain('之后梅花走小牌');
+  });
+
+  it('keeps later clubs small instead of leading K/A into a loose lit transformer', () => {
+    const hand = [
+      C('♣', 7), C('♠', 8), C('♣', 4), C('♦', 9), C('♥', 9),
+      C('♥', 4), C('♠', 5), C('♠', 13), C('♠', 14),
+      C('♣', 5), C('♣', 14), C('♣', 2),
+    ];
+    const ctx = context({
+      seat: 'N',
+      hand,
+      legalCards: hand,
+      playedCards: [
+        { seat: 'N', card: C('♣', 12) },
+        { seat: 'W', card: C('♣', 9) },
+        { seat: 'S', card: C('♣', 8) },
+        { seat: 'E', card: C('♣', 3) },
+      ],
+      litCards: [TRANSFORMER],
+      revealedLights: [{ card: TRANSFORMER, seat: 'S', isAuto: false }],
+      handCounts: { S: 12, E: 12, N: 12, W: 12 },
+      trickNumber: 2,
+      firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'LED' },
+    });
+    const plan = buildTaskPlan(ctx);
+    for (const ace of [C('♣', 13), C('♣', 14)]) {
+      const evaluation = evaluateCardWithTaskPlan(ctx, ace, plan, true);
+      expect(evaluation.score).toBeLessThanOrEqual(-200);
+      expect(evaluation.reasons.join('\n')).toContain('不领♣K/♣A');
+    }
+    const decision = choosePlayV15(ctx);
+    expect(decision.card).not.toBe(C('♣', 13));
+    expect(decision.card).not.toBe(C('♣', 14));
   });
 
   it('marks a resolved pig task instead of keeping it active', () => {

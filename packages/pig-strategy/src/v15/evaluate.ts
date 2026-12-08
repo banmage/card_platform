@@ -1,4 +1,5 @@
 import {
+  ALL_CARDS,
   PIG,
   SEATS,
   SHEEP,
@@ -74,6 +75,32 @@ export function isHeart(card: CardCode): boolean {
   return cardSuit(card) === '♥';
 }
 
+/**
+ * Rough value of the scoring cards that are still unresolved. The estimate
+ * treats the whole remaining pool as if the acting team captures it, which is
+ * exactly the "if we can take the positive target, how much is left on the
+ * table?" question used by P-52/P-34 endgame keep/shed decisions.
+ *
+ * This is a strategy estimate, not a scoring-engine result: it never changes
+ * legality or multipliers, and ownership is handled by the caller's task plan.
+ */
+export function remainingGoodsValue(
+  context: PlayDecisionContext,
+  knownPlayed: ReadonlySet<CardCode> = knownPlayedSet(
+    context.playedCards ?? [],
+    context.capturedCards,
+  ),
+): number {
+  const seen = new Set(knownPlayed);
+  for (const play of context.currentTrick) seen.add(play.card);
+  const lit = new Set(context.litCards);
+  return ALL_CARDS.reduce(
+    (total, card) =>
+      seen.has(card) ? total : total + cardValue(card, lit, context.redDoubled),
+    0,
+  );
+}
+
 export function trickRawValue(
   trick: readonly TrickPlay[],
   litCards: ReadonlySet<CardCode>,
@@ -111,6 +138,82 @@ export function trickTeamValue(
   );
   const delta = after - before;
   return isTeammate(actingSeat, winner) ? delta : -delta;
+}
+
+/**
+ * Count a seat's original spades. The acting seat knows its own current hand
+ * and every card it has already played, so its original hand (and therefore
+ * the single-spade 窝猪 exception) is public to itself even though hidden from
+ * the other seats.
+ */
+export function originalHandSpadeCount(
+  context: PlayDecisionContext,
+  seat: Seat,
+): number {
+  const seen = new Set<CardCode>();
+  let count = 0;
+  const add = (card: CardCode): void => {
+    if (cardSuit(card) === '♠' && !seen.has(card)) {
+      seen.add(card);
+      count += 1;
+    }
+  };
+  for (const card of context.hand) add(card);
+  for (const play of context.playedCards ?? []) {
+    if (play.seat === seat) add(play.card);
+  }
+  for (const play of context.currentTrick) {
+    if (play.seat === seat) add(play.card);
+  }
+  return count;
+}
+
+/**
+ * Probability-weighted version of `trickTeamValue`.
+ *
+ * `projectTrickWinner(...).winner` is only the single most likely final
+ * winner. Multiplying the whole trick value by that point estimate makes a
+ * 54%/46% split look like a certain opponent win, which is exactly how a lit
+ * pig gets dumped onto the opponent in the 54% branch and self-captured
+ * (窝猪, -400) in the 46% branch. Weighting each possible winner by its public
+ * probability keeps both branches priced into the base score.
+ */
+export function expectedTrickTeamValue(
+  context: PlayDecisionContext,
+  trick: readonly TrickPlay[],
+  actingSeat: Seat,
+  knownPlayed: ReadonlySet<CardCode>,
+): number {
+  const probabilities = projectTrickWinner(context, trick, knownPlayed).probabilities;
+  const lit = new Set(context.litCards);
+  /*
+   * `projectedSeatScore` only prices the lit pig at -200. When the lighter
+   * itself ends up with the pig and its original hand had more than one spade,
+   * the scoring engine adds another -200 (窝猪), so the true self-capture cost
+   * is -400. Price that tail here; otherwise the expected value still looks
+   * mildly attractive exactly when the catastrophe is possible.
+   */
+  const pigLighter = context.revealedLights?.find(({ card }) => card === PIG)?.seat ??
+    (lit.has(PIG) && context.hand.includes(PIG) ? actingSeat : null);
+  const selfStuckPig =
+    pigLighter === actingSeat &&
+    context.hand.includes(PIG) &&
+    originalHandSpadeCount(context, actingSeat) !== 1;
+  const pigInTrick = trick.some(({ card }) => card === PIG);
+  return SEATS.reduce((total, winner) => {
+    let value = trickTeamValue(
+      trick,
+      winner,
+      actingSeat,
+      context.capturedCards,
+      lit,
+      context.redDoubled,
+    );
+    if (selfStuckPig && pigInTrick && winner === actingSeat) {
+      value -= 200;
+    }
+    return total + probabilities[winner] * value;
+  }, 0);
 }
 
 function sumHearts(cards: readonly CardCode[], redDoubled: boolean): number {

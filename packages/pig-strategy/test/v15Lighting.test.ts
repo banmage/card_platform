@@ -143,7 +143,41 @@ describe('V1.5-lite lighting golden vectors', () => {
     ];
     const decision = chooseLightingV15(hand, ctx());
     expect(decision.cards).toEqual([]);
+    expect(decision.reasons.join('\n')).toContain('负分困难张');
+  });
+
+  it('vetoes a short transformer suit without a club top even with no negative goods', () => {
+    const hand = [
+      TRANSFORMER,
+      C('♣', 2),
+      C('♣', 3),
+      ...cards([['♠', 2], ['♠', 3], ['♠', 4], ['♠', 5]]),
+      ...cards([['♥', 2], ['♥', 3]]),
+      ...cards([['♦', 2], ['♦', 3], ['♦', 4], ['♦', 5]]),
+    ];
+    const decision = chooseLightingV15(hand, ctx());
+    expect(decision.cards).toEqual([]);
     expect(decision.reasons.join('\n')).toContain('梅花≤3');
+  });
+
+  it('does not force a five-card transformer that carries pig and heart difficulties', () => {
+    /*
+     * ♠Q86 ♥A95 ♣KJ1074 ♦82: the five-card club convention used to force
+     * this light. It cannot satisfy the self-drop hard condition (no negative
+     * goods and clubs <= 3), so lighting would invite a ×4 capture on the pig
+     * and hearts. The hand must stay dark in every score window.
+     */
+    const hand = cards([
+      ['♠', 12], ['♠', 8], ['♠', 6],
+      ['♥', 14], ['♥', 9], ['♥', 5],
+      ['♣', 13], ['♣', 11], ['♣', 10], ['♣', 7], ['♣', 4],
+      ['♦', 8], ['♦', 2],
+    ]);
+    for (const scores of [{ A: 0, B: 0 }, { A: 900, B: 0 }, { A: 0, B: -900 }]) {
+      const decision = chooseLightingV15(hand, ctx(scores));
+      expect(decision.cards).not.toContain(TRANSFORMER);
+      expect(decision.reasons.join('\n')).toContain('亮变自己落硬条件');
+    }
   });
 
   it('lights a long weak spade suit as S', () => {
@@ -235,35 +269,43 @@ describe('V1.5-lite lighting golden vectors', () => {
     const hand = [
       PIG,
       SHEEP,
-      ...cards([['♠', 2], ['♠', 3], ['♠', 4], ['♠', 5], ['♠', 6]]),
+      C('♠', 14),
+      C('♠', 5),
+      C('♠', 4),
       C('♦', 14),
       C('♦', 13),
       C('♦', 12),
-      C('♦', 2),
+      ...cards([['♥', 2], ['♥', 3], ['♥', 4]]),
       ...cards([['♣', 2], ['♣', 3]]),
-      C('♥', 2),
     ];
-    // Pig is B-grade here, so it needs a favorable score window.
+    // Neither suit reaches five cards, so both are ordinary B/S candidates and
+    // the generic combination review keeps only the stronger sheep.
     const decision = chooseLightingV15(hand, ctx({ A: 900, B: 0 }));
     expect(decision.cards).toHaveLength(1);
+    expect(decision.cards).toEqual([SHEEP]);
     expect(decision.reasons.join('\n')).toContain('猪+羊默认不同亮');
   });
 
-  it('keeps B-grade hearts and pigs out of an even score window', () => {
+  it('keeps ordinary B-grade hearts and pigs out of an even score window', () => {
+    // Four-card B structures are not covered by the five-card mandatory
+    // convention, so they still need a favourable score window.
     const heartB = [
       HEART_A,
       C('♥', 13),
-      ...cards([['♥', 5], ['♥', 6], ['♥', 7]]),
-      ...cards([['♠', 2], ['♠', 3], ['♠', 4], ['♠', 5]]),
+      ...cards([['♥', 5], ['♥', 6]]),
+      C('♠', 14),
+      ...cards([['♠', 3], ['♠', 4], ['♠', 5]]),
       ...cards([['♦', 2], ['♦', 3]]),
-      ...cards([['♣', 2], ['♣', 3]]),
+      ...cards([['♣', 2], ['♣', 3], ['♣', 4]]),
     ];
     const pigB = [
       PIG,
-      ...cards([['♠', 2], ['♠', 3], ['♠', 4], ['♠', 5], ['♠', 6]]),
-      ...cards([['♦', 14], ['♦', 13], ['♦', 12], ['♦', 2]]),
-      ...cards([['♣', 2], ['♣', 3]]),
-      C('♥', 2),
+      C('♠', 14),
+      C('♠', 5),
+      C('♠', 4),
+      ...cards([['♥', 2], ['♥', 3], ['♥', 4]]),
+      ...cards([['♦', 14], ['♦', 2], ['♦', 3], ['♦', 4], ['♦', 5]]),
+      C('♣', 2),
     ];
 
     expect(chooseLightingV15(heartB, ctx()).cards).toEqual([]);
@@ -284,6 +326,122 @@ describe('V1.5-lite lighting golden vectors', () => {
       C('♣', 3),
     ];
     expect(chooseLightingV15(hand, ctx())).toEqual(chooseLightingV15(hand, ctx()));
+  });
+});
+
+describe('V1.5-lite five-card suit conventions', () => {
+  it('lights a five-card sheep even with only one ring and an opponent surge', () => {
+    const hand = [
+      SHEEP,
+      C('♦', 14),
+      C('♦', 2),
+      C('♦', 3),
+      C('♦', 4),
+      ...cards([['♠', 2], ['♠', 3], ['♠', 4], ['♠', 5]]),
+      ...cards([['♥', 2], ['♥', 3], ['♥', 4]]),
+      C('♣', 2),
+    ];
+    expect(chooseLightingV15(hand, ctx()).cards).toEqual([SHEEP]);
+    const surge = chooseLightingV15(hand, ctx({ A: 0, B: 900 }));
+    expect(surge.cards).toEqual([SHEEP]);
+    expect(surge.reasons.join('\n')).toContain('五张套约定');
+  });
+
+  it('lights a five-card transformer even with other scoring cards and no club top', () => {
+    const hand = [
+      TRANSFORMER,
+      ...cards([['♣', 2], ['♣', 3], ['♣', 4], ['♣', 5]]),
+      ...cards([['♠', 2], ['♠', 3], ['♠', 4], ['♠', 5]]),
+      ...cards([['♦', 2], ['♦', 3]]),
+      ...cards([['♥', 2], ['♥', 3]]),
+    ];
+    expect(chooseLightingV15(hand, ctx()).cards).toEqual([TRANSFORMER]);
+    expect(chooseLightingV15(hand, ctx({ A: 0, B: 900 })).cards).toEqual([TRANSFORMER]);
+  });
+
+  it('vetoes a 5-3-3-2 pig with fewer than four protected side exits', () => {
+    const hand = [
+      PIG,
+      C('♠', 14),
+      C('♠', 13),
+      C('♠', 11),
+      C('♠', 10),
+      ...cards([['♥', 14], ['♥', 13], ['♥', 12]]),
+      ...cards([['♦', 14], ['♦', 13], ['♦', 12]]),
+      C('♣', 14),
+      C('♣', 13),
+    ];
+    const decision = chooseLightingV15(hand, ctx());
+    expect(decision.cards).toEqual([]);
+    expect(decision.reasons.join('\n')).toContain('5332');
+  });
+
+  it('lights a 5-3-3-2 pig when it has enough protected side exits', () => {
+    const hand = [
+      PIG,
+      ...cards([['♠', 2], ['♠', 3], ['♠', 4], ['♠', 5]]),
+      ...cards([['♥', 2], ['♥', 3], ['♥', 4]]),
+      ...cards([['♦', 2], ['♦', 3], ['♦', 4]]),
+      C('♣', 2),
+      C('♣', 3),
+    ];
+    const decision = chooseLightingV15(hand, ctx());
+    expect(decision.cards).toEqual([PIG]);
+    expect(decision.reasons.join('\n')).toContain('五张套约定');
+  });
+
+  it('keeps a five-card pig out in own danger but allows it in own buffer', () => {
+    const hand = [
+      PIG,
+      ...cards([['♠', 2], ['♠', 3], ['♠', 4], ['♠', 5]]),
+      ...cards([['♥', 2], ['♥', 3], ['♥', 4]]),
+      ...cards([['♦', 2], ['♦', 3], ['♦', 4]]),
+      C('♣', 2),
+      C('♣', 3),
+    ];
+    expect(chooseLightingV15(hand, ctx({ A: -800, B: 0 })).cards).toEqual([]);
+    expect(chooseLightingV15(hand, ctx({ A: -600, B: 0 })).cards).toEqual([PIG]);
+  });
+
+  it('lights five-card hearts in an even window but not in own danger', () => {
+    const hand = [
+      HEART_A,
+      C('♥', 13),
+      ...cards([['♥', 5], ['♥', 6], ['♥', 7]]),
+      ...cards([['♠', 2], ['♠', 3], ['♠', 4], ['♠', 5]]),
+      ...cards([['♦', 2], ['♦', 3]]),
+      ...cards([['♣', 2], ['♣', 3]]),
+    ];
+    expect(chooseLightingV15(hand, ctx()).cards).toEqual([HEART_A]);
+    expect(chooseLightingV15(hand, ctx({ A: -800, B: 0 })).cards).toEqual([]);
+  });
+
+  it('keeps two mandatory five-card lights through combination review', () => {
+    const hand = [
+      PIG,
+      SHEEP,
+      ...cards([['♠', 14], ['♠', 2], ['♠', 3], ['♠', 4]]),
+      ...cards([['♦', 14], ['♦', 2], ['♦', 3], ['♦', 4]]),
+      ...cards([['♥', 2], ['♥', 3], ['♥', 4]]),
+    ];
+    const decision = chooseLightingV15(hand, ctx());
+    expect(decision.cards).toHaveLength(2);
+    expect(decision.cards).toEqual(expect.arrayContaining([PIG, SHEEP]));
+    expect(decision.reasons.join('\n')).toContain('保留双亮');
+  });
+
+  it('keeps mandatory five-card pig and hearts together', () => {
+    const hand = [
+      PIG,
+      HEART_A,
+      ...cards([['♠', 14], ['♠', 2], ['♠', 3], ['♠', 4]]),
+      ...cards([['♥', 2], ['♥', 3], ['♥', 4], ['♥', 5]]),
+      ...cards([['♦', 2], ['♦', 3]]),
+      C('♣', 2),
+    ];
+    const decision = chooseLightingV15(hand, ctx());
+    expect(decision.cards).toEqual(expect.arrayContaining([PIG, HEART_A]));
+    expect(decision.reasons.join('\n')).toContain('猪+红均为五张套强制亮');
   });
 });
 

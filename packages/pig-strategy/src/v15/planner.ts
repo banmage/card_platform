@@ -1,6 +1,7 @@
 import {
   HEART_A,
   PIG,
+  SEATS,
   SHEEP,
   TRANSFORMER,
   cardLabel,
@@ -20,6 +21,8 @@ import {
   isTeammate,
   knownPlayedSet,
   knownTrickWinner,
+  observedPlays,
+  originalHandSpadeCount,
   projectTrickWinner,
   projectedSeatScore,
   shownSuitCount,
@@ -29,6 +32,10 @@ import {
   unseenSuitCards,
 } from './evaluate';
 import { clearPigExitStatus, type PlanTask, type TaskPlan } from './tasks';
+
+const DIAMOND_A = encodeCard('♦', 14);
+const DIAMOND_K = encodeCard('♦', 13);
+const DIAMOND_Q = encodeCard('♦', 12);
 
 /**
  * Turns a ranked task plan into small card-level biases. The existing
@@ -73,6 +80,13 @@ export const TASK_SCORE = {
   HELP_FEED_KEY: 150,
   HELP_OPPONENT_TAKES_HEART: -140,
   HELP_OPPONENT_TAKES_KEY: -120,
+  /**
+   * While the partner is actively collecting all red, any heart we hand to an
+   * opponent kills the +200/+400 full-red swing. This is much larger than the
+   * value of selling a lit ♥A, so it must dominate the generic sell/avoid
+   * biases when a safe non-heart discard exists.
+   */
+  PARTNER_FULL_RED_HEART_TO_OPPONENT: -600,
 
   SELL_DUMP_OPPONENT: 200,
   SELL_SELF_CAPTURE: -230,
@@ -111,6 +125,16 @@ export const TASK_SCORE = {
   HELP_PARTNER_OVERTAKE: -150,
   /** Lead a boss card that lets the lit-sheep holder discard the sheep. */
   SHEEP_ROUTE_LEAD: 240,
+  /**
+   * The sheep holder leads ♦J after partner's first-round small diamond
+   * declared ♦A. The lead is legal because diamonds have already been led and
+   * partner still holds the ace to overtake (呆傻牵羊).
+   */
+  SHEEP_SIGNAL_LEAD: 480,
+  /** Partner signalled ♦A: keep it instead of cashing it as a lead. */
+  PARTNER_SHEEP_ACE_RETENTION: -220,
+  /** Continue the ♦KQ pen-clearing route after the ♦K denial. */
+  PARTNER_SHEEP_PEN_CONTINUE: 90,
   /** Win the current trick to unlock the next-hand sheep shed route. */
   SHEEP_ROUTE_OVERTAKE: 250,
   /** Leading a non-boss diamond while partner's lit sheep is unclaimed. */
@@ -132,10 +156,22 @@ export const TASK_SCORE = {
   AVOID_PIG_SAFE: 60,
   AVOID_PIG_LEAD: -170,
   AVOID_PIG_DUMP: 70,
+  /**
+   * Cash a top heart while last to play and the lit pig is still loose.
+   * Keeping ♥A lets a later trick force us to win it while partner sheds the
+   * pig. The base heuristic doubles the negative last-player heart value
+   * (~-240) and gives a low-heart exit ~+70, so after priority/posture scaling
+   * the raw bonus needs to be above ~470 to flip the choice. 520 leaves a
+   * small margin without overriding an active all-red collection plan (the
+   * caller already suppresses the route in that case).
+   */
+  AVOID_PIG_CASH_HIGH_HEART: 520,
 
   AVOID_HEART_MAX: 170,
   AVOID_HEART_FEED_MAX: 100,
   AVOID_HEART_LEAD_HIGH: -90,
+  /** A sure side-suit winner forces void seats to discard hearts to us. */
+  AVOID_HEART_SURE_WIN_CAPTURE: -140,
 
   TRANSFORMER_ENEMY_NEGATIVE: 190,
   TRANSFORMER_ENEMY_POSITIVE: -170,
@@ -145,6 +181,18 @@ export const TASK_SCORE = {
   TRANSFORMER_TEAM_SOLO: 130,
   TRANSFORMER_STEAL_FROM_ENEMY_NEGATIVE: -150,
   TRANSFORMER_STEAL_FROM_PARTNER_NEGATIVE: 70,
+
+  /** A lit transformer must not be self-captured on a negative/difficult hand. */
+  TRANSFORMER_SELF_CAPTURE_FORBIDDEN: 500,
+  /**
+   * Cash ♣Q before partner dumps the lit transformer. The queen is above ♣10
+   * so keeping it forces a later duck-or-capture dilemma, but unlike ♣K/♣A it
+   * is not a control we need later; leading it now either loses to an
+   * opponent's higher club or wins a clean trick without the transformer.
+   */
+  TRANSFORMER_SHED_QUEEN_LEAD: 160,
+  /** Leading ♣K/♣A just gives partner a bigger landing card for ♣10. */
+  TRANSFORMER_LEAD_HIGH_CLUB_RISK: -220,
 
   DUMP_NEGATIVE_ENEMY: 90,
   DUMP_NEGATIVE_TEAM: -60,
@@ -156,10 +204,26 @@ export const TASK_SCORE = {
   OPENING_PARTNER_PIG_LONG_MIDDLE: 110,
   OPENING_PARTNER_PIG_SPADE: -70,
   OPENING_PARTNER_SHEEP_DA_DIAMOND: 120,
-  OPENING_PARTNER_SHEEP_DA_ACE: 30,
+  OPENING_PARTNER_SHEEP_DA_ACE: 100,
+  OPENING_PARTNER_SHEEP_DA_LOW_STEP: 110,
+  OPENING_PARTNER_SHEEP_DA_HOLD_ACE: -160,
   OPENING_PARTNER_SHEEP_DKQ: 100,
+  OPENING_PARTNER_SHEEP_DKQ_KING_STEP: 40,
+  OPENING_PARTNER_SHEEP_DK_SHORT: 110,
   OPENING_PARTNER_SHEEP_BAD_DIAMOND: -100,
+  OPENING_PIG_SHORT_DIAMOND: 110,
+  OPENING_SHEEP_DAK_ACE: 200,
+  OPENING_SHEEP_DAK_OTHER_DIAMOND: -60,
+  OPENING_SLAM_DIAMOND: 90,
   OPENING_SHORT_SUIT: 45,
+
+  PARTNER_INTENT_PIG_SHORT_DIAMOND: 110,
+  PARTNER_INTENT_SHEEP_CLEAR_BOSS: 80,
+  PARTNER_INTENT_SHEEP_NONBOSS: -80,
+  PARTNER_INTENT_VOID_GOODS: 90,
+
+  /** Lost trick while partner still owns a lit sheep: keep the boss for later. */
+  PARTNER_SHEEP_PRESERVE_LOW: 110,
 } as const;
 
 export interface TaskCardEvaluation {
@@ -176,6 +240,19 @@ interface CandidateFacts {
   readonly winner: Seat | null;
   readonly existingWinner: Seat | null;
   readonly raw: number;
+  /**
+   * Negative value of the hearts in the trick only. `raw` also contains the
+   * pig/sheep/transformer, which must not masquerade as "heart negative points"
+   * when the AVOID_HEARTS task computes its feed/penalty.
+   */
+  readonly heartRaw: number;
+  /**
+   * Public-information probability that the acting seat's own side (self plus
+   * partner) ends up winning the trick. The point-estimate `winner` is not
+   * enough for negative goods: a 46% self-capture chance must not be treated
+   * as a sure opponent win.
+   */
+  readonly ourTeamWinProbability: number;
   readonly cardRaw: number;
   readonly followingSuit: boolean;
   readonly ownsLeadSuit: boolean;
@@ -208,11 +285,26 @@ function buildFacts(
    * public-information projection so a partner temporarily winning with a low
    * card is not assumed to keep the trick when an opponent still has to act.
    */
-  const winner = leading
+  const projection = leading
     ? null
-    : projectTrickWinner(context, candidateTrick, knownPlayed).winner;
+    : projectTrickWinner(context, candidateTrick, knownPlayed);
+  const winner = projection?.winner ?? null;
   const existingWinner = leading ? null : knownTrickWinner(context.currentTrick);
   const raw = trickRawValue(candidateTrick, lit, context.redDoubled);
+  const heartRaw = candidateTrick.reduce(
+    (total, play) => cardSuit(play.card) === '♥'
+      ? total + cardValue(play.card, lit, context.redDoubled)
+      : total,
+    0,
+  );
+  const ourTeamWinProbability = projection === null
+    ? 0
+    : SEATS.reduce(
+      (total, candidateSeat) => isTeammate(seat, candidateSeat)
+        ? total + (projection.probabilities[candidateSeat] ?? 0)
+        : total,
+      0,
+    );
   const leadSuit = leading ? null : cardSuit(context.currentTrick[0].card);
   const suits = new Set(context.hand.map((held) => cardSuit(held)));
   const followingSuit = leadSuit !== null && cardSuit(card) === leadSuit;
@@ -245,6 +337,8 @@ function buildFacts(
     winner,
     existingWinner,
     raw,
+    heartRaw,
+    ourTeamWinProbability,
     cardRaw: cardValue(card, lit, context.redDoubled),
     followingSuit,
     ownsLeadSuit,
@@ -273,6 +367,18 @@ function ownLitSheep(context: PlayDecisionContext, plan: TaskPlan): boolean {
   return new Set(context.litCards).has(SHEEP) &&
     plan.lightsBySeat[plan.seat].includes(SHEEP) &&
     context.hand.includes(SHEEP);
+}
+
+/**
+ * The acting seat lit the pig and still holds it with a non-single spade hand,
+ * so capturing it scores -400 (窝猪), not the usual -200.
+ */
+function selfStuckPigRisk(context: PlayDecisionContext, plan: TaskPlan): boolean {
+  const lit = new Set(context.litCards);
+  return lit.has(PIG) &&
+    context.hand.includes(PIG) &&
+    plan.lightsBySeat[plan.seat].includes(PIG) &&
+    originalHandSpadeCount(context, plan.seat) !== 1;
 }
 
 function partnerLitNegative(plan: TaskPlan): readonly CardCode[] {
@@ -347,6 +453,25 @@ function findSheepShedRoute(
 
 function transformerHolderIsSelf(context: PlayDecisionContext, plan: TaskPlan): boolean {
   return plan.transformerOwner !== null && isTeammate(plan.transformerOwner, context.seat);
+}
+
+/**
+ * A non-heart lead that cannot be beaten by any unseen card, in a suit where
+ * at least one other seat must already be void. Cashing it wins the trick and
+ * collects whatever those seats discard; while live hearts remain outside our
+ * hand and we are not collecting all red, that is usually a heart dump onto us.
+ */
+function sureWinnerCollectsHeartDiscards(
+  context: PlayDecisionContext,
+  card: CardCode,
+  knownPlayed: ReadonlySet<CardCode>,
+): boolean {
+  if (cardSuit(card) === '♥' || isScoringCard(card)) return false;
+  if (!knownPlayed.has(SHEEP)) return false;
+  if (!isHighestRemaining(card, context.hand, knownPlayed)) return false;
+  const unseenInSuit = unseenSuitCards(cardSuit(card), context.hand, knownPlayed);
+  if (unseenInSuit.length >= 3) return false;
+  return unseenSuitCards('♥', context.hand, knownPlayed).length > 0;
 }
 
 function taskBias(
@@ -600,11 +725,21 @@ function taskBias(
             reason: `任务：${task.reason}，先打最短套制造缺门`,
           };
         }
-        if (litSheep && cardIsSheep && isHighestRemaining(SHEEP, context.hand, knownPlayedSet(context.playedCards ?? [], context.capturedCards))) {
-          return {
-            score: TASK_SCORE.SECURE_SHEEP,
-            reason: `任务：${task.reason}，羊已是最大剩余方块，直接收下`,
-          };
+        if (litSheep && cardIsSheep) {
+          const partnerAceSignal = partnerShowedDiamondAce(context, plan);
+          if (partnerAceSignal) {
+            return {
+              score: TASK_SCORE.SHEEP_SIGNAL_LEAD,
+              reason: `任务：${task.reason}，同伴首圈小方片示♦A，领♦J让同伴♦A收羊（呆傻牵羊）`,
+              critical: true,
+            };
+          }
+          if (isHighestRemaining(SHEEP, context.hand, knownPlayedSet(context.playedCards ?? [], context.capturedCards))) {
+            return {
+              score: TASK_SCORE.SECURE_SHEEP,
+              reason: `任务：${task.reason}，羊已是最大剩余方块，直接收下`,
+            };
+          }
         }
         return { score: 0, reason: null };
       }
@@ -705,6 +840,42 @@ function taskBias(
         }
         return { score: 0, reason: null };
       }
+      /*
+       * Endgame sheep-capture preservation. Partner still owns the lit sheep
+       * and can shed it on the led suit (partner is publicly void there, or the
+       * suit is the sheep suit). The current trick is already lost to an
+       * opponent, so spending the boss card here only removes our future
+       * chance to win the trick that carries the sheep. Play the lowest card
+       * of that suit and keep the higher one.
+       */
+      if (
+        partnerLitSheep(plan) &&
+        !facts.trickHasSheep &&
+        facts.winner !== null &&
+        facts.winner !== seat &&
+        !isTeammate(seat, facts.winner) &&
+        facts.leadSuit !== null &&
+        cardSuit(card) === facts.leadSuit &&
+        (facts.leadSuit === '♦' || shownVoidIn(context, partner, facts.leadSuit))
+      ) {
+        const suitRanks = context.hand
+          .filter((held) => cardSuit(held) === facts.leadSuit)
+          .map((held) => cardRank(held));
+        if (suitRanks.length >= 2) {
+          const lowestRank = Math.min(...suitRanks);
+          const isLowest = cardRank(card) === lowestRank;
+          return {
+            score: isLowest
+              ? TASK_SCORE.PARTNER_SHEEP_PRESERVE_LOW
+              : -TASK_SCORE.PARTNER_SHEEP_PRESERVE_LOW,
+            reason: isLowest
+              ? `任务：${task.reason}，本墩已失，先垫${facts.leadSuit}最小牌，保留大牌后续擒羊`
+              : `任务：${task.reason}，本墩已失，不消耗${facts.leadSuit}大牌，保留后续擒羊`,
+            critical: true,
+          };
+        }
+      }
+
       if (partnerGoodInTrick && facts.winner !== null) {
         if (facts.winner === partner) {
           return {
@@ -921,32 +1092,93 @@ function taskBias(
       if (plan.tasks.some((active) => active.kind === 'OWN_SLAM')) {
         return { score: 0, reason: null };
       }
-      if (cardIsPig) {
-        if (facts.leading) {
-          return {
-            score: TASK_SCORE.AVOID_PIG_LEAD,
-            reason: `任务：${task.reason}，不主动领猪`,
-          };
-        }
-        if (!facts.followingSuit && facts.winner !== null && plan.opponents.includes(facts.winner)) {
-          return {
-            score: TASK_SCORE.AVOID_PIG_DUMP,
-            reason: `任务：${task.reason}，缺门时把猪垫给敌方`,
-          };
-        }
+      if (cardIsPig && facts.leading) {
+        return {
+          score: TASK_SCORE.AVOID_PIG_LEAD,
+          reason: `任务：${task.reason}，不主动领猪`,
+        };
       }
-      if (facts.trickHasPig && facts.winner !== null) {
-        return facts.ourTeamWins
-          ? {
-            score: TASK_SCORE.AVOID_PIG_CAPTURE,
-            reason: `任务：${task.reason}，己方不能收猪`,
-          }
-          : {
-            score: TASK_SCORE.AVOID_PIG_SAFE,
-            reason: `任务：${task.reason}，猪由敌方收下`,
-          };
+      /*
+       * Endplay avoidance: when we are last on a heart trick and still hold a
+       * top heart, cashing it now removes the card that can later be forced to
+       * win partner's pig discard. This is `gongzhu-1_1_3` T5: North ducked
+       * with ♥3, kept ♥A, and later won T10 with ♥A while South shed the lit
+       * ♠Q onto it. Do not apply while either side is collecting all red, or
+       * when the trick itself contains a key card we would capture.
+       */
+      if (
+        plan.pigOwner === null &&
+        context.litCards.includes(PIG) &&
+        !context.hand.includes(PIG) &&
+        !heartCollecting &&
+        !partnerCollectingHearts &&
+        facts.finalPlayer &&
+        !facts.leading &&
+        facts.followingSuit &&
+        facts.leadSuit === '♥' &&
+        cardIsHeart &&
+        cardRank(card) >= 13 &&
+        facts.winner === seat &&
+        !facts.trickHasPig &&
+        !facts.trickHasTransformer
+      ) {
+        return {
+          score: TASK_SCORE.AVOID_PIG_CASH_HIGH_HEART,
+          reason: `任务：${task.reason}，兑现${cardLabel(card)}避免末家被逼收猪`,
+        };
       }
-      return { score: 0, reason: null };
+      if (!facts.trickHasPig || facts.winner === null) return { score: 0, reason: null };
+
+      /*
+       * `facts.winner` is only the single most-likely final winner. Scoring the
+       * pig purely off it treats a 54% opponent win as if it were certain and
+       * ignores the 46% branch where our own side wins and self-captures the
+       * lit pig (窝猪). Use the full public-information distribution instead:
+       * an opponent win is worth AVOID_PIG_SAFE, an own-side win costs
+       * AVOID_PIG_CAPTURE, and the bias is their probability-weighted sum.
+       */
+      const ownWinProbability = Math.max(0, Math.min(1, facts.ourTeamWinProbability));
+      const opponentWinProbability = 1 - ownWinProbability;
+
+      /*
+       * Clean pig dump: we are void in the led suit, the opponent is projected
+       * to win, and the public information leaves almost no own-side capture
+       * risk. Keep the explicit "缺门垫猪" route (and its reason string) that
+       * the existing tests rely on.
+       */
+      if (
+        cardIsPig &&
+        !facts.followingSuit &&
+        plan.opponents.includes(facts.winner) &&
+        ownWinProbability <= 0.15
+      ) {
+        return {
+          score: TASK_SCORE.AVOID_PIG_DUMP,
+          reason: `任务：${task.reason}，缺门时把猪垫给敌方`,
+        };
+      }
+
+      const score =
+        opponentWinProbability * TASK_SCORE.AVOID_PIG_SAFE +
+        ownWinProbability * TASK_SCORE.AVOID_PIG_CAPTURE;
+      const risk = `${Math.round(ownWinProbability * 100)}%`;
+      const consequence = selfStuckPigRisk(context, plan) ? '（窝猪-400）' : '';
+      if (ownWinProbability > 0.5) {
+        return {
+          score,
+          reason: `任务：${task.reason}，己方收猪风险${risk}${consequence}`,
+        };
+      }
+      if (ownWinProbability > 0.15) {
+        return {
+          score,
+          reason: `任务：${task.reason}，猪有${risk}概率仍归己方${consequence}`,
+        };
+      }
+      return {
+        score,
+        reason: `任务：${task.reason}，猪由敌方收下`,
+      };
     }
 
     case 'AVOID_HEARTS': {
@@ -968,11 +1200,31 @@ function taskBias(
             reason: `任务：${task.reason}，不主动领大红桃`,
           };
         }
+        if (
+          !cardIsHeart &&
+          !heartCollecting &&
+          !breakingHearts &&
+          sureWinnerCollectsHeartDiscards(
+            context,
+            card,
+            knownPlayedSet(context.playedCards ?? [], context.capturedCards),
+          )
+        ) {
+          return {
+            score: TASK_SCORE.AVOID_HEART_SURE_WIN_CAPTURE,
+            reason: `任务：${task.reason}，领${cardLabel(card)}是必得墩，会收走其他家被迫垫出的红桃`,
+          };
+        }
         return { score: 0, reason: null };
       }
       if (!facts.trickHasHeart || facts.winner === null) return { score: 0, reason: null };
+      /*
+       * Only the hearts matter for this task. Using the whole-trick `raw`
+       * would count the pig's -200 as if it were a heart bonus, which is what
+       * made playing the lit pig look attractive in the first place.
+       */
       if (facts.ourTeamWins && !breakingHearts) {
-        const penalty = Math.min(TASK_SCORE.AVOID_HEART_MAX, Math.max(0, -facts.raw));
+        const penalty = Math.min(TASK_SCORE.AVOID_HEART_MAX, Math.max(0, -facts.heartRaw));
         return penalty > 0
           ? {
             score: -penalty,
@@ -981,7 +1233,7 @@ function taskBias(
           : { score: 0, reason: null };
       }
       if (facts.opponentWins) {
-        const feed = Math.min(TASK_SCORE.AVOID_HEART_FEED_MAX, Math.max(0, -facts.raw));
+        const feed = Math.min(TASK_SCORE.AVOID_HEART_FEED_MAX, Math.max(0, -facts.heartRaw));
         return feed > 0
           ? {
             score: feed,
@@ -1029,6 +1281,37 @@ function taskBias(
   }
 }
 
+/**
+ * Negative goods still unresolved for `seat`: cards already captured plus
+ * cards still in hand, excluding the candidate being scored. Zero hearts are
+ * not difficulties because their value stays zero after any multiplier.
+ */
+function transformerNegativeGoodsInPlay(
+  context: PlayDecisionContext,
+  seat: Seat,
+  exclude?: CardCode,
+): boolean {
+  return [
+    ...context.hand.filter((card) => card !== exclude),
+    ...context.capturedCards[seat],
+  ].some(
+    (card) =>
+      card === PIG ||
+      (cardSuit(card) === '♥' && cardRank(card) >= 5),
+  );
+}
+
+/** Original club length for self, including clubs already played by self. */
+function originalClubCount(
+  context: PlayDecisionContext,
+  seat: Seat,
+): number {
+  const playedClubs = observedPlays(context).filter(
+    (play) => play.seat === seat && cardSuit(play.card) === '♣',
+  ).length;
+  return suitLength(context.hand, '♣') + playedClubs;
+}
+
 function transformerBias(
   context: PlayDecisionContext,
   plan: TaskPlan,
@@ -1037,6 +1320,115 @@ function transformerBias(
 ): { score: number; reason: string | null } {
   const lit = new Set(context.litCards);
   const seat = context.seat;
+
+  /*
+   * 亮变自己落硬条件：自己无困难（无猪/负分红桃），且亮变时♣不超过3张。
+   * A lit transformer is a ×4 amplifier, so self-capturing it while still
+   * holding the pig or negative hearts turns one bad card into four. The
+   * second-round self-drop with five clubs is the canonical violation: after
+   * one club the hand still has four, so the transformer is not among the last
+   * few clubs and cannot be cashed cleanly.
+   *
+   * Use the current known winner rather than the projected winner here. On the
+   * second seat the projection often expects a later opponent to beat ♣10, so
+   * checking only `facts.winner` misses the reported self-drop: the card is
+   * still currently winning and can be captured if the remaining players
+   * cannot beat it. The hard condition is about that capture risk.
+   */
+  const litTransformer = lit.has(TRANSFORMER);
+  const selfLitTransformer = plan.lightsBySeat[seat].includes(TRANSFORMER);
+  const currentlyWins = facts.leading || knownTrickWinner(facts.candidateTrick) === seat;
+  const selfPlaysLitTransformer =
+    litTransformer &&
+    card === TRANSFORMER &&
+    selfLitTransformer &&
+    currentlyWins;
+  const selfCapturesLitTransformer =
+    litTransformer &&
+    facts.trickHasTransformer &&
+    currentlyWins;
+  /*
+   * Partner's lit transformer is not on the table yet, but it is still in
+   * partner's hand whenever it has not appeared. A high club that currently
+   * wins will overtake partner if partner dumps it into this club trick, and
+   * the multiplier then moves from partner's pile to ours. This is
+   * `gongzhu-1_1_3` T3: South lit ♣10, East led ♣J, and North's ♣Q would win;
+   * South played the transformer behind it and North's hearts were ×4.
+   */
+  const knownPlayed = knownPlayedSet(context.playedCards ?? [], context.capturedCards);
+  const partnerLooseLitTransformer =
+    litTransformer &&
+    !knownPlayed.has(TRANSFORMER) &&
+    !context.currentTrick.some((play) => play.card === TRANSFORMER) &&
+    SEATS.some(
+      (candidateSeat) =>
+        candidateSeat !== seat &&
+        isTeammate(seat, candidateSeat) &&
+        plan.lightsBySeat[candidateSeat].includes(TRANSFORMER),
+    );
+  const selfMightCapturePartnerTransformer =
+    partnerLooseLitTransformer &&
+    !facts.leading &&
+    cardSuit(card) === '♣' &&
+    cardRank(card) > cardRank(TRANSFORMER) &&
+    currentlyWins;
+  /*
+   * The prohibition is about which pile receives the ×4 multiplier, not who
+   * lit the card. When partner lit it and we overtake, the multiplier moves
+   * from partner's pile to ours. If we still hold unresolved negatives (or
+   * the pig), that is exactly the trap P-61 is meant to stop; the previous
+   * `selfLitTransformer` guard missed the `gongzhu-1_1_3` case where North
+   * grabbed partner South's lit ♣10 with ♣Q and then multiplied its hearts.
+   */
+  const hasNegatives = transformerNegativeGoodsInPlay(context, seat, card);
+  if (selfPlaysLitTransformer || selfCapturesLitTransformer || selfMightCapturePartnerTransformer) {
+    const clubsTooLong =
+      selfPlaysLitTransformer && originalClubCount(context, seat) > 3;
+    if (hasNegatives || clubsTooLong) {
+      return {
+        score: -TASK_SCORE.TRANSFORMER_SELF_CAPTURE_FORBIDDEN,
+        reason: selfMightCapturePartnerTransformer && hasNegatives
+          ? '任务：变压器管理，同伴亮变未落，自己高梅花会抢收高变并放大负分堆'
+          : hasNegatives
+            ? '任务：变压器管理，自落/收下高变但仍有猪或负分红桃，×4风险过高'
+            : '任务：变压器管理，自落高变硬条件不足（亮变时♣>3张），先转出或留到短套',
+      };
+    }
+  }
+
+  /*
+   * Burn exactly the queen before partner dumps ♣10, then keep the rest of
+   * the suit low. ♣Q is high enough to overtake the transformer but is not a
+   * boss control; leading it now removes the card that would otherwise force
+   * a duck-or-capture decision on the second club trick. Do not extend this
+   * to ♣K/♣A: those are controls, and leading them just gives partner a
+   * bigger card to dump the transformer onto (`gongzhu-1_1_3` T2).
+   */
+  if (
+    facts.leading &&
+    partnerLooseLitTransformer &&
+    hasNegatives &&
+    cardSuit(card) === '♣' &&
+    cardRank(card) === 12
+  ) {
+    return {
+      score: TASK_SCORE.TRANSFORMER_SHED_QUEEN_LEAD,
+      reason: '任务：变压器管理，同伴亮变未落，先领♣Q脱手，之后梅花走小牌',
+    };
+  }
+
+  if (
+    facts.leading &&
+    partnerLooseLitTransformer &&
+    hasNegatives &&
+    cardSuit(card) === '♣' &&
+    cardRank(card) > 12
+  ) {
+    return {
+      score: TASK_SCORE.TRANSFORMER_LEAD_HIGH_CLUB_RISK,
+      reason: '任务：变压器管理，同伴亮变未落，不领♣K/♣A给同伴垫高变',
+    };
+  }
 
   if (facts.leading && card === TRANSFORMER) {
     const knownPlayed = knownPlayedSet(context.playedCards ?? [], context.capturedCards);
@@ -1139,6 +1531,191 @@ function diamondHasBeenLed(context: PlayDecisionContext): boolean {
   return seenDiamond;
 }
 
+function completedTrickPlays(
+  context: PlayDecisionContext,
+): readonly (readonly TrickPlay[])[] {
+  const played = context.playedCards ?? [];
+  const current = context.currentTrick;
+  let completed = played;
+  if (current.length > 0 && played.length >= current.length) {
+    const tail = played.slice(played.length - current.length);
+    const matchesCurrent = tail.every(
+      (play, index) => play.seat === current[index].seat && play.card === current[index].card,
+    );
+    if (matchesCurrent) completed = played.slice(0, played.length - current.length);
+  }
+  const tricks: TrickPlay[][] = [];
+  for (let index = 0; index + 3 < completed.length; index += 4) {
+    tricks.push(completed.slice(index, index + 4));
+  }
+  return tricks;
+}
+
+function partnerLeads(context: PlayDecisionContext, partner: Seat): readonly CardCode[] {
+  return completedTrickPlays(context)
+    .filter((trick) => trick[0]?.seat === partner)
+    .map((trick) => trick[0].card);
+}
+
+/**
+ * The seat's first lead of the deal, but only when that lead is a diamond and
+ * no diamond has appeared in any earlier trick. The 呆傻牵羊 / ♦K-deny
+ * conventions are declared on the immediate first lead after the seat gains
+ * the lead: if the seat already led another suit, or diamonds were already
+ * seen, a later diamond is an ordinary play and must not be read as the
+ * convention. This is `gongzhu-1_1_2`: South's first lead was ♠A (then ♠6),
+ * and the later ♦9 was mistakenly treated as the "I hold ♦A" declaration.
+ */
+function firstDiamondLead(context: PlayDecisionContext, seat: Seat): CardCode | null {
+  const tricks = completedTrickPlays(context);
+  const firstLeadIndex = tricks.findIndex((trick) => trick[0]?.seat === seat);
+  if (firstLeadIndex < 0) return null;
+  const lead = tricks[firstLeadIndex][0].card;
+  if (cardSuit(lead) !== '♦') return null;
+  const diamondBefore = tricks
+    .slice(0, firstLeadIndex)
+    .some((trick) => trick.some((play) => cardSuit(play.card) === '♦'));
+  return diamondBefore ? null : lead;
+}
+
+/**
+ * Lowest non-ace diamond that can carry the S-02 "small diamond shows ♦A"
+ * declaration. 2 is only used when no 3–10 diamond exists, so the ordinary
+ * "2 = last card" convention is not silently overwritten.
+ */
+function smallDiamondSignal(hand: readonly CardCode[]): CardCode | null {
+  const candidates = hand.filter(
+    (card) => cardSuit(card) === '♦' && card !== DIAMOND_A && cardRank(card) <= 10,
+  );
+  if (candidates.length === 0) return null;
+  const nonTwo = candidates.filter((card) => cardRank(card) >= 3);
+  const pool = nonTwo.length > 0 ? nonTwo : candidates;
+  return pool.reduce((lowest, card) => (
+    cardRank(card) < cardRank(lowest) ? card : lowest
+  ));
+}
+
+/**
+ * True when partner's first lead of the deal was a small non-ace diamond
+ * (before any diamond had appeared), diamonds have already been led, and ♦A is
+ * still unseen. That is the public S-02 / 呆傻牵羊 declaration: "I kept ♦A, you
+ * may throw the sheep to me". A diamond led after partner already led another
+ * suit, or after diamonds were already seen, is not this declaration.
+ */
+export function partnerShowedDiamondAce(
+  context: PlayDecisionContext,
+  plan: TaskPlan,
+): boolean {
+  const firstLead = firstDiamondLead(context, plan.partner);
+  if (firstLead === null || firstLead === DIAMOND_A) return false;
+  if (cardRank(firstLead) > 10) return false;
+  if (context.hand.includes(DIAMOND_A)) return false;
+  const known = knownPlayedSet(context.playedCards ?? [], context.capturedCards);
+  return !known.has(DIAMOND_A);
+}
+
+/** True when this seat already made the small-diamond "I have ♦A" declaration. */
+function ownShowedDiamondAce(
+  context: PlayDecisionContext,
+  plan: TaskPlan,
+): boolean {
+  if (!context.hand.includes(DIAMOND_A)) return false;
+  const firstLead = firstDiamondLead(context, plan.seat);
+  return firstLead !== null && firstLead !== DIAMOND_A && cardRank(firstLead) <= 10;
+}
+
+function partnerLastPlayed(
+  context: PlayDecisionContext,
+  partner: Seat,
+): TrickPlay | null {
+  const plays = [...(context.playedCards ?? []), ...context.currentTrick];
+  const seen = new Set<CardCode>();
+  let last: TrickPlay | null = null;
+  for (const play of plays) {
+    if (seen.has(play.card)) continue;
+    seen.add(play.card);
+    if (play.seat === partner) last = play;
+  }
+  return last;
+}
+
+/**
+ * Principle b: read partner's public declarations and move in the same
+ * direction. Three concrete declarations are recognised:
+ *
+ * - partner lit the pig and opened diamonds: its diamond suit is short, so
+ *   lead diamonds back to give it a pig-shedding window;
+ * - partner lit the sheep and opened diamonds: continue clearing the sheep
+ *   suit with a boss diamond, but do not donate a small diamond;
+ * - partner's last play was a 2: by convention that suit is now void, so
+ *   leading it lets partner shed a lit pig or ♥A.
+ */
+function partnerIntentBias(
+  context: PlayDecisionContext,
+  plan: TaskPlan,
+  card: CardCode,
+  leading: boolean,
+): { score: number; reason: string | null } {
+  if (!leading) return { score: 0, reason: null };
+
+  const partner = plan.partner;
+  const partnerLights = plan.lightsBySeat[partner];
+  const partnerLitPig = partnerLights.includes(PIG);
+  const partnerLitHeart = partnerLights.includes(HEART_A);
+  const partnerLitSheep = partnerLights.includes(SHEEP);
+  const lit = new Set(context.litCards);
+  const suit = cardSuit(card);
+  const leads = partnerLeads(context, partner);
+  const openingLead = leads.length > 0 ? leads[0] : null;
+  const knownPlayed = knownPlayedSet(context.playedCards ?? [], context.capturedCards);
+  const reasons: string[] = [];
+  let score = 0;
+
+  if (
+    partnerLitPig &&
+    !partnerLitSheep &&
+    !lit.has(SHEEP) &&
+    openingLead !== null &&
+    cardSuit(openingLead) === '♦' &&
+    suit === '♦'
+  ) {
+    score += TASK_SCORE.PARTNER_INTENT_PIG_SHORT_DIAMOND;
+    reasons.push('同伴亮猪首轮打方片示短门：续领方片帮其卖猪');
+  }
+
+  if (
+    partnerLitSheep &&
+    openingLead !== null &&
+    cardSuit(openingLead) === '♦' &&
+    suit === '♦'
+  ) {
+    if (isHighestRemaining(card, context.hand, knownPlayed)) {
+      score += TASK_SCORE.PARTNER_INTENT_SHEEP_CLEAR_BOSS;
+      reasons.push('同伴亮羊已领方片：用最大方片继续清羊圈');
+    } else {
+      score += TASK_SCORE.PARTNER_INTENT_SHEEP_NONBOSS;
+      reasons.push('同伴亮羊已领方片：小方片可能送羊，先缓');
+    }
+  }
+
+  const partnerLast = partnerLastPlayed(context, partner);
+  if (
+    (partnerLitPig || partnerLitHeart) &&
+    partnerLast !== null &&
+    cardRank(partnerLast.card) === 2 &&
+    suit === cardSuit(partnerLast.card)
+  ) {
+    score += TASK_SCORE.PARTNER_INTENT_VOID_GOODS + (14 - cardRank(card));
+    reasons.push(
+      `同伴${partner}以2示意${cardSuit(partnerLast.card)}末张：领该门给其垫货`,
+    );
+  }
+
+  return score === 0
+    ? { score: 0, reason: null }
+    : { score, reason: reasons.join('；') };
+}
+
 function openingBias(
   context: PlayDecisionContext,
   plan: TaskPlan,
@@ -1175,31 +1752,81 @@ function openingBias(
   }
 
   if (partnerLitSheep) {
-    const diamondA = encodeCard('♦', 14);
-    const diamondK = encodeCard('♦', 13);
-    const diamondQ = encodeCard('♦', 12);
-    const hasDiamondA = context.hand.includes(diamondA);
+    const hasDiamondA = context.hand.includes(DIAMOND_A);
     const diamondCount = suitLength(context.hand, '♦');
-    const hasDiamondK = context.hand.includes(diamondK);
-    const hasDiamondQ = context.hand.includes(diamondQ);
-    if (!diamondHasBeenLed(context) && hasDiamondA) {
-      if (suit === '♦') {
-        score += TASK_SCORE.OPENING_PARTNER_SHEEP_DA_DIAMOND;
-        reasons.push('开局：同伴亮羊且方片未领出，首打方片示意持有♦A');
-        if (card === diamondA) {
-          score += TASK_SCORE.OPENING_PARTNER_SHEEP_DA_ACE;
-          reasons.push('开局：合法则先兑现♦A');
+    const hasDiamondK = context.hand.includes(DIAMOND_K);
+    const hasDiamondQ = context.hand.includes(DIAMOND_Q);
+    if (!diamondHasBeenLed(context)) {
+      if (hasDiamondA) {
+        const signal = smallDiamondSignal(context.hand);
+        if (signal !== null && card === signal) {
+          score += TASK_SCORE.OPENING_PARTNER_SHEEP_DA_DIAMOND +
+            TASK_SCORE.OPENING_PARTNER_SHEEP_DA_LOW_STEP;
+          reasons.push('开局：同伴亮羊且持♦A，首轮小方片示♦A（呆傻牵羊），保留♦A擒羊');
+        } else if (signal !== null && suit === '♦') {
+          score += TASK_SCORE.OPENING_PARTNER_SHEEP_DA_HOLD_ACE;
+          reasons.push('开局：同伴亮羊且持♦A，应出小方片示♦A，暂不领♦A/其它方片');
+        } else if (signal === null && card === DIAMOND_A) {
+          score += TASK_SCORE.OPENING_PARTNER_SHEEP_DA_DIAMOND +
+            TASK_SCORE.OPENING_PARTNER_SHEEP_DA_ACE;
+          reasons.push('开局：同伴亮羊且仅持♦A，直接领羊');
+        } else if (signal === null && suit === '♦') {
+          score += TASK_SCORE.OPENING_PARTNER_SHEEP_BAD_DIAMOND;
+          reasons.push('开局：同伴亮羊且持♦A但无小方片可示，不领其它方片');
         }
-      }
-    } else if (!hasDiamondA) {
-      if (diamondCount === 2 && hasDiamondK && hasDiamondQ && suit === '♦') {
-        score += TASK_SCORE.OPENING_PARTNER_SHEEP_DKQ;
-        reasons.push('开局：仅持♦KQ两张，连续打方片表示无♦A、希望从方片卖货');
+      } else if (
+        diamondCount >= 2 &&
+        hasDiamondK &&
+        hasDiamondQ &&
+        suit === '♦' &&
+        (rank === 13 || rank === 12)
+      ) {
+        score += TASK_SCORE.OPENING_PARTNER_SHEEP_DKQ +
+          (rank === 13 ? TASK_SCORE.OPENING_PARTNER_SHEEP_DKQ_KING_STEP : 0);
+        reasons.push('开局：同伴亮羊且持♦KQ，先♦K否认♦A，续♦Q肃清羊圈');
+      } else if (
+        diamondCount === 2 &&
+        hasDiamondK &&
+        suit === '♦' &&
+        rank === 13
+      ) {
+        score += TASK_SCORE.OPENING_PARTNER_SHEEP_DK_SHORT;
+        reasons.push('开局：同伴亮羊且持♦K+小双张，先♦K否认♦A，续小♦示D短卖货');
       } else if (suit === '♦') {
         score += TASK_SCORE.OPENING_PARTNER_SHEEP_BAD_DIAMOND;
         reasons.push('开局：同伴亮羊且自己无♦A，不主动领方片以免误解');
       }
     }
+  }
+
+  const lit = new Set(context.litCards);
+  const sheepUnlit = !lit.has(SHEEP);
+  const ownLights = plan.lightsBySeat[plan.seat];
+  const ownLitPig = ownLights.includes(PIG) && context.hand.includes(PIG);
+  const diamondA = encodeCard('♦', 14);
+  const diamondCount = suitLength(context.hand, '♦');
+  const hasDiamondA = context.hand.includes(diamondA);
+  const hasDiamondK = context.hand.includes(encodeCard('♦', 13));
+
+  if (sheepUnlit && ownLitPig && diamondCount <= 2 && suit === '♦') {
+    score += TASK_SCORE.OPENING_PIG_SHORT_DIAMOND;
+    reasons.push('开局：自己亮猪且羊未亮，领短方片表示从羊门卖猪');
+  }
+  if (sheepUnlit && hasDiamondA && hasDiamondK && diamondCount >= 3) {
+    if (card === diamondA) {
+      score += TASK_SCORE.OPENING_SHEEP_DAK_ACE;
+      reasons.push('开局：羊未亮且持♦AK，领♦A示控后换门');
+    } else if (suit === '♦') {
+      score += TASK_SCORE.OPENING_SHEEP_DAK_OTHER_DIAMOND;
+      reasons.push('开局：♦AK示控应领♦A，暂不领其他方片');
+    }
+  }
+  const allOthersBig = context.hand.includes(SHEEP) && context.hand.every(
+    (held) => held === SHEEP || cardRank(held) >= 11,
+  );
+  if (sheepUnlit && allOthersBig && suit === '♦') {
+    score += TASK_SCORE.OPENING_SLAM_DIAMOND;
+    reasons.push('开局：除羊外全大牌，领方片冲满贯');
   }
 
   const sellTask = plan.tasks.some(
@@ -1223,6 +1850,57 @@ function openingBias(
   return score === 0
     ? { score: 0, reason: null }
     : { score, reason: reasons.join('；') };
+}
+
+function sheepConventionBias(
+  context: PlayDecisionContext,
+  plan: TaskPlan,
+  card: CardCode,
+  leading: boolean,
+): { score: number; reason: string | null } {
+  if (!leading || !partnerLitSheep(plan) || plan.sheepOwner !== null) {
+    return { score: 0, reason: null };
+  }
+  const suit = cardSuit(card);
+  const ownFirstDiamond = firstDiamondLead(context, plan.seat);
+
+  /*
+   * 呆傻牵羊: after the small-diamond declaration we keep ♦A and wait for the
+   * sheep holder to lead ♦J into it. Do not keep firing diamonds at the pen;
+   * cashing ♦A first would remove the only guaranteed capture card.
+   */
+  if (ownShowedDiamondAce(context, plan) && suit === '♦') {
+    return {
+      score: TASK_SCORE.PARTNER_SHEEP_ACE_RETENTION,
+      reason: '同伴亮羊：已用小方片示♦A，等同伴抛羊，不连续领方片/不先兑现♦A',
+    };
+  }
+
+  /* ♦K denies ♦A; the follow-up ♦Q clears the remaining pen. */
+  if (
+    ownFirstDiamond === DIAMOND_K &&
+    card === DIAMOND_Q
+  ) {
+    return {
+      score: TASK_SCORE.PARTNER_SHEEP_PEN_CONTINUE,
+      reason: '同伴亮羊：已用♦K否认♦A，续领♦Q肃清羊圈',
+    };
+  }
+
+  /* ♦K + one small: the last diamond declares the short suit and sell route. */
+  if (
+    ownFirstDiamond === DIAMOND_K &&
+    suit === '♦' &&
+    !context.hand.includes(DIAMOND_Q) &&
+    suitLength(context.hand, '♦') === 1
+  ) {
+    return {
+      score: TASK_SCORE.PARTNER_SHEEP_PEN_CONTINUE,
+      reason: '同伴亮羊：已用♦K否认♦A，续领最后小♦示D短、从D卖货',
+    };
+  }
+
+  return { score: 0, reason: null };
 }
 
 function continuityBias(
@@ -1288,10 +1966,43 @@ export function evaluateCardWithTaskPlan(
     if (bias.reason !== null) reasons.push(bias.reason);
   });
 
+  /*
+   * One heart to an opponent is enough to destroy a partner's full red. The
+   * generic sell-lit-♥A / dump-negative-heart biases can otherwise outscore
+   * the -140 "other seats take the heart" penalty, which is exactly how
+   * `gongzhu-1_1_5` discarded ♥A to East. Once the partner plan is active,
+   * any heart fed to an opponent carries the whole lost +200/+400 swing.
+   */
+  const partnerCollectingHearts = plan.tasks.some(
+    (task) => task.kind === 'HELP_PARTNER_FULL_RED' || task.kind === 'HELP_PARTNER_SLAM',
+  );
+  if (
+    partnerCollectingHearts &&
+    !facts.leading &&
+    cardSuit(card) === '♥' &&
+    facts.winner !== null &&
+    !isTeammate(context.seat, facts.winner)
+  ) {
+    score += TASK_SCORE.PARTNER_FULL_RED_HEART_TO_OPPONENT;
+    reasons.push('任务：同伴正在收全红，不能把红桃垫给敌方');
+  }
+
   const opening = openingBias(context, plan, card);
   if (opening.score !== 0) {
     score += opening.score;
     if (opening.reason !== null) reasons.push(opening.reason);
+  }
+
+  const partnerIntent = partnerIntentBias(context, plan, card, leading);
+  if (partnerIntent.score !== 0) {
+    score += partnerIntent.score;
+    if (partnerIntent.reason !== null) reasons.push(partnerIntent.reason);
+  }
+
+  const sheepConvention = sheepConventionBias(context, plan, card, leading);
+  if (sheepConvention.score !== 0) {
+    score += sheepConvention.score;
+    if (sheepConvention.reason !== null) reasons.push(sheepConvention.reason);
   }
 
   const continuity = continuityBias(context, plan, card, leading);
