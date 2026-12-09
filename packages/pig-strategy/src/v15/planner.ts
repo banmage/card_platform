@@ -229,6 +229,25 @@ export const TASK_SCORE = {
   TRANSFORMER_TEAM_POSITIVE: 150,
   TRANSFORMER_TEAM_SOLO: 130,
   TRANSFORMER_STEAL_FROM_PARTNER_NEGATIVE: 70,
+  /**
+   * Deal 1_4_3 trick 2: partner's ♣K is already winning and we still hold
+   * ♣10 plus many unknown cards. The old solo bonus assumed "partner's visible
+   * pile is empty, therefore partner is solo", so North donated the
+   * transformer to South, whose hidden ♥Q/♥9 later made it a ×2 amplifier on a
+   * negative pile. Seen scoring cards only prove solo in the endgame; while
+   * partner still has several unknown cards, keep the transformer and look for
+   * a negative opponent pile instead of gifting it to partner.
+   */
+  TRANSFORMER_PARTNER_UNKNOWN_RISK: -120,
+  /**
+   * Deal 1_4_3 trick 3: partner led ♦7, we are void, and West still acts
+   * behind us. Throwing ♥5 now either gives the heart to a partner who may be
+   * collecting all red (good) or to the overtaking opponent (breaks the plan).
+   * With no burden and safe non-heart discards the wait is free, so do not
+   * commit any heart before partner's card has actually held. Even a zero
+   * heart (♥2~♥4) is part of the thirteen-card all-red set.
+   */
+  PRESERVE_HEART_FOR_PARTNER_WAIT: -180,
 
   /** A lit transformer must not be self-captured on a negative/difficult hand. */
   TRANSFORMER_SELF_CAPTURE_FORBIDDEN: 500,
@@ -1523,6 +1542,26 @@ function taskBias(
         }
         return { score: 0, reason: null };
       }
+      /*
+       * Deal 1_4_3 trick 3: partner led ♦7, we are void, and West (who still
+       * acts after us) can overtake. Throwing ♥5 now is only a small negative
+       * dump if West wins, but it permanently removes a heart from a possible
+       * partner full-red. With no urgent burden there is no reason to commit
+       * the heart before partner's card has actually held; wait for a later
+       * trick where we either know partner wins or the all-red is dead.
+       */
+      if (
+        cardIsHeart &&
+        !facts.followingSuit &&
+        facts.existingWinner !== null &&
+        isTeammate(seat, facts.existingWinner) &&
+        !facts.finalPlayer
+      ) {
+        return {
+          score: TASK_SCORE.PRESERVE_HEART_FOR_PARTNER_WAIT,
+          reason: `任务：${task.reason}，同伴领出且后手仍可能被压，先留${cardLabel(card)}，不提前送红`,
+        };
+      }
       if (!facts.trickHasHeart || facts.winner === null) return { score: 0, reason: null };
       /*
        * Only the hearts matter for this task. Using the whole-trick `raw`
@@ -1937,6 +1976,28 @@ function transformerBias(
     };
   }
   if (solo) {
+    /*
+     * "Partner's visible pile is empty" is not proof of a solo transformer.
+     * Partner still has hidden cards, and any unseen scoring card may be one
+     * of them. Deal 1_4_3 trick 2 donated ♣10 to South's winning ♣K while
+     * South still held ♥Q/♥9; the transformer then doubled a negative pile.
+     * Only award the solo bonus once every other scoring card is either in our
+     * own hand or already public, or partner is down to a few cards where the
+     * solo read is genuinely forced.
+     */
+    const unresolvedScoring =
+      [
+        ...Array.from({ length: 13 }, (_, index) => encodeCard('♥', index + 2)),
+        PIG,
+        SHEEP,
+      ].some((scoring) => !context.hand.includes(scoring) && !knownPlayed.has(scoring));
+    const partnerCards = context.handCounts?.[plan.partner] ?? 13;
+    if (card === TRANSFORMER && unresolvedScoring && partnerCards > 4) {
+      return {
+        score: TASK_SCORE.TRANSFORMER_PARTNER_UNKNOWN_RISK,
+        reason: '任务：变压器管理，同伴仍有未现计分牌，暂不把♣10送给同伴',
+      };
+    }
     return {
       score: TASK_SCORE.TRANSFORMER_TEAM_SOLO,
       reason: '任务：变压器管理，己方独拿变压器为正',

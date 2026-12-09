@@ -1258,6 +1258,18 @@ function buildCandidates(
       ],
     }];
   }
+  const forcedRedundantPen = preserveBigForSlam
+    ? null
+    : forcedRedundantPigPenShedCard(context, taskPlan);
+  if (forcedRedundantPen !== null) {
+    return [{
+      card: forcedRedundantPen,
+      score: Number.MAX_SAFE_INTEGER,
+      reasons: [
+        `P-66 双猪圈卸张：黑桃≥4且持两张以上猪圈，先卸${cardLabel(forcedRedundantPen)}猪圈，保留较大猪圈控制`,
+      ],
+    }];
+  }
   /*
    * P-30 hard guard: an opponent who lit hearts and is probing with ♥10/J/Q
    * must be covered. Letting it through cashes ♥A/♥K for the all-red (and
@@ -1403,6 +1415,52 @@ function forcedPigPenShedCard(
     )
     .sort((left, right) => cardRank(left) - cardRank(right));
   return shed[0] ?? null;
+}
+
+/**
+ * P-66 双猪圈卸张：敌方持猪未亮、自己持两张以上猪圈（♠A/♠K）且黑桃较长时，
+ * 两个猪圈是冗余的。跟出无分黑桃墩时先卸掉较小的猪圈，保留较大的控制张，
+ * 避免后续被逼用大牌收猪或替敌收红桃。
+ *
+ * 复盘 1_3_2 第 1 墩：北家♠7 领、西家♠4、南家♠J，东家持♠A K 8 5 3。
+ * 东家本身收不了全红，黑桃 5 张只需留一个猪圈；应在♠J 上卸♠K、保留♠A。
+ * 旧逻辑对所有黑桃候选都给 0 分，按中间张顺序跟了♠8，把双猪圈一直留到后面。
+ *
+ * 只在以下条件同时满足时锁定：
+ * - 跟牌（非领出），领出花色为黑桃，且本墩尚无任何计分牌；
+ * - 自己手中无猪，且持≥2张猪圈、黑桃≥4张；
+ * - 当前赢家是敌方（不反超同伴的赢牌）；
+ * - 没有全红/满贯任务（这些路线仍需保留黑桃控制）。
+ */
+function forcedRedundantPigPenShedCard(
+  context: PlayDecisionContext,
+  taskPlan: ReturnType<typeof buildTaskPlan>,
+): CardCode | null {
+  if (context.hand.includes(PIG)) return null;
+  const pigResolved =
+    context.currentTrick.some((play) => play.card === PIG) ||
+    Object.values(context.capturedCards).some((cards) => cards.includes(PIG));
+  if (pigResolved) return null;
+  if (context.currentTrick.length === 0) return null;
+  if (cardSuit(context.currentTrick[0].card) !== '♠') return null;
+  if (context.currentTrick.some((play) => isScoringCard(play.card))) return null;
+  if (suitLength(context.hand, '♠') < 4) return null;
+  const pens = context.hand
+    .filter((held) => cardSuit(held) === '♠' && cardRank(held) >= 13)
+    .sort((left, right) => cardRank(left) - cardRank(right));
+  if (pens.length < 2) return null;
+  if (taskPlan.tasks.some((task) =>
+    task.kind === 'OWN_FULL_RED' ||
+    task.kind === 'HELP_PARTNER_FULL_RED' ||
+    task.kind === 'OWN_SLAM' ||
+    task.kind === 'HELP_PARTNER_SLAM'
+  )) {
+    return null;
+  }
+  const winner = knownTrickWinner(context.currentTrick);
+  if (winner === context.seat || isTeammate(context.seat, winner)) return null;
+  const shed = pens.find((held) => context.legalCards.includes(held));
+  return shed ?? null;
 }
 
 /**

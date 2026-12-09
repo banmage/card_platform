@@ -132,6 +132,44 @@ describe('V1.5-lite lighting golden vectors', () => {
     expect(decision.cards).toEqual([TRANSFORMER]);
   });
 
+  it('lights a transfer-only transformer on a no-honour hand with a singleton side suit', () => {
+    /*
+     * Deal 1_4_3: North holds ♠2345 ♥3578 ♦9 ♣3 7 9 10. There is no A/K/Q/J
+     * anywhere, so North can never be forced onto the lead and can shed ♣10
+     * onto the first diamond trick won by an opponent (singleton ♦9 creates
+     * the void). Low hearts are not blockers for this transfer-only route;
+     * keeping the transformer dark gives up a free ×4 donation to East.
+     */
+    const hand = cards([
+      ['♠', 2], ['♠', 3], ['♠', 4], ['♠', 5],
+      ['♥', 3], ['♥', 5], ['♥', 7], ['♥', 8],
+      ['♦', 9],
+      ['♣', 3], ['♣', 7], ['♣', 9], ['♣', 10],
+    ]);
+    const decision = chooseLightingV15(hand, ctx({ A: -190, B: -130 }, 'N', 3));
+    expect(decision.cards).toEqual([TRANSFORMER]);
+    expect(decision.reasons.join('\n')).toContain('转出路线');
+  });
+
+  it('lights the 1_3_2 transformer with low hearts and a four-card club suit', () => {
+    /*
+     * Deal 1_3_2: North holds ♠27 ♥458 ♦378Q ♣56 10 Q, team scores A=-40,
+     * B=-520. The old veto counted two low hearts as "negative difficulties"
+     * and passed the light. Those hearts are only -10 each and North has no A/K,
+     * so a worst-case self-capture is bounded; the four-card club suit headed
+     * by ♣Q gives a transfer route and turns any opponent capture into ×4.
+     */
+    const hand = cards([
+      ['♠', 2], ['♠', 7],
+      ['♥', 4], ['♥', 5], ['♥', 8],
+      ['♦', 3], ['♦', 7], ['♦', 8], ['♦', 12],
+      ['♣', 5], ['♣', 6], ['♣', 10], ['♣', 12],
+    ]);
+    const decision = chooseLightingV15(hand, ctx({ A: -40, B: -520 }, 'N', 2));
+    expect(decision.cards).toEqual([TRANSFORMER]);
+    expect(decision.reasons.join('\n')).toContain('梅花4~5张含变帽');
+  });
+
   it('vetoes a transformer that carries other scoring cards and no club top', () => {
     const hand = [
       PIG,

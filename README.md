@@ -62,9 +62,15 @@ npm run test:e2e:web  # Playwright 牌桌验收
 
 ## 文档
 
+完整分类、权威顺序与维护约定见 [文档索引](./docs/README.md)。
+
 - [第一阶段项目开发计划](./docs/第一阶段项目开发计划.md)
 - [第一阶段综合技术设计文档](./docs/第一阶段综合技术设计文档.md)
 - [第一阶段联网座位规则扩展](./docs/第一阶段联网座位规则扩展.md)
+- [拱猪亮牌策略 V1.5.1](./docs/拱猪亮牌策略_V1.5.1.md)
+- [拱猪出牌策略与信号系统 V1.5.1](./docs/拱猪出牌策略与信号系统_V1.5.1.md)
 - [决策任务规划器 V1.5-lite](./docs/决策任务规划器_V1.5-lite.md)
+- [拱猪牌局动态分析模型 V1.4](./docs/拱猪牌局动态分析模型_V1.4.md)
 - [ADR-0001：第一阶段范围与阶段基线](./docs/adr/ADR-0001-phase-one-scope.md)
 - [ADR-0002：第一阶段策略执行模型](./docs/adr/ADR-0002-phase-one-strategy-execution.md)
+- [ADR-0003：V1.5-lite 原生策略执行模型](./docs/adr/ADR-0003-v15-lite-native-strategy.md)

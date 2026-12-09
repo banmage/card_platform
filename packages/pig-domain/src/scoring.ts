@@ -251,6 +251,22 @@ export function slamRoundScores(slamSeat: Seat, slamAllLit: boolean): TeamValues
     : { A: losingScore, B: winningScore };
 }
 
+/**
+ * R-70.1: each full -1000 of a team's own round score draws one head.
+ * -1000..-1999 => 1, -2000..-2999 => 2, -3000..-3999 => 3, and so on.
+ */
+function negativePigHeads(score: number): number {
+  return score <= -1000 ? Math.floor(-score / 1000) : 0;
+}
+
+/**
+ * R-70.2: each full +1000 of the opponent's round score adds two heads.
+ * +1000..+1999 => +2, +2000..+2999 => +4, +3000..+3999 => +6, and so on.
+ */
+function positivePigHeads(score: number): number {
+  return score >= 1000 ? Math.floor(score / 1000) : 0;
+}
+
 export function settleRoundAfterDeal(
   scores: TeamValues,
   slamSeat: Seat | null,
@@ -259,32 +275,26 @@ export function settleRoundAfterDeal(
   dealLimit: number,
 ): RoundSettlement | null {
   // R-64/R-65: set the slam small score first, then run exactly one ordinary
-  // threshold check. The threshold table produces the 1/2 heads, so a slam can
-  // never stack a third head (R-68).
+  // threshold check. The per-1000 formula produces the 1/2 heads, so a slam
+  // still resolves through a single check and never stacks an extra head (R-68).
   const effectiveScores = slamSeat ? slamRoundScores(slamSeat, slamAllLit) : scores;
   const status = teamStatuses(effectiveScores);
   const reason: RoundSettlement['reason'] = slamSeat ? 'SLAM' : 'THRESHOLD';
 
-  const aLow = effectiveScores.A <= -1000;
   const aHigh = effectiveScores.A >= 1000;
-  const bLow = effectiveScores.B <= -1000;
   const bHigh = effectiveScores.B >= 1000;
-  if (aLow && bHigh) return { pigHeads: { A: 3, B: 0 }, winner: 'B', loser: 'A', result: 'B_WIN', reason, status };
-  if (aHigh && bLow) return { pigHeads: { A: 0, B: 3 }, winner: 'A', loser: 'B', result: 'A_WIN', reason, status };
-  if (aHigh && bHigh) {
-    const pigHeads = { A: 2, B: 2 };
-    const result = chooseRoundResult(pigHeads, effectiveScores);
-    return { pigHeads, ...result, reason, status };
+  const thresholdTriggered =
+    aHigh ||
+    bHigh ||
+    effectiveScores.A <= -1000 ||
+    effectiveScores.B <= -1000;
+  if (thresholdTriggered) {
+    const pigHeads: TeamValues = {
+      A: negativePigHeads(effectiveScores.A) + 2 * positivePigHeads(effectiveScores.B),
+      B: negativePigHeads(effectiveScores.B) + 2 * positivePigHeads(effectiveScores.A),
+    };
+    return { pigHeads, ...chooseRoundResult(pigHeads, effectiveScores), reason, status };
   }
-  if (aLow && bLow) {
-    const pigHeads = { A: 1, B: 1 };
-    const result = chooseRoundResult(pigHeads, effectiveScores);
-    return { pigHeads, ...result, reason, status };
-  }
-  if (aLow) return { pigHeads: { A: 1, B: 0 }, winner: 'B', loser: 'A', result: 'B_WIN', reason, status };
-  if (aHigh) return { pigHeads: { A: 0, B: 2 }, winner: 'A', loser: 'B', result: 'A_WIN', reason, status };
-  if (bLow) return { pigHeads: { A: 0, B: 1 }, winner: 'A', loser: 'B', result: 'A_WIN', reason, status };
-  if (bHigh) return { pigHeads: { A: 2, B: 0 }, winner: 'B', loser: 'A', result: 'B_WIN', reason, status };
 
   if (dealNumber < dealLimit) return null;
   if (effectiveScores.A < effectiveScores.B) {

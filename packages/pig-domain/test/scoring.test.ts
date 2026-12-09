@@ -212,6 +212,28 @@ describe('round and match settlements', () => {
     });
   });
 
+  it('draws one head per full -1000 and two per full +1000', () => {
+    expect(settleRoundAfterDeal({ A: -1999, B: 0 }, null, false, 1, 20)).toMatchObject({
+      pigHeads: { A: 1, B: 0 },
+    });
+    expect(settleRoundAfterDeal({ A: -2000, B: 0 }, null, false, 1, 20)).toMatchObject({
+      pigHeads: { A: 2, B: 0 },
+    });
+    expect(settleRoundAfterDeal({ A: -3000, B: 0 }, null, false, 1, 20)).toMatchObject({
+      pigHeads: { A: 3, B: 0 },
+    });
+    expect(settleRoundAfterDeal({ A: 0, B: 2000 }, null, false, 1, 20)).toMatchObject({
+      pigHeads: { A: 4, B: 0 },
+    });
+    // A=-2000 makes A draw 2, and B=+2000 makes the opponent (A) draw 4 more.
+    expect(settleRoundAfterDeal({ A: -2000, B: 2000 }, null, false, 1, 20)).toMatchObject({
+      pigHeads: { A: 6, B: 0 },
+    });
+    expect(settleRoundAfterDeal({ A: 2000, B: -2000 }, null, false, 1, 20)).toMatchObject({
+      pigHeads: { A: 0, B: 6 },
+    });
+  });
+
   it('uses wins first, then total heads and last-round tiebreakers', () => {
     expect(settleMatch(
       { A: 3, B: 2 },

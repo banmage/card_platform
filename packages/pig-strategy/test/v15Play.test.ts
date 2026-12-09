@@ -906,6 +906,45 @@ describe('V1.5-lite first-lead and signal protocols', () => {
     expect(decision.reason).not.toContain('争取自己收全红');
   });
 
+  it('sheds ♠K from a double pig pen on the first spade trick (1_3_2)', () => {
+    /*
+     * 复盘 1_3_2 第 1 墩：北家♠7 领、西家♠4、南家♠J，东家持 ♠A K 8 5 3
+     * 双猪圈。东家收不了全红，黑桃 5 张只需留一个猪圈；应在♠J 上卸♠K、
+     * 保留♠A 控制。旧逻辑对所有黑桃候选都给 0 分，按中间张跟了♠8，把双
+     * 猪圈一直留到中盘。
+     */
+    const decision = choosePlayV15(context({
+      seat: 'E',
+      hand: [
+        C('♠', 8), C('♣', 3), C('♣', 13), C('♥', 3), C('♦', 9),
+        C('♥', 10), C('♥', 7), C('♠', 5), C('♠', 3), C('♥', 11),
+        C('♥', 9), C('♠', 13), C('♠', 14),
+      ],
+      legalCards: [C('♠', 8), C('♠', 5), C('♠', 3), C('♠', 13), C('♠', 14)],
+      currentTrick: [
+        { seat: 'N', card: C('♠', 7) },
+        { seat: 'W', card: C('♠', 4) },
+        { seat: 'S', card: C('♠', 11) },
+      ],
+      litCards: [SHEEP],
+      revealedLights: [{ card: SHEEP, seat: 'S', isAuto: false }],
+      teamScores: { A: -40, B: -520 },
+      roundNumber: 3,
+      dealNumber: 2,
+      trickNumber: 1,
+      handCounts: { S: 12, E: 13, N: 12, W: 12 },
+      leaderSeat: 'N',
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'NOT_LED' },
+      playedCards: [
+        { seat: 'N', card: C('♠', 7) },
+        { seat: 'W', card: C('♠', 4) },
+        { seat: 'S', card: C('♠', 11) },
+      ],
+    }));
+    expect(decision.card).toBe(C('♠', 13));
+    expect(decision.reason).toContain('P-66');
+  });
+
   it('sheds ♠K under partner ♠A instead of keeping the pen to take the lit pig (1_2_5)', () => {
     /*
      * 复盘 1_2_5 第 3 墩：西家亮猪，南家已用♠A 赢着本墩，北家手里还有♠K。
@@ -1094,6 +1133,106 @@ describe('V1.5-lite first-lead and signal protocols', () => {
     }));
     expect(cardSuit(decision.card)).toBe('♦');
     expect(decision.reason).not.toContain('把♥K送给敌方');
+  });
+
+  it('keeps ♣10 instead of donating it to partner while partner still has hidden scoring cards', () => {
+    /*
+     * Deal 1_4_3 trick 2: West leads ♣8, partner South's ♣K is winning, East
+     * follows ♣Q and North holds ♣10 plus nine unknown cards. South's visible
+     * pile is empty, but that does not prove a solo transformer: South may
+     * still hold hearts. Donating ♣10 here doubled South's later negative
+     * pile. Keep the transformer and follow with a low club.
+     */
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand: [
+        TRANSFORMER, C('♥', 5), C('♣', 3), C('♠', 4), C('♥', 7), C('♥', 3),
+        C('♠', 5), C('♠', 2), C('♥', 8), C('♣', 9), C('♠', 3), C('♣', 7),
+      ],
+      legalCards: [TRANSFORMER, C('♣', 3), C('♣', 9), C('♣', 7)],
+      currentTrick: [
+        { seat: 'W', card: C('♣', 8) },
+        { seat: 'S', card: C('♣', 13) },
+        { seat: 'E', card: C('♣', 12) },
+      ],
+      capturedCards: {
+        S: [],
+        E: [],
+        N: [],
+        W: [C('♦', 10), C('♦', 6), C('♦', 9), C('♦', 12)],
+      },
+      litCards: [C('♥', 14), C('♦', 11)],
+      revealedLights: [
+        { card: C('♥', 14), seat: 'E', isAuto: false },
+        { card: C('♦', 11), seat: 'W', isAuto: false },
+      ],
+      redDoubled: true,
+      teamScores: { A: -190, B: -130 },
+      dealNumber: 3,
+      trickNumber: 2,
+      handCounts: { S: 11, E: 11, N: 11, W: 11 },
+      leaderSeat: 'W',
+      firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'NOT_LED', '♦': 'LED', '♣': 'LED' },
+      playedCards: [
+        { seat: 'S', card: C('♦', 10) }, { seat: 'E', card: C('♦', 6) },
+        { seat: 'N', card: C('♦', 9) }, { seat: 'W', card: C('♦', 12) },
+        { seat: 'W', card: C('♣', 8) }, { seat: 'S', card: C('♣', 13) },
+        { seat: 'E', card: C('♣', 12) },
+      ],
+    }));
+    expect(decision.card).not.toBe(TRANSFORMER);
+    expect(decision.reason).not.toContain('己方独拿变压器为正');
+  });
+
+  it('keeps hearts when partner leads but a later opponent can still overtake', () => {
+    /*
+     * Deal 1_4_3 trick 3: partner South leads ♦7, East follows ♦5, North is
+     * void. West still acts and holds the lit ♦J, so South's ♦7 will not
+     * hold. Dumping ♥5 there gives the heart to West and removes it from any
+     * partner all-red. With safe spade/club discards available, wait instead
+     * of committing a heart before the trick is decided.
+     */
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand: [
+        C('♥', 5), C('♣', 3), C('♠', 4), C('♥', 7), C('♥', 3),
+        C('♠', 5), C('♠', 2), C('♥', 8), C('♣', 9), C('♠', 3), C('♣', 7),
+      ],
+      legalCards: [
+        C('♥', 5), C('♣', 3), C('♠', 4), C('♥', 7), C('♥', 3),
+        C('♠', 5), C('♠', 2), C('♥', 8), C('♣', 9), C('♠', 3), C('♣', 7),
+      ],
+      currentTrick: [
+        { seat: 'S', card: C('♦', 7) },
+        { seat: 'E', card: C('♦', 5) },
+      ],
+      capturedCards: {
+        S: [C('♣', 8), C('♣', 13), C('♣', 12), TRANSFORMER],
+        E: [],
+        N: [],
+        W: [C('♦', 10), C('♦', 6), C('♦', 9), C('♦', 12)],
+      },
+      litCards: [C('♥', 14), C('♦', 11)],
+      revealedLights: [
+        { card: C('♥', 14), seat: 'E', isAuto: false },
+        { card: C('♦', 11), seat: 'W', isAuto: false },
+      ],
+      redDoubled: true,
+      teamScores: { A: -190, B: -130 },
+      dealNumber: 3,
+      trickNumber: 3,
+      handCounts: { S: 10, E: 10, N: 11, W: 11 },
+      leaderSeat: 'S',
+      firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'NOT_LED', '♦': 'LED', '♣': 'LED' },
+      playedCards: [
+        { seat: 'S', card: C('♦', 10) }, { seat: 'E', card: C('♦', 6) },
+        { seat: 'N', card: C('♦', 9) }, { seat: 'W', card: C('♦', 12) },
+        { seat: 'W', card: C('♣', 8) }, { seat: 'S', card: C('♣', 13) },
+        { seat: 'E', card: C('♣', 12) }, { seat: 'N', card: TRANSFORMER },
+        { seat: 'S', card: C('♦', 7) }, { seat: 'E', card: C('♦', 5) },
+      ],
+    }));
+    expect(cardSuit(decision.card)).not.toBe('♥');
   });
 
   it('sheds the boss heart when partner leads a boss into our void (P-60)', () => {

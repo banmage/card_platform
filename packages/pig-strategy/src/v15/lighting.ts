@@ -268,6 +268,85 @@ function transformerNegativeGoods(hand: readonly CardCode[]): readonly CardCode[
 
 function gradeTransformer(hand: readonly CardCode[], s: HandStructure): Graded {
   const negatives = transformerNegativeGoods(hand);
+  /*
+   * Transfer-only light route (2026-12-10 feedback on deal 1_4_3).
+   *
+   * A hand with no A/K/Q/J anywhere can never be forced to win a trick: every
+   * card is below the table's controls. If it also has a singleton (or void)
+   * side suit, the first trick in that suit creates a permanent void, and the
+   * transformer can be shed onto whichever opponent wins that suit. Lighting
+   * is then a donation route, not a self-capture bet: the ×4 only lands on the
+   * opponent who takes ♣10. Low hearts (♥5~♥8) are not treated as blockers
+   * here because they cannot force us onto the lead and are exactly the kind
+   * of card we can keep feeding to partner/opponents later.
+   *
+   * This must not be confused with the self-drop hard condition: it requires
+   * no pig, no honours and a concrete singleton/void exit. Hands that carry
+   * the pig or any honour still fall through to the original veto.
+   */
+  const noHonours = hand.every((card) => cardRank(card) < 11);
+  const onlyLowHeartNegatives = negatives.every(
+    (card) => cardSuit(card) === '♥' && cardRank(card) <= 8,
+  );
+  const singletonSideSuit = (['♠', '♥', '♦'] as const).some(
+    (suit) => s.suitLengths[suit] <= 1,
+  );
+  if (
+    noHonours &&
+    !negatives.includes(PIG) &&
+    onlyLowHeartNegatives &&
+    singletonSideSuit &&
+    s.clubs >= 2 &&
+    s.clubs <= 4
+  ) {
+    return {
+      grade: 'S',
+      reasons: [
+        '无任何A/K/Q/J顶张，不会被逼赢墩',
+        '单张/缺门旁门可把♣10转给赢墩的敌方，亮变只走转出路线',
+      ],
+    };
+  }
+  const clubTop = s.hasClubA || s.hasClubK || has(hand, encodeClub(12)) || has(hand, encodeClub(11));
+  /*
+   * Low-negative four/five-card club route (2026-12-10 feedback on deal 1_3_2).
+   *
+   * North holds ♠27 ♥458 ♦378Q ♣56 10 Q. The old veto treated ♥5/♥8 as
+   * "negative difficulties" and refused the light, but they are only −10 each:
+   * even a worst-case self-capture is (−20)×4 = −80. With no A/K anywhere,
+   * North cannot be forced to win an early trick; the doubleton spade becomes
+   * a void after two spade rounds; and a four-card club suit headed by ♣Q gives
+   * a real transfer route. Lighting turns an opponent capture into ×4 on their
+   * pile and a partner capture into ×4 on a pile that can already hold the lit
+   * sheep. Waiting for a spotless no-negative hand gives up that amplification.
+   */
+  const noAceOrKing = hand.every((card) => cardRank(card) < 13);
+  const lowHeartNegatives = negatives.every(
+    (card) => cardSuit(card) === '♥' && cardRank(card) <= 10,
+  );
+  const shortSideSuit = (['♠', '♥', '♦'] as const).some(
+    (suit) => s.suitLengths[suit] <= 2,
+  );
+  if (
+    negatives.length > 0 &&
+    !negatives.includes(PIG) &&
+    noAceOrKing &&
+    lowHeartNegatives &&
+    negatives.length <= 3 &&
+    shortSideSuit &&
+    s.clubs >= 4 &&
+    s.clubs <= 5 &&
+    clubTop
+  ) {
+    return {
+      grade: 'S',
+      reasons: [
+        '无A/K顶张，不会被逼赢墩',
+        `仅${negatives.length}张低分红桃，最坏自收×4可控`,
+        '梅花4~5张含变帽，♣10可经短旁门转给赢墩方放大',
+      ],
+    };
+  }
   if (negatives.length > 0) {
     /*
      * The original self-drop rule is explicit: light + self-drop requires no
@@ -285,7 +364,6 @@ function gradeTransformer(hand: readonly CardCode[], s: HandStructure): Graded {
     };
   }
 
-  const clubTop = s.hasClubA || s.hasClubK || has(hand, encodeClub(12)) || has(hand, encodeClub(11));
   const sideControl = hasSideControl(hand, '♣');
   const shortSuit = hasSideShortSuitExcluding(s, '♣');
   const solo = s.scoringCardsExcludingTransformer === 0;
