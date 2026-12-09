@@ -1286,4 +1286,160 @@ describe('V1.5.2 全红探路与破全红（P-13/P-14/P-30）', () => {
     expect([C('♥', 14), C('♥', 13)]).toContain(decision.card);
     expect(decision.reason).toContain('收全红');
   });
+
+  it('cashes the remaining top heart after the probe instead of switching suits', () => {
+    /*
+     * 持♥A/K/J/4/3，先拔♥K、再用♥J 过关后，手里只剩♥A/4/3。此时不能因为
+     * ♥A 是自己亮的货就改走♣/♦：旁门一交出去，低红桃会被对手的大红桃白拿。
+     * 正确是继续兑现♥A，把对手剩余红桃全部逼出，再收低红桃。
+     */
+    const played: readonly TrickPlay[] = [
+      { seat: 'E', card: C('♠', 9) },
+      { seat: 'N', card: C('♠', 10) },
+      { seat: 'W', card: C('♠', 14) },
+      { seat: 'S', card: C('♠', 11) },
+      { seat: 'W', card: C('♥', 13) },
+      { seat: 'S', card: C('♥', 5) },
+      { seat: 'E', card: C('♥', 7) },
+      { seat: 'N', card: C('♥', 12) },
+      { seat: 'W', card: C('♥', 11) },
+      { seat: 'S', card: C('♥', 6) },
+      { seat: 'E', card: C('♥', 10) },
+      { seat: 'N', card: C('♥', 8) },
+    ];
+    const hand = [
+      C('♠', 12), C('♥', 14), C('♥', 4), C('♥', 3), C('♦', 14),
+      C('♦', 12), C('♣', 13), C('♣', 12), C('♣', 10), C('♣', 7),
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'W',
+      hand,
+      legalCards: hand,
+      currentTrick: [],
+      capturedCards: { S: [], E: [], N: [], W: [...played.map((play) => play.card)] },
+      litCards: [C('♥', 14)],
+      revealedLights: [{ card: C('♥', 14), seat: 'W', isAuto: false }],
+      playedCards: played,
+      handCounts: { S: 10, E: 10, N: 10, W: 10 },
+      trickNumber: 4,
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'NOT_LED', '♣': 'NOT_LED' },
+      leaderSeat: 'W',
+    }));
+    expect(decision.card).toBe(C('♥', 14));
+    expect(decision.reason).toContain('先兑现♥A');
+  });
+
+  it('probes with ♥J after cashing a top heart with ♥A/K/J/x/x', () => {
+    /*
+     * 上一墩♥K 已经赢下、对手的♥Q 也已打出：此时手里剩♥A/J/4/3，第三大的
+     * 探路张变成♥J。应先领♥J 过关，而不是领♥3 把领牌权交出去；♥J 过关后
+     * 再拔♥A，剩下的低红桃在对手缺门后自然收齐。
+     */
+    const played: readonly TrickPlay[] = [
+      { seat: 'E', card: C('♠', 9) },
+      { seat: 'N', card: C('♠', 10) },
+      { seat: 'W', card: C('♠', 14) },
+      { seat: 'S', card: C('♠', 11) },
+      { seat: 'W', card: C('♥', 13) },
+      { seat: 'S', card: C('♥', 6) },
+      { seat: 'E', card: C('♥', 7) },
+      { seat: 'N', card: C('♥', 12) },
+    ];
+    const hand = [
+      C('♠', 12), C('♥', 14), C('♥', 11), C('♥', 4), C('♥', 3),
+      C('♦', 14), C('♦', 12), C('♣', 13), C('♣', 12), C('♣', 10),
+      C('♣', 7),
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'W',
+      hand,
+      legalCards: hand,
+      currentTrick: [],
+      capturedCards: { S: [], E: [], N: [], W: [...played.map((play) => play.card)] },
+      litCards: [C('♥', 14)],
+      revealedLights: [{ card: C('♥', 14), seat: 'W', isAuto: false }],
+      playedCards: played,
+      handCounts: { S: 11, E: 11, N: 11, W: 11 },
+      trickNumber: 3,
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'NOT_LED', '♣': 'NOT_LED' },
+      leaderSeat: 'W',
+    }));
+    expect(decision.card).toBe(C('♥', 11));
+    expect(decision.reason).toContain('过关');
+  });
+
+  it('stops probing and follows small once an opponent has already beaten ♥J', () => {
+    /*
+     * 持♥A/K/J/4/3 等对手开红桃，但下家直接打出♥Q：♥J 已经不可能过关，
+     * 再出♥J 只会把探路张一起送掉。此时立即跟最小红桃，保留♥A/♥K 安全脱手。
+     */
+    const hand = [
+      C('♥', 14), C('♥', 13), C('♥', 11), C('♥', 4), C('♥', 3),
+      C('♠', 12), C('♦', 14), C('♦', 12), C('♣', 13), C('♣', 12),
+      C('♣', 7),
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'W',
+      hand,
+      legalCards: [C('♥', 14), C('♥', 13), C('♥', 11), C('♥', 4), C('♥', 3)],
+      currentTrick: [
+        { seat: 'E', card: C('♥', 7) },
+        { seat: 'N', card: C('♥', 12) },
+      ],
+      capturedCards: { S: [], E: [], N: [], W: [] },
+      litCards: [C('♥', 14)],
+      revealedLights: [{ card: C('♥', 14), seat: 'W', isAuto: false }],
+      playedCards: [
+        { seat: 'E', card: C('♥', 7) },
+        { seat: 'N', card: C('♥', 12) },
+      ],
+      handCounts: { S: 12, E: 12, N: 12, W: 11 },
+      trickNumber: 2,
+      firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'LED', '♦': 'NOT_LED', '♣': 'NOT_LED' },
+      leaderSeat: 'E',
+    }));
+    expect(decision.card).toBe(C('♥', 3));
+    expect(decision.reason).toContain('后续跟小');
+  });
+
+  it('follows small after the full-red probe has been broken', () => {
+    /*
+     * 探路♥J 被对手♥Q 盖过之后，手里只剩♥A/4/3，而未现红桃里还有♥10/9 等，
+     * 贪心配对已经走不完，全红计划应当消失；此时跟红桃只走小牌，不再用♥A
+     * 去收一墩负分。
+     */
+    const played: readonly TrickPlay[] = [
+      { seat: 'W', card: C('♥', 13) },
+      { seat: 'S', card: C('♥', 6) },
+      { seat: 'E', card: C('♥', 7) },
+      { seat: 'N', card: C('♥', 10) },
+      { seat: 'W', card: C('♥', 11) },
+      { seat: 'S', card: C('♥', 5) },
+      { seat: 'E', card: C('♥', 8) },
+      { seat: 'N', card: C('♥', 12) },
+    ];
+    const hand = [
+      C('♥', 14), C('♥', 4), C('♥', 3), C('♠', 12), C('♦', 14),
+      C('♦', 12), C('♣', 13), C('♣', 12), C('♣', 7),
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'W',
+      hand,
+      legalCards: [C('♥', 14), C('♥', 4), C('♥', 3)],
+      currentTrick: [{ seat: 'N', card: C('♥', 2) }],
+      capturedCards: {
+        S: [],
+        E: [],
+        N: [C('♥', 11), C('♥', 5), C('♥', 8), C('♥', 12)],
+        W: [C('♥', 13), C('♥', 6), C('♥', 7), C('♥', 10)],
+      },
+      playedCards: played,
+      handCounts: { S: 9, E: 9, N: 9, W: 9 },
+      trickNumber: 4,
+      firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'LED', '♦': 'NOT_LED', '♣': 'NOT_LED' },
+      leaderSeat: 'N',
+    }));
+    expect([C('♥', 4), C('♥', 3)]).toContain(decision.card);
+    expect(decision.reason).not.toContain('争取自己收全红');
+  });
 });

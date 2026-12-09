@@ -1005,6 +1005,26 @@ function buildCandidates(
       ],
     }];
   }
+  const forcedOwnProbe = forcedOwnFullRedProbeCard(context, taskPlan, leading, knownPlayed);
+  if (forcedOwnProbe !== null) {
+    return [{
+      card: forcedOwnProbe.card,
+      score: Number.MAX_SAFE_INTEGER,
+      reasons: [forcedOwnProbe.reason],
+    }];
+  }
+  const forcedOwnSmallFollow = forcedOwnFullRedSmallFollowCard(
+    context,
+    taskPlan,
+    leading,
+  );
+  if (forcedOwnSmallFollow !== null) {
+    return [{
+      card: forcedOwnSmallFollow.card,
+      score: Number.MAX_SAFE_INTEGER,
+      reasons: [forcedOwnSmallFollow.reason],
+    }];
+  }
   const evaluated = context.legalCards.map((card): Candidate => {
     const reasons: string[] = [];
     const baseScore = leading
@@ -1142,6 +1162,118 @@ function forcedBreakFullRedProbeCard(
     .filter((card) => cardSuit(card) === '♥' && cardRank(card) > bestHeartRank)
     .sort((left, right) => cardRank(left) - cardRank(right));
   return beating[0] ?? null;
+}
+
+/**
+ * 全红长套的“过关—兑现”结构。
+ *
+ * 持 ♥A/K/J/x/x（或 ♥A/K/T/x/x）时，第三大的 ♥J/♥10 才是探路张：它若过关，
+ * 就继续拔 ♥A/♥K 收齐；它若被 ♥Q/♥J 盖过，就放弃全红、后续跟小。
+ * 这里只识别结构，不读暗牌。
+ */
+interface OwnFullRedProbeSetup {
+  readonly hearts: readonly CardCode[];
+  readonly probe: CardCode | null;
+  readonly capturedHearts: number;
+}
+
+function ownFullRedProbeSetup(
+  context: PlayDecisionContext,
+  taskPlan: ReturnType<typeof buildTaskPlan>,
+): OwnFullRedProbeSetup | null {
+  if (!taskPlan.tasks.some((task) => task.kind === 'OWN_FULL_RED')) return null;
+  const hearts = context.hand
+    .filter((card) => cardSuit(card) === '♥')
+    .sort((left, right) => cardRank(right) - cardRank(left));
+  if (hearts.length === 0) return null;
+  /*
+   * 探路张是“顶张之下、且手里还有更小红桃兜底”的最高红桃：♥A/K/J/x/x 取 ♥J，
+   * ♥A/K/T/x/x 取 ♥10，♥A/K/Q/x/x 取 ♥Q。兑现过一张顶张后，♥A/J/x/x 仍取 ♥J。
+   */
+  const probeIndex = hearts.findIndex(
+    (card, index) =>
+      index < hearts.length - 1 &&
+      cardRank(card) >= 10 &&
+      cardRank(card) <= 12,
+  );
+  const capturedHearts = (context.capturedCards[context.seat] ?? [])
+    .filter((card) => cardSuit(card) === '♥').length;
+  return {
+    hearts,
+    probe: probeIndex >= 0 ? hearts[probeIndex] : null,
+    capturedHearts,
+  };
+}
+
+/**
+ * 探路已经被盖过时不再浪费中张。
+ *
+ * 例：持 ♥A/K/J/4/3，对手先开红桃后下家直接打出 ♥Q。此时 ♥J 已经不可能过关，
+ * 再出 ♥J 只会把探路张一起送掉；正确是立即跟小，保留 ♥A/♥K 安全脱手，按
+ * “第一张被破坏则后续都跟小”执行。
+ */
+function forcedOwnFullRedSmallFollowCard(
+  context: PlayDecisionContext,
+  taskPlan: ReturnType<typeof buildTaskPlan>,
+  leading: boolean,
+): { readonly card: CardCode; readonly reason: string } | null {
+  if (leading) return null;
+  if (context.currentTrick.length === 0) return null;
+  if (cardSuit(context.currentTrick[0].card) !== '♥') return null;
+  const setup = ownFullRedProbeSetup(context, taskPlan);
+  if (setup === null || setup.probe === null) return null;
+  const bestHeartRank = Math.max(
+    ...context.currentTrick
+      .filter((play) => cardSuit(play.card) === '♥')
+      .map((play) => cardRank(play.card)),
+  );
+  if (bestHeartRank <= cardRank(setup.probe)) return null;
+  const smallHearts = context.legalCards
+    .filter((card) => cardSuit(card) === '♥')
+    .sort((left, right) => cardRank(left) - cardRank(right));
+  const card = smallHearts[0];
+  if (card === undefined) return null;
+  return {
+    card,
+    reason: `任务：争取自己收全红，${cardLabel(setup.probe)}探路已被盖过：后续跟小，保留A/K安全脱手`,
+  };
+}
+
+function forcedOwnFullRedProbeCard(
+  context: PlayDecisionContext,
+  taskPlan: ReturnType<typeof buildTaskPlan>,
+  leading: boolean,
+  knownPlayed: ReadonlySet<CardCode>,
+): { readonly card: CardCode; readonly reason: string } | null {
+  if (!leading) return null;
+  const setup = ownFullRedProbeSetup(context, taskPlan);
+  if (setup === null) return null;
+  const { probe, capturedHearts } = setup;
+  if (capturedHearts > 0) {
+    if (probe !== null) {
+      return {
+        card: probe,
+        reason: `任务：争取自己收全红，用${cardLabel(probe)}过关：对手不盖就继续拔A/K收齐，被盖则后续跟小`,
+      };
+    }
+    /*
+     * 探路已经过关、手里只剩顶张和低红桃时，必须继续拔顶张，不能因为它是
+     * 自己亮的货就改走旁门：旁门一交出去，低红桃就会被对手的大红桃白拿，
+     * 全红当场断掉。
+     */
+    const topCash = setup.hearts.find(
+      (card) =>
+        cardRank(card) >= 13 &&
+        isHighestRemaining(card, context.hand, knownPlayed),
+    );
+    if (topCash !== undefined) {
+      return {
+        card: topCash,
+        reason: `任务：争取自己收全红，先兑现${cardLabel(topCash)}逼出对手剩余红桃，再收低红桃`,
+      };
+    }
+  }
+  return null;
 }
 
 function applyLookahead(
