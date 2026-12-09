@@ -17,6 +17,7 @@ import TurnArrow from './components/TurnArrow.vue';
 import DealDetailsDialog from './components/DealDetailsDialog.vue';
 import DealSummary from './components/DealSummary.vue';
 import PreviousTrickPreview from './components/PreviousTrickPreview.vue';
+import DynamicAnalysisDialog from './components/DynamicAnalysisDialog.vue';
 import StrategyPanel from './components/StrategyPanel.vue';
 import { buildRecommendationDetail } from './recommendation';
 import { buildDealRoundScore, type CompletedMatchExport } from './dealReview';
@@ -42,6 +43,7 @@ const fastFinishRunning = ref(false);
 const showRecommendation = ref(true);
 const detailsVisible = ref(false);
 const previousPreviewOpen = ref(false);
+const dynamicAnalysisVisible = ref(false);
 const matchKey = ref<string | null>(null);
 /** 已打完的盘快照，供复盘“按盘导出”选择；只保存本次浏览器会话。 */
 const completedMatches = ref<CompletedMatchExport[]>([]);
@@ -1022,7 +1024,7 @@ watch(singleLegalCardKey, () => {
               :team-scores="lastCompletedDealTeamScores"
             />
             <div v-if="gameState.phase === 'PLAYING'" class="trick-area">
-              <div class="trick-slot slot-n">
+              <div class="trick-slot slot-n" :style="{ zIndex: playOrderBySeat.N ?? 0 }">
                 <PlayingCard
                   v-if="playedBySeat.N !== undefined"
                   :card="playedBySeat.N"
@@ -1032,7 +1034,7 @@ watch(singleLegalCardKey, () => {
                 />
                 <span v-if="playOrderBySeat.N" class="play-order">{{ playOrderBySeat.N }}</span>
               </div>
-              <div class="trick-slot slot-w">
+              <div class="trick-slot slot-w" :style="{ zIndex: playOrderBySeat.W ?? 0 }">
                 <PlayingCard
                   v-if="playedBySeat.W !== undefined"
                   :card="playedBySeat.W"
@@ -1042,7 +1044,7 @@ watch(singleLegalCardKey, () => {
                 />
                 <span v-if="playOrderBySeat.W" class="play-order">{{ playOrderBySeat.W }}</span>
               </div>
-              <div class="trick-slot slot-e">
+              <div class="trick-slot slot-e" :style="{ zIndex: playOrderBySeat.E ?? 0 }">
                 <PlayingCard
                   v-if="playedBySeat.E !== undefined"
                   :card="playedBySeat.E"
@@ -1052,7 +1054,7 @@ watch(singleLegalCardKey, () => {
                 />
                 <span v-if="playOrderBySeat.E" class="play-order">{{ playOrderBySeat.E }}</span>
               </div>
-              <div class="trick-slot slot-s">
+              <div class="trick-slot slot-s" :style="{ zIndex: playOrderBySeat.S ?? 0 }">
                 <PlayingCard
                   v-if="playedBySeat.S !== undefined"
                   :card="playedBySeat.S"
@@ -1172,6 +1174,14 @@ watch(singleLegalCardKey, () => {
               >
                 下一副
               </button>
+              <button
+                v-if="gameState.phase === 'PLAYING' && gameState.hand.length > 0"
+                class="previous-deal-button dynamic-analysis-button"
+                type="button"
+                @click="dynamicAnalysisVisible = true"
+              >
+                动态分析
+              </button>
               <div
                 class="previous-deal-widget"
                 @mouseenter="previousPreviewOpen = true"
@@ -1250,6 +1260,11 @@ watch(singleLegalCardKey, () => {
       :match-key="matchKey"
       :current-match-number="currentMatchNumber"
       :completed-matches="completedMatches"
+    />
+
+    <DynamicAnalysisDialog
+      v-model="dynamicAnalysisVisible"
+      :state="gameState"
     />
   </main>
 </template>

@@ -261,21 +261,6 @@ function cardTitle(card: CardCode): string {
         <span>{{ recommendation.sourceLabel }} · AI 推荐</span>
       </div>
       <p class="recommendation-tip-headline">{{ recommendation.headline }}</p>
-      <div v-if="recommendation.rules.length > 0" class="recommendation-tip-section">
-        <h6>命中的策略</h6>
-        <ul>
-          <li v-for="rule in recommendation.rules" :key="rule">{{ rule }}</li>
-        </ul>
-      </div>
-      <div class="recommendation-tip-section">
-        <h6>当前视角动态</h6>
-        <dl>
-          <div v-for="line in recommendation.context" :key="line.label">
-            <dt>{{ line.label }}</dt>
-            <dd>{{ line.value }}</dd>
-          </div>
-        </dl>
-      </div>
     </div>
   </Teleport>
 </template>

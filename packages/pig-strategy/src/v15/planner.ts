@@ -227,6 +227,16 @@ export const TASK_SCORE = {
   DUMP_NEGATIVE_ENEMY: 90,
   DUMP_NEGATIVE_TEAM: -60,
   DUMP_LOW_HEART_LEAD: 35,
+  /**
+   * P-60 短红弃大：同伴用一门我方已缺的必得张领出，本墩是明确的“邀垫”。
+   * 手里的大红桃（♥A/K）若留着，迟早要在红桃墩上被迫打出；那时往往还会把
+   * 对手的红桃甚至变压器一起收进自家堆。现在垫给已经赢墩的同伴，负分只在
+   * 队内转移，却换掉了一张未来会被迫收红的责任牌。这个正分需要同时抵过
+   * AVOID_HEARTS 的“己方收红”扣分（约 50）和 P-24 的“不垫同伴负分”偏好
+   * （DUMP_NEGATIVE_TEAM，权重 0.25），所以取 150；仍低于明确的猪/羊/变
+   * 任务，不应把更大的危险张留在手里。
+   */
+  PARTNER_BOSS_SHED_HIGH_HEART: 150,
 
   CONTINUITY_SUIT: 25,
   CONTINUITY_SHORT: 55,
@@ -384,6 +394,53 @@ function buildFacts(
     opponentWins,
     takesPartnerLead,
   };
+}
+
+/**
+ * P-60 短红弃大：partner deliberately led a boss card in a suit we are void in
+ * and is certain to win the trick. That is a public "shed here" invitation, not
+ * an accident. If we still hold the boss heart and neither side is collecting
+ * hearts, keeping it only postpones the loss: the next heart trick can force us
+ * to play it and drag extra hearts (or the transformer) into our own pile.
+ * Dumping it to partner moves the same negative value inside our team while we
+ * keep the low hearts as safe exits.
+ *
+ * The trick must be otherwise clean: adding a high heart to a partner trick
+ * that already holds the sheep, pig or transformer would change a positive or
+ * already-negative pile instead of a neutral discard.
+ */
+function partnerBossShedsHighHeart(
+  context: PlayDecisionContext,
+  plan: TaskPlan,
+  card: CardCode,
+  facts: CandidateFacts,
+  knownPlayed: ReadonlySet<CardCode>,
+): boolean {
+  if (facts.leading || facts.followingSuit) return false;
+  if (!facts.partnerWins || facts.ourTeamWinProbability < 0.9) return false;
+  const lead = context.currentTrick[0];
+  if (lead === undefined || lead.seat !== plan.partner) return false;
+  if (cardSuit(lead.card) === '♥') return false;
+  /* Partner's lead is a guaranteed boss, so the invitation can be repeated. */
+  if (!isHighestRemaining(lead.card, context.hand, knownPlayed)) return false;
+  if (cardSuit(card) !== '♥' || cardRank(card) < 13) return false;
+  if (!isHighestRemaining(card, context.hand, knownPlayed)) return false;
+  if (context.currentTrick.some((play) =>
+    cardSuit(play.card) === '♥' ||
+    play.card === PIG ||
+    play.card === SHEEP ||
+    play.card === TRANSFORMER
+  )) {
+    return false;
+  }
+  return !plan.tasks.some((task) =>
+    task.kind === 'OWN_FULL_RED' ||
+    task.kind === 'OWN_SLAM' ||
+    task.kind === 'HELP_PARTNER_FULL_RED' ||
+    task.kind === 'HELP_PARTNER_SLAM' ||
+    task.kind === 'BREAK_OPP_FULL_RED' ||
+    task.kind === 'BREAK_OPP_SLAM'
+  );
 }
 
 function ownNegativeGoods(context: PlayDecisionContext, plan: TaskPlan): readonly CardCode[] {
@@ -562,6 +619,13 @@ function taskBias(
   );
   const breakingHearts = plan.top?.kind === 'BREAK_OPP_FULL_RED' ||
     plan.top?.kind === 'BREAK_OPP_SLAM';
+  const shedHighHeartToPartner = partnerBossShedsHighHeart(
+    context,
+    plan,
+    card,
+    facts,
+    knownPlayed,
+  );
 
   switch (task.kind) {
     case 'BREAK_OPP_FULL_RED': {
@@ -1338,6 +1402,12 @@ function taskBias(
         return { score: 0, reason: null };
       }
       if (facts.firstHeartCover) return { score: 0, reason: null };
+      if (shedHighHeartToPartner) {
+        return {
+          score: TASK_SCORE.PARTNER_BOSS_SHED_HIGH_HEART,
+          reason: `任务：${task.reason}，P-60 短红弃大：同伴领必得张邀垫，先卸${cardLabel(card)}，避免以后被迫收红`,
+        };
+      }
       if (facts.leading) {
         if (cardIsHeart && cardRank(card) >= 11 && !breakingHearts) {
           return {
@@ -1394,6 +1464,8 @@ function taskBias(
     }
 
     case 'DUMP_NEGATIVE': {
+      /* P-60 deliberately overrides the generic "do not dump to partner" bias. */
+      if (shedHighHeartToPartner) return { score: 0, reason: null };
       if (!facts.leading && !facts.followingSuit && facts.winner !== null) {
         if (plan.opponents.includes(facts.winner) && facts.cardRaw < 0) {
           return {

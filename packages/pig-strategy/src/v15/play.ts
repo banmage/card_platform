@@ -18,6 +18,7 @@ import {
 } from '@card-platform/pig-domain';
 import { assertDecisionIsLegal } from '@card-platform/pig-domain';
 import {
+  DYNAMIC_SCORE,
   PLAY_PARAMETER_VERSION,
   PLAY_SCORE,
   POSTURE_WEIGHT,
@@ -43,6 +44,10 @@ import {
   type PolicyChooser,
 } from './lookahead';
 import { evaluateCardWithTaskPlan, partnerShowedDiamondAce } from './planner';
+import {
+  analyzeDynamicPlay,
+  dynamicBiasForCandidate,
+} from './dynamic';
 import { collectSignalLogsV15, type SignalLogEntry } from './signals';
 import { buildTaskPlan, formatTaskPlan } from './tasks';
 
@@ -55,6 +60,8 @@ interface Candidate {
   readonly card: CardCode;
   readonly score: number;
   readonly reasons: readonly string[];
+  /** Number of positive task-planner reasons; dynamic bias yields to them. */
+  readonly taskReasonCount?: number;
 }
 
 /**
@@ -904,13 +911,47 @@ function scoreFollow(
     reasons.push('P-24 缺门垫牌：按收墩方选择垫牌');
   }
 
+  const alreadyLost =
+    existingWinner !== null &&
+    !isTeammate(seat, existingWinner) &&
+    winner === existingWinner;
+  const partnerSheepRoute = partnerTransformerTakesSheepSafely(context, knownPlayed);
+  const liveSheepControl = context.hand.find(
+    (held) => !isScoringCard(held) && isSheepCaptureControl(held, context, knownPlayed),
+  );
+
+  /*
+   * P-34 does not only apply to the last five cards. Once the current trick is
+   * already lost to an opponent and the lit sheep is still unclaimed, spending
+   * the only diamond above it can never help this trick; it only removes the
+   * future capture. The same reasoning that protects the control in the
+   * endgame also applies in the middle game, especially when the sheep lighter
+   * sits right behind us and can lead the sheep next.
+   *
+   * Keep the endgame branch below authoritative when the hand is short: there
+   * P-52/P-53 also price the remaining goods and the partner's sheep route.
+   */
+  if (
+    !isEndgame(context) &&
+    liveSheepControl !== undefined &&
+    alreadyLost &&
+    !partnerSheepRoute &&
+    !isScoringCard(card)
+  ) {
+    if (card === liveSheepControl) {
+      score += PLAY_SCORE.SHEEP_CONTROL_WASTE;
+      reasons.push('P-34 本墩已失，保留可擒亮羊的♦控制张');
+    } else if (
+      followingSuit &&
+      cardSuit(card) === cardSuit(liveSheepControl)
+    ) {
+      score += PLAY_SCORE.SHEEP_CONTROL_KEEP_LOW;
+      reasons.push('P-34 本墩已失，先垫小牌，保留可擒亮羊的♦控制张');
+    }
+  }
+
   if (isEndgame(context)) {
-    const alreadyLost =
-      existingWinner !== null &&
-      !isTeammate(seat, existingWinner) &&
-      winner === existingWinner;
     const keepBig = positiveEndgamePoolValue(context, knownPlayed) !== null;
-    const partnerSheepRoute = partnerTransformerTakesSheepSafely(context, knownPlayed);
     if (!isScoringCard(card) && keepBig && partnerSheepRoute) {
       /*
        * Safe partner-sheep route: both opponents are publicly out of diamonds,
@@ -958,11 +999,60 @@ function dedupeReasons(reasons: readonly string[]): string[] {
 /** Weight of the 2-trick tactical rollout relative to the heuristic score. */
 const LOOKAHEAD_WEIGHT = 70;
 
+/**
+ * Add the Phase-1 dynamic-model tie-break bias. The analysis is computed once
+ * per candidate set; candidate features never choose a card on their own.
+ */
+function applyDynamicBias(
+  context: PlayDecisionContext,
+  candidates: readonly Candidate[],
+  taskPlan: ReturnType<typeof buildTaskPlan>,
+): Candidate[] {
+  /*
+   * Yield to any positive task-planner recommendation and to plans that
+   * deliberately spend controls (full red / slam). Task plans encode the
+   * user-visible hard objectives; the dynamic layer is only a conservative
+   * tie-break for positions without a clear task.
+   */
+  const controlSpendingTask = taskPlan.tasks.some((task) =>
+    task.kind === 'OWN_FULL_RED' ||
+    task.kind === 'HELP_PARTNER_FULL_RED' ||
+    task.kind === 'OWN_SLAM' ||
+    task.kind === 'HELP_PARTNER_SLAM',
+  );
+  if (
+    controlSpendingTask ||
+    candidates.some((candidate) => (candidate.taskReasonCount ?? 0) > 0)
+  ) {
+    return [...candidates];
+  }
+
+  const analysis = analyzeDynamicPlay(context, {
+    includeWorlds: false,
+    sampleCount: 1,
+  });
+  const featuresByCard = new Map(
+    analysis.candidates.map((candidate) => [candidate.card, candidate]),
+  );
+  return candidates.map((candidate) => {
+    const feature = featuresByCard.get(candidate.card);
+    if (feature === undefined) return candidate;
+    const bias = dynamicBiasForCandidate(feature, analysis.features);
+    return {
+      card: candidate.card,
+      score: candidate.score + bias.score * DYNAMIC_SCORE.TIE_BREAK_SCALE,
+      reasons: [...candidate.reasons, ...bias.reasons],
+      taskReasonCount: 0,
+    };
+  });
+}
+
 function buildCandidates(
   context: PlayDecisionContext,
   posture: LightingPosture,
   taskPlan: ReturnType<typeof buildTaskPlan>,
   leading: boolean,
+  withDynamic = true,
 ): Candidate[] {
   const knownPlayed = knownPlayedSet(context.playedCards ?? [], context.capturedCards);
   const preserveBigForSlam = taskPlan.tasks.some(
@@ -1035,6 +1125,8 @@ function buildCandidates(
       card,
       score: baseScore + taskEvaluation.score,
       reasons: [...reasons, ...taskEvaluation.reasons],
+      taskReasonCount:
+        taskEvaluation.score > 0 ? taskEvaluation.reasons.length : 0,
     };
   });
 
@@ -1044,6 +1136,7 @@ function buildCandidates(
    * slam route applies, or when only diamonds are legal.
    */
   let pool = evaluated;
+  if (withDynamic) pool = applyDynamicBias(context, pool, taskPlan);
   if (leading && taskPlan.firstLead) {
     const nonDiamond = pool.filter(
       (candidate) =>
@@ -1071,7 +1164,7 @@ const choosePolicyCard: PolicyChooser = (context) => {
   );
   const taskPlan = buildTaskPlan(context);
   const leading = context.currentTrick.length === 0;
-  const [best] = buildCandidates(context, posture, taskPlan, leading);
+  const [best] = buildCandidates(context, posture, taskPlan, leading, false);
   if (best === undefined) throw new Error('Lookahead policy produced no candidate');
   return best.card;
 };

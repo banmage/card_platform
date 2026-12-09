@@ -122,6 +122,13 @@ export const PLAY_SCORE = {
   /** Do not throw away a live diamond control under a trick already lost. */
   SHEEP_CONTROL_WASTE: -80,
   /**
+   * The mirror reason on the card we should shed instead. A live lit sheep is
+   * worth more than the small card's safe-exit convention: when the trick is
+   * already lost and only one diamond above the sheep remains, dump the low
+   * card and keep the control for the sheep capture.
+   */
+  SHEEP_CONTROL_KEEP_LOW: 60,
+  /**
    * Positive remaining-goods pool: keep controls for a later sheep capture,
    * so the lowest cards are the preferred discards and boss cards are not shed.
    */
@@ -136,3 +143,30 @@ export const PLAY_SCORE = {
 } as const;
 
 export const PLAY_PARAMETER_VERSION = 'V1.5.2-lite';
+
+/**
+ * Phase-1 dynamic-model decision weights.
+ *
+ * These are additive, bounded tie-break weights. They are not rules and cannot
+ * override forced rules or task scores with a large margin. Keeping them here
+ * makes the dynamic layer auditable and easy to disable.
+ */
+export const DYNAMIC_SCORE = {
+  HARD_SAFE: 12,
+  SOFT_SAFE: 4,
+  HIGH_RISK: -10,
+  CONTROL_LOSS: -14,
+  KEY_CARD_RISK: -16,
+  ROUTE_FLEX: 7,
+  TRAP_DANGER: 8,
+  MIN: -40,
+  MAX: 40,
+  /**
+   * Phase-1 integration is intentionally a tie-break only. The dynamic layer
+   * must never outvote an explicit hard rule or a large task/lookahead score.
+   */
+  TIE_BREAK_SCALE: 0.001,
+} as const;
+
+/** Lighting bias from the hand analyser; grading and posture still dominate. */
+export const DYNAMIC_LIGHTING_WEIGHT = 0.5;

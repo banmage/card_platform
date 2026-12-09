@@ -1006,6 +1006,90 @@ describe('V1.5-lite first-lead and signal protocols', () => {
     expect(decision.reason).not.toContain('把♥K送给敌方');
   });
 
+  it('sheds the boss heart when partner leads a boss into our void (P-60)', () => {
+    /*
+     * 同伴用♠A（已无更大黑桃）领出，我们缺♠，本墩由同伴稳收。手里♥A/6/2
+     * 加两张方片，红桃已不可能收齐，且红桃已被他人收过。旧逻辑按 P-24
+     * “不垫同伴负分”保留♥A，先垫♥2，下一墩红桃领出时反而被迫用♥A 收红。
+     * P-60：同伴的必得张是明确的邀垫，先把♥A 卸给同伴，队内转移 −50，
+     * 留下♥6/♥2 作安全垫，比以后自己吃一轮红桃更安全。
+     */
+    const hand = [C('♥', 14), C('♥', 6), C('♥', 2), C('♦', 12), C('♦', 5)];
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand,
+      legalCards: hand,
+      currentTrick: [
+        { seat: 'S', card: C('♠', 14) },
+        { seat: 'E', card: C('♣', 4) },
+        { seat: 'W', card: C('♣', 3) },
+      ],
+      capturedCards: { S: [C('♥', 13)], E: [], N: [], W: [] },
+      trickNumber: 8,
+      handCounts: { S: 5, E: 5, N: 5, W: 5 },
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'NOT_LED', '♣': 'LED' },
+      leaderSeat: 'S',
+    }));
+    expect(decision.card).toBe(C('♥', 14));
+    expect(decision.reason).toContain('P-60');
+    expect(decision.reason).not.toContain('避免把负分送给同伴');
+  });
+
+  it('applies P-60 in third seat when partner\u2019s lead is publicly boss', () => {
+    /*
+     * 同一规则在第三家也成立：同伴领♠10，全部更大的黑桃（J/Q/K/A）已公开
+     * 打出，西家即使还有黑桃也反超不了；同伴收墩概率为 1。北家缺♠，此时
+     * ♥A 不再是“等以后卖”的控制张，而是下一轮红桃会被迫打出的责任张。
+     */
+    const hand = [C('♥', 14), C('♥', 6), C('♥', 2), C('♦', 12), C('♦', 5), C('♦', 4)];
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand,
+      legalCards: hand,
+      currentTrick: [
+        { seat: 'S', card: C('♠', 10) },
+        { seat: 'E', card: C('♣', 14) },
+      ],
+      capturedCards: {
+        S: [C('♠', 11), C('♠', 12), C('♠', 13), C('♠', 14), C('♥', 13)],
+        E: [],
+        N: [],
+        W: [],
+      },
+      trickNumber: 8,
+      handCounts: { S: 5, E: 5, N: 6, W: 6 },
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'NOT_LED', '♣': 'LED' },
+      leaderSeat: 'S',
+    }));
+    expect(decision.card).toBe(C('♥', 14));
+    expect(decision.reason).toContain('P-60');
+  });
+
+  it('does not apply P-60 when an opponent owns the trick', () => {
+    /*
+     * 同一手牌，但领出者换成东家、本墩由敌方收。P-60 只适用于“同伴领出
+     * 必得张并邀我垫牌”的场景；敌方赢墩时是否垫♥A 仍由 P-24/P-55 的
+     * 卖负分与保护判断决定，不能套用同伴邀垫的正分。
+     */
+    const hand = [C('♥', 14), C('♥', 6), C('♥', 2), C('♦', 12), C('♦', 5)];
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand,
+      legalCards: hand,
+      currentTrick: [
+        { seat: 'E', card: C('♠', 14) },
+        { seat: 'W', card: C('♣', 4) },
+        { seat: 'S', card: C('♣', 3) },
+      ],
+      capturedCards: { S: [C('♥', 13)], E: [], N: [], W: [] },
+      trickNumber: 8,
+      handCounts: { S: 5, E: 5, N: 5, W: 5 },
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'NOT_LED', '♣': 'LED' },
+      leaderSeat: 'E',
+    }));
+    expect(decision.reason).not.toContain('P-60');
+  });
+
   it('dumps the pig first when it is the last spade in hand', () => {
     /*
      * 无亮牌残局：东家 ♦7 领出，北家缺♦，手里只剩 ♥K/♠Q/♥9。旧逻辑认为

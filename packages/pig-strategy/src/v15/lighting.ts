@@ -20,6 +20,7 @@ import {
   POSTURE_WEIGHT,
 } from './constants';
 import { evaluateLightingPosture, type LightingPosture } from './posture';
+import { analyzeHand, dynamicLightingBias } from './dynamic';
 import type { HandStructure, LightGrade, LightingCandidate } from './types';
 
 const KEY_CARDS = [PIG, SHEEP, TRANSFORMER, HEART_A] as const;
@@ -663,6 +664,15 @@ export function chooseLightingV15(
   assertHand(hand);
   const posture = evaluateLightingPosture(context.teamScores, context.seat, context.dealNumber);
   const structure = structureOf(hand);
+  const dynamicFeatures = analyzeHand({
+    seat: context.seat,
+    hand,
+    legalCards: hand,
+    currentTrick: [],
+    capturedCards: { S: [], E: [], N: [], W: [] },
+    litCards: [],
+    redDoubled: false,
+  });
   const candidates: LightingCandidate[] = [];
   const notes: string[] = [];
 
@@ -677,7 +687,11 @@ export function chooseLightingV15(
       continue;
     }
     const extensionBias = extension?.lightingBias[card] ?? 0;
-    const score = GRADE_SCORE[graded.grade] * POSTURE_WEIGHT[posture.kind] + extensionBias * 0.5;
+    const dynamicBias = dynamicLightingBias(card, dynamicFeatures);
+    const score =
+      GRADE_SCORE[graded.grade] * POSTURE_WEIGHT[posture.kind] +
+      extensionBias * 0.5 +
+      dynamicBias;
     candidates.push({
       card,
       grade: graded.grade,
@@ -689,6 +703,9 @@ export function chooseLightingV15(
         ...(graded.mandatory === true ? ['五张套约定：强制亮牌'] : []),
         `姿态${posture.kind}`,
         ...(extensionBias > 0 ? [`扩展偏好+${extensionBias}`] : []),
+        ...(dynamicBias !== 0
+          ? [`动态结构${dynamicBias > 0 ? '+' : ''}${dynamicBias.toFixed(1)}`]
+          : []),
       ],
     });
   }

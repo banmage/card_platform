@@ -40,6 +40,11 @@ const cardStep = computed(() => {
   if (count <= 9) return 19;
   return 14;
 });
+
+/** 13 张红桃全部进入同一家的收货区时，标记“齐”。 */
+const hasCollectedAllHearts = computed(() =>
+  props.cards.filter((card) => cardSuit(card) === '♥').length === 13,
+);
 </script>
 
 <template>
@@ -58,6 +63,13 @@ const cardStep = computed(() => {
       :auto-lit="autoLitCards.includes(card)"
       :title="cardLabel(card)"
     />
+    <span
+      v-if="hasCollectedAllHearts"
+      class="full-red-badge"
+      role="img"
+      aria-label="收齐红桃"
+      title="收齐红桃"
+    >齐</span>
   </div>
 </template>
 
@@ -90,6 +102,25 @@ const cardStep = computed(() => {
   right: calc(48px - var(--captured-step, 19px) + 3px);
 }
 
+.full-red-badge {
+  display: inline-flex;
+  width: 38px;
+  height: 38px;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  align-self: center;
+  margin-left: 7px;
+  border: 2px solid #d23737;
+  border-radius: 50%;
+  background: rgba(255, 246, 246, 0.94);
+  box-shadow: 0 1px 5px rgba(80, 0, 0, 0.22);
+  color: #d23737;
+  font-size: 23px;
+  font-weight: 800;
+  line-height: 1;
+}
+
 @media (max-width: 760px) {
   .captured-cards {
     min-height: 58px;
@@ -102,6 +133,13 @@ const cardStep = computed(() => {
 
   .captured-cards :deep(.pc + .pc) {
     margin-left: calc(var(--captured-step, 16px) - 42px);
+  }
+
+  .full-red-badge {
+    width: 33px;
+    height: 33px;
+    margin-left: 5px;
+    font-size: 20px;
   }
 }
 </style>

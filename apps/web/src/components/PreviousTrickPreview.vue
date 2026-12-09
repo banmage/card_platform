@@ -43,8 +43,8 @@ const orderBySeat = computed(() => {
   return result;
 });
 
-/** 回放出牌顺序的间隔，与现场出牌节奏保持接近。 */
-const PLAY_GAP_MS = 400;
+/** 回放出牌顺序的间隔；在原有节奏上加快一倍。 */
+const PLAY_GAP_MS = 200;
 
 const visiblePlayCount = ref(0);
 let playTimers: number[] = [];
@@ -99,7 +99,10 @@ onBeforeUnmount(clearPlayTimers);
       </header>
 
       <div class="mini-trick-board">
-        <div class="mini-slot mini-slot-n">
+        <div
+          class="mini-slot mini-slot-n"
+          :style="{ zIndex: orderBySeat.N ?? 0 }"
+        >
           <PlayingCard
             v-if="visibleSeats.has('N') && playedBySeat.N !== undefined"
             class="preview-card-play"
@@ -110,7 +113,10 @@ onBeforeUnmount(clearPlayTimers);
           />
           <span v-if="visibleSeats.has('N') && orderBySeat.N" class="mini-order">{{ orderBySeat.N }}</span>
         </div>
-        <div class="mini-slot mini-slot-w">
+        <div
+          class="mini-slot mini-slot-w"
+          :style="{ zIndex: orderBySeat.W ?? 0 }"
+        >
           <PlayingCard
             v-if="visibleSeats.has('W') && playedBySeat.W !== undefined"
             class="preview-card-play"
@@ -121,7 +127,10 @@ onBeforeUnmount(clearPlayTimers);
           />
           <span v-if="visibleSeats.has('W') && orderBySeat.W" class="mini-order">{{ orderBySeat.W }}</span>
         </div>
-        <div class="mini-slot mini-slot-e">
+        <div
+          class="mini-slot mini-slot-e"
+          :style="{ zIndex: orderBySeat.E ?? 0 }"
+        >
           <PlayingCard
             v-if="visibleSeats.has('E') && playedBySeat.E !== undefined"
             class="preview-card-play"
@@ -132,7 +141,10 @@ onBeforeUnmount(clearPlayTimers);
           />
           <span v-if="visibleSeats.has('E') && orderBySeat.E" class="mini-order">{{ orderBySeat.E }}</span>
         </div>
-        <div class="mini-slot mini-slot-s">
+        <div
+          class="mini-slot mini-slot-s"
+          :style="{ zIndex: orderBySeat.S ?? 0 }"
+        >
           <PlayingCard
             v-if="visibleSeats.has('S') && playedBySeat.S !== undefined"
             class="preview-card-play"
@@ -247,7 +259,7 @@ onBeforeUnmount(clearPlayTimers);
 }
 
 .preview-card-play {
-  animation: preview-card-play 180ms ease-out both;
+  animation: preview-card-play 90ms ease-out both;
 }
 
 @keyframes preview-card-play {
