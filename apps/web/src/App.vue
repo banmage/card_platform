@@ -22,6 +22,7 @@ import StrategyPanel from './components/StrategyPanel.vue';
 import { buildRecommendationDetail } from './recommendation';
 import { buildDealRoundScore, type CompletedMatchExport } from './dealReview';
 import { loadDealCorrections } from './dealAnnotations';
+import { nextMatchNumber } from './matchReview';
 
 const keyCards = [PIG, SHEEP, TRANSFORMER, HEART_A];
 const requestedSeed = new URLSearchParams(window.location.search).get('seed') ?? undefined;
@@ -568,7 +569,7 @@ watch(
     completedMatches.value = [
       ...completedMatches.value,
       {
-        matchNumber: activeMatchNumber.value ?? completedMatches.value.length + 1,
+        matchNumber: activeMatchNumber.value ?? nextMatchNumber(completedMatches.value),
         matchKey: key,
         humanSeats: [...controller.humanSeatList],
         deals: [...state.deals],
@@ -580,6 +581,8 @@ watch(
 
 /** The current match keeps its archived 盘号 after it finishes. */
 const currentMatchNumber = computed(() => activeMatchNumber.value);
+/** 下一盘号：当前盘归档后（或已归档的最后一盘之后）继续递增。 */
+const nextMatch = computed(() => nextMatchNumber(completedMatches.value));
 
 /** Scope human annotations to one match; seeded matches stay recoverable after reload. */
 function createMatchKey(): string {
@@ -591,6 +594,13 @@ function createMatchKey(): string {
 }
 
 async function startMatch(): Promise<void> {
+  const state = gameState.value;
+  if (state && state.phase !== 'MATCH_END') {
+    const confirmed = window.confirm(
+      '当前盘尚未结束，开新盘会放弃本盘进度。确定继续吗？',
+    );
+    if (!confirmed) return;
+  }
   gameError.value = '';
   gameBusy.value = true;
   fastFinishRunning.value = false;
@@ -607,7 +617,7 @@ async function startMatch(): Promise<void> {
     });
     matchController.value = controller;
     matchKey.value = createMatchKey();
-    activeMatchNumber.value = completedMatches.value.length + 1;
+    activeMatchNumber.value = nextMatchNumber(completedMatches.value);
     selectedLighting.value = [];
     prefilledLightingDeal.value = null;
     selectedPlayCard.value = null;
@@ -798,6 +808,8 @@ watch(singleLegalCardKey, () => {
         <h1>拱猪单机版</h1>
       </div>
       <div v-if="gameState" class="header-match-info" aria-live="polite">
+        <strong class="header-match-number">第 {{ currentMatchNumber ?? 1 }} 盘</strong>
+        <span class="header-info-divider" aria-hidden="true">·</span>
         <strong>第 {{ gameState.roundNumber }} / 5 局</strong>
         <span>第 {{ gameState.dealNumber }} / {{ gameState.dealLimit }} 副</span>
         <span class="header-phase">{{ phaseLabel }}</span>
@@ -856,7 +868,8 @@ watch(singleLegalCardKey, () => {
         <button
           class="header-tool-button"
           type="button"
-          :disabled="!lastCompletedDeal"
+          title="按盘查看已完成牌副、纠错标注与导出"
+          :disabled="!lastCompletedDeal && completedMatches.length === 0"
           @click="detailsVisible = true"
         >
           打牌详情
@@ -877,6 +890,13 @@ watch(singleLegalCardKey, () => {
         <p class="welcome-hint">
           点击「新建对局」后自动洗牌发牌，南家手牌会直接摊在牌桌上；出牌时先点击自己的手牌使其弹起，再右键打出，或直接双击出牌；变灰的牌当前不合法。
         </p>
+        <p v-if="completedMatches.length > 0" class="welcome-history">
+          本次会话已完成 {{ completedMatches.length }} 盘。新建对局将开始第 {{ nextMatch }} 盘；
+          <button class="inline-review-link" type="button" @click="detailsVisible = true">
+            按盘查看复盘
+          </button>
+          。
+        </p>
       </div>
       <div class="match-start">
         <label>
@@ -887,7 +907,13 @@ watch(singleLegalCardKey, () => {
           </select>
         </label>
         <button class="primary-button" type="button" :disabled="gameBusy" @click="startMatch">
-          {{ gameBusy ? '准备中…' : '新建对局' }}
+          {{
+            gameBusy
+              ? '准备中…'
+              : completedMatches.length > 0
+                ? `开新盘（第 ${nextMatch} 盘）`
+                : '新建对局'
+          }}
         </button>
       </div>
     </section>
@@ -1212,7 +1238,9 @@ watch(singleLegalCardKey, () => {
 
         <div v-if="gameState.phase === 'MATCH_END'" class="match-result-overlay">
           <div class="match-result-card">
-            <p class="match-result-kicker">MATCH RESULT · 整盘结束</p>
+            <p class="match-result-kicker">
+              MATCH RESULT · 第 {{ currentMatchNumber ?? 1 }} 盘结束
+            </p>
             <h3>{{ gameState.message }}</h3>
             <p>胜局：A 队 {{ gameState.wins.A }} · B 队 {{ gameState.wins.B }}</p>
             <p>最终猪头：A 队 {{ gameState.totalPigHeads.A }} · B 队 {{ gameState.totalPigHeads.B }}</p>
@@ -1231,7 +1259,10 @@ watch(singleLegalCardKey, () => {
             </ol>
             <div class="match-result-actions">
               <button class="primary-button" type="button" :disabled="gameBusy" @click="startMatch">
-                再来一局
+                开新盘（第 {{ nextMatch }} 盘）
+              </button>
+              <button class="ghost-button" type="button" @click="detailsVisible = true">
+                查看本盘复盘
               </button>
               <button class="ghost-button" type="button" @click="returnToStart">
                 返回开始页

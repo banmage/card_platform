@@ -294,6 +294,19 @@ button:disabled {
   font-weight: 800;
 }
 
+.header-match-info .header-match-number {
+  flex: none;
+  padding: 1px 8px;
+  border: 1px solid #cfe0d4;
+  border-radius: 999px;
+  background: #eef6ea;
+}
+
+.header-info-divider {
+  flex: none;
+  color: #a6b3aa;
+}
+
 .header-message {
   overflow: hidden;
   color: var(--muted);
@@ -462,6 +475,34 @@ h2 {
   color: #9fc4ab;
   font-size: 13px;
   line-height: 1.7;
+}
+
+.welcome-copy .welcome-history {
+  max-width: 560px;
+  margin: 10px 0 0;
+  padding: 8px 12px;
+  border: 1px solid rgba(182, 210, 190, 0.32);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.06);
+  color: #cfe3d6;
+  font-size: 13px;
+  line-height: 1.7;
+}
+
+.inline-review-link {
+  border: 0;
+  background: transparent;
+  color: #f0d48a;
+  padding: 0;
+  font: inherit;
+  font-weight: 800;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+
+.inline-review-link:hover {
+  color: #ffe9ac;
 }
 
 /* 正式牌桌：四家手牌、中央出牌区与发牌动画 */

@@ -31,6 +31,7 @@ import {
   type DealCorrection,
   type PlayChoice,
 } from '../dealAnnotations';
+import { resolveMatchReview } from '../matchReview';
 
 const props = defineProps<{
   modelValue: boolean;
@@ -77,25 +78,61 @@ const exportMenuOpen = ref(false);
 const selectedMatchNumber = ref<number | null>(null);
 
 const completedMatches = computed(() => props.completedMatches ?? []);
-const currentMatchNumber = computed(() => props.currentMatchNumber ?? 1);
-const selectedMatch = computed(
-  () =>
-    completedMatches.value.find((match) => match.matchNumber === selectedMatchNumber.value) ??
-    null,
-);
+const currentMatchNumber = computed(() => props.currentMatchNumber ?? null);
 
-/** Default the 盘 selector to the most recently finished match. */
+const review = computed(() =>
+  resolveMatchReview({
+    selectedMatchNumber: selectedMatchNumber.value,
+    currentMatchNumber: currentMatchNumber.value,
+    currentMatchKey: props.matchKey ?? null,
+    currentDeals: props.deals,
+    currentHumanSeats: props.humanSeats ?? [],
+    completedMatches: completedMatches.value,
+  }),
+);
+const reviewDeals = computed(() => review.value.deals);
+const reviewMatchNumber = computed(() => review.value.matchNumber);
+const reviewHumanSeats = computed(() => review.value.humanSeats);
+const reviewArchived = computed(() => review.value.archived);
+
+interface MatchOption {
+  readonly matchNumber: number;
+  readonly archived: boolean;
+}
+
+/** 当前盘 + 本次会话已归档的盘；同一盘号只出现一次。 */
+const matchOptions = computed<MatchOption[]>(() => {
+  const byNumber = new Map<number, MatchOption>();
+  for (const match of completedMatches.value) {
+    byNumber.set(match.matchNumber, {
+      matchNumber: match.matchNumber,
+      archived: match.matchKey !== (props.matchKey ?? null),
+    });
+  }
+  if (currentMatchNumber.value !== null) {
+    const existing = byNumber.get(currentMatchNumber.value);
+    byNumber.set(currentMatchNumber.value, {
+      matchNumber: currentMatchNumber.value,
+      archived: existing?.archived ?? false,
+    });
+  }
+  return [...byNumber.values()].sort(
+    (left, right) => left.matchNumber - right.matchNumber,
+  );
+});
+
+/** 未指定当前盘时（开始页看历史），默认打开最近归档的盘。 */
+function defaultMatchNumber(): number | null {
+  if (currentMatchNumber.value !== null) return currentMatchNumber.value;
+  return completedMatches.value[completedMatches.value.length - 1]?.matchNumber ?? null;
+}
+
+/** Default the 盘 selector to the live match, or the latest archived match. */
 watch(
-  () => [props.modelValue, completedMatches.value.length] as const,
-  ([visible]) => {
+  () => props.modelValue,
+  (visible) => {
     if (!visible) return;
-    if (completedMatches.value.length === 0) {
-      selectedMatchNumber.value = null;
-      return;
-    }
-    if (selectedMatch.value !== null) return;
-    selectedMatchNumber.value =
-      completedMatches.value[completedMatches.value.length - 1]?.matchNumber ?? null;
+    selectedMatchNumber.value = defaultMatchNumber();
   },
   { immediate: true },
 );
@@ -106,19 +143,20 @@ watch(
  * until the record exists.
  */
 const currentDealCompleted = computed(() => {
+  if (reviewArchived.value) return true;
   const roundNumber = props.currentRoundNumber;
   const dealNumber = props.currentDealNumber;
   if (roundNumber === null || roundNumber === undefined) return true;
   if (dealNumber === null || dealNumber === undefined) return true;
-  return props.deals.some(
+  return reviewDeals.value.some(
     (deal) => deal.roundNumber === roundNumber && deal.dealNumber === dealNumber,
   );
 });
 
 const roundOptions = computed(() => {
   const rounds = new Set<number>();
-  for (const deal of props.deals) rounds.add(deal.roundNumber);
-  if (props.currentRoundNumber != null && !currentDealCompleted.value) {
+  for (const deal of reviewDeals.value) rounds.add(deal.roundNumber);
+  if (!reviewArchived.value && props.currentRoundNumber != null && !currentDealCompleted.value) {
     rounds.add(props.currentRoundNumber);
   }
   return [...rounds].sort((left, right) => left - right);
@@ -126,12 +164,13 @@ const roundOptions = computed(() => {
 
 const dealOptions = computed<DealOption[]>(() => {
   if (selectedRoundNumber.value === null) return [];
-  const options: DealOption[] = props.deals
+  const options: DealOption[] = reviewDeals.value
     .filter((deal) => deal.roundNumber === selectedRoundNumber.value)
     .slice()
     .sort((left, right) => left.dealNumber - right.dealNumber)
     .map((deal) => ({ dealNumber: deal.dealNumber, deal }));
   if (
+    !reviewArchived.value &&
     props.currentRoundNumber === selectedRoundNumber.value &&
     props.currentDealNumber != null &&
     !currentDealCompleted.value
@@ -276,7 +315,7 @@ function markedCardLabel(card: CardCode): string {
 
 const roundScore = computed(
   () =>
-    buildDealRoundScore(props.deals, currentDeal.value) ?? {
+    buildDealRoundScore(reviewDeals.value, currentDeal.value) ?? {
       before: { A: 0, B: 0 },
       deal: { A: 0, B: 0 },
       after: { A: 0, B: 0 },
@@ -323,7 +362,7 @@ function downloadExport(data: unknown, fileName: string): void {
 function exportDealData(kind: 'deal' | 'round'): void {
   const roundNumber = selectedRoundNumber.value;
   const dealNumber = selectedDealNumber.value;
-  const matchNumber = currentMatchNumber.value;
+  const matchNumber = reviewMatchNumber.value;
   let scope: DealExportScope;
   if (roundNumber === null) {
     return;
@@ -335,8 +374,8 @@ function exportDealData(kind: 'deal' | 'round'): void {
     return;
   }
 
-  const data = buildDealExportData(props.deals, scope, {
-    humanSeats: props.humanSeats ?? [],
+  const data = buildDealExportData(reviewDeals.value, scope, {
+    humanSeats: reviewHumanSeats.value,
     corrections: corrections.value,
   });
   if (data.deals.length === 0) return;
@@ -347,24 +386,37 @@ function exportDealData(kind: 'deal' | 'round'): void {
   downloadExport(data, fileName);
 }
 
-/** 导出一个已打完的盘：该盘 5 局内全部已完成牌副。 */
+/** 导出当前选中的盘：该盘 5 局内全部已完成牌副。 */
 function exportMatchData(): void {
-  const match = selectedMatch.value;
-  if (!match) return;
   const data = buildDealExportData(
-    match.deals,
-    { kind: 'match', matchNumber: match.matchNumber },
-    { humanSeats: match.humanSeats, corrections: match.corrections },
+    reviewDeals.value,
+    { kind: 'match', matchNumber: reviewMatchNumber.value },
+    { humanSeats: reviewHumanSeats.value, corrections: corrections.value },
   );
   if (data.deals.length === 0) return;
-  downloadExport(data, `gongzhu-match-${match.matchNumber}.json`);
+  downloadExport(data, `gongzhu-match-${reviewMatchNumber.value}.json`);
 }
 
 function reloadCorrections(): void {
-  corrections.value = loadDealCorrections(props.matchKey);
+  const source = review.value;
+  if (source.archived) {
+    corrections.value = [...source.snapshotCorrections];
+    return;
+  }
+  const stored = loadDealCorrections(source.matchKey);
+  corrections.value =
+    stored.length > 0 ? stored : [...source.snapshotCorrections];
+}
+
+function onMatchChange(event: Event): void {
+  const target = event.target;
+  if (!(target instanceof HTMLSelectElement)) return;
+  const matchNumber = Number(target.value);
+  selectedMatchNumber.value = Number.isFinite(matchNumber) ? matchNumber : null;
 }
 
 function openCorrection(playIndex: number | null): void {
+  if (reviewArchived.value) return;
   const deal = currentDeal.value;
   if (!deal || playIndex === null) return;
   const play = playChoices.value.find((choice) => choice.playIndex === playIndex);
@@ -450,7 +502,7 @@ function submitCorrection(): void {
     recommendationReason: correctionRecommendationReason.value.trim(),
   };
   corrections.value = upsertDealCorrection(corrections.value, correction);
-  saveDealCorrections(props.matchKey, corrections.value);
+  saveDealCorrections(review.value.matchKey, corrections.value);
   cancelCorrection();
 }
 
@@ -482,9 +534,15 @@ watch(
 watch(
   () => props.matchKey,
   () => {
-    if (props.modelValue) reloadCorrections();
+    if (props.modelValue && !reviewArchived.value) reloadCorrections();
   },
 );
+
+/** Switching 盘 resets 局/副 to that match's latest completed deal. */
+watch(selectedMatchNumber, () => {
+  reloadCorrections();
+  selectLatestDeal();
+});
 
 watch([selectedRoundNumber, selectedDealNumber], () => {
   if (correctionOpen.value) cancelCorrection();
@@ -493,7 +551,9 @@ watch([selectedRoundNumber, selectedDealNumber], () => {
 watch(
   () => props.deals,
   () => {
-    if (props.modelValue && currentDeal.value === null) selectLatestDeal();
+    if (props.modelValue && !reviewArchived.value && currentDeal.value === null) {
+      selectLatestDeal();
+    }
   },
 );
 
@@ -543,32 +603,13 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
                   导出第 {{ selectedRoundNumber }} 局全部副
                 </button>
                 <div class="export-menu-separator" role="separator"></div>
-                <label class="export-menu-field">
-                  <span>选择已打完的盘</span>
-                  <select
-                    v-model.number="selectedMatchNumber"
-                    aria-label="选择要导出的盘"
-                    :disabled="completedMatches.length === 0"
-                  >
-                    <option v-if="completedMatches.length === 0" :value="null" disabled>
-                      暂无已打完的盘
-                    </option>
-                    <option
-                      v-for="match in completedMatches"
-                      :key="match.matchNumber"
-                      :value="match.matchNumber"
-                    >
-                      第 {{ match.matchNumber }} 盘（{{ match.deals.length }} 副）
-                    </option>
-                  </select>
-                </label>
                 <button
                   type="button"
                   role="menuitem"
-                  :disabled="selectedMatch === null"
+                  :disabled="reviewDeals.length === 0"
                   @click="exportMatchData()"
                 >
-                  导出第 {{ selectedMatchNumber ?? '-' }} 盘（5 局全部牌副）
+                  导出第 {{ reviewMatchNumber }} 盘（全部已完成牌副）
                 </button>
               </div>
             </div>
@@ -583,6 +624,24 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
         <template v-else>
           <div class="replay-toolbar">
             <label class="replay-field">
+              <select aria-label="盘" :value="selectedMatchNumber ?? ''" @change="onMatchChange">
+                <option v-if="matchOptions.length === 0" :value="null" disabled>暂无盘</option>
+                <option
+                  v-for="option in matchOptions"
+                  :key="`match-${option.matchNumber}`"
+                  :value="option.matchNumber"
+                >
+                  第 {{ option.matchNumber }} 盘{{
+                    option.archived
+                      ? '（已结束）'
+                      : option.matchNumber === currentMatchNumber
+                        ? '（当前）'
+                        : ''
+                  }}
+                </option>
+              </select>
+            </label>
+            <label class="replay-field">
               <select aria-label="局" :value="selectedRoundNumber ?? ''" @change="onRoundChange">
                 <option v-for="roundNumber in roundOptions" :key="`round-${roundNumber}`" :value="roundNumber">
                   第 {{ roundNumber }} 局
@@ -596,6 +655,9 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
                 </option>
               </select>
             </label>
+            <span v-if="reviewArchived" class="review-readonly-note">
+              历史盘 · 只读复盘（纠错标注仅当前盘可编辑）
+            </span>
             <div v-if="currentDeal" class="replay-summary">
               <div class="summary-item">
                 <span>亮牌</span>
@@ -671,12 +733,15 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
                           v-if="cell.card !== null && cell.playIndex !== null"
                           type="button"
                           class="play-card-text"
-                          :class="{ red: isRed(cell.card) }"
+                          :class="{ red: isRed(cell.card), readonly: reviewArchived }"
+                          :disabled="reviewArchived"
                           :aria-label="`标记 ${SEAT_NAMES[cell.position]}家 ${cardLabel(cell.card)} 的纠错`"
                           :title="
-                            correctionsByPlay.has(cell.playIndex)
-                              ? `已标记纠错，点击查看或修改：${cardLabel(cell.card)}`
-                              : `点击标记纠错：${cardLabel(cell.card)}`
+                            reviewArchived
+                              ? `历史盘只读：${cardLabel(cell.card)}`
+                              : correctionsByPlay.has(cell.playIndex)
+                                ? `已标记纠错，点击查看或修改：${cardLabel(cell.card)}`
+                                : `点击标记纠错：${cardLabel(cell.card)}`
                           "
                           @click="openCorrection(cell.playIndex)"
                         >{{ cardLabel(cell.card) }}<i
@@ -1070,6 +1135,17 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
 .replay-field select:focus {
   outline: 2px solid #48a770;
   outline-offset: 1px;
+}
+
+.review-readonly-note {
+  padding: 3px 8px;
+  border: 1px solid #e5d6a8;
+  border-radius: 999px;
+  background: #fff8e5;
+  color: #7a5b12;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
 }
 
 .replay-summary {
@@ -1673,6 +1749,15 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
 
 .play-card-text.red {
   color: #c0392b;
+}
+
+.play-card-text.readonly {
+  cursor: default;
+}
+
+.play-card-text.readonly:hover {
+  background: transparent;
+  outline: none;
 }
 
 /* Human correction dialog, layered inside the deal-review dialog. */

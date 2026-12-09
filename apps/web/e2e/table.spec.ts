@@ -90,9 +90,9 @@ test.describe('phase-1 table vertical slice', () => {
     const tip = page.locator('.recommendation-tip');
     await expect(tip).toBeVisible();
     await expect(tip).toContainText('AI 推荐');
-    await expect(tip).toContainText('当前主要矛盾');
-    await expect(tip).toContainText('威胁信息');
-    await expect(tip).toContainText('关键牌判断');
+    await expect(tip.locator('.recommendation-tip-headline')).not.toBeEmpty();
+    // 详细视角已移到「动态分析」弹窗，牌桌气泡只保留卡牌与一句结论。
+    await expect(page.getByRole('button', { name: '动态分析' })).toBeVisible();
   });
 
   test('edits a profile into a new revision and deletes only that revision', async ({ page }) => {
