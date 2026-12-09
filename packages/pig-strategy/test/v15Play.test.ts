@@ -1574,6 +1574,63 @@ describe('V1.5.2 全红探路与破全红（P-13/P-14/P-30）', () => {
     expect(decision.reason).toContain('先兑现♥A');
   });
 
+  it('finishes the full red with the lowest heart that no unseen heart can beat', () => {
+    /*
+     * 2_3_3 第4墩：北家已收10张红桃，手里只剩♥7/♥3，外面只剩♥4。
+     * 先领♥3 会被西家♥4 压过，全红当场断掉；正确是领♥7，西家♥4 跟不出，
+     * 北家收下这一墩，下一墩♥3 自然收齐。旧逻辑给所有“继续红桃”同分，
+     * 帮助同伴卖亮猪的分支又把最低♥3 抬到 480，直接盖过全红。
+     */
+    const played: readonly TrickPlay[] = [
+      { seat: 'N', card: C('♥', 12) }, { seat: 'W', card: C('♥', 11) },
+      { seat: 'S', card: C('♥', 10) }, { seat: 'E', card: C('♥', 5) },
+      { seat: 'N', card: C('♥', 14) }, { seat: 'W', card: C('♥', 6) },
+      { seat: 'S', card: C('♣', 13) }, { seat: 'E', card: C('♥', 9) },
+      { seat: 'N', card: C('♥', 13) }, { seat: 'W', card: C('♥', 8) },
+      { seat: 'S', card: C('♣', 11) }, { seat: 'E', card: C('♥', 2) },
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand: [
+        C('♥', 3), C('♠', 9), C('♣', 3), C('♥', 7), C('♦', 9),
+        C('♠', 13), C('♦', 8), C('♦', 2), C('♦', 13), C('♦', 11),
+      ],
+      legalCards: [
+        C('♥', 3), C('♠', 9), C('♣', 3), C('♥', 7), C('♦', 9),
+        C('♠', 13), C('♦', 8), C('♦', 2), C('♦', 13), C('♦', 11),
+      ],
+      capturedCards: {
+        S: [],
+        E: [],
+        N: [
+          C('♥', 12), C('♥', 11), C('♥', 10), C('♥', 5),
+          C('♥', 14), C('♥', 6), C('♣', 13), C('♥', 9),
+          C('♥', 13), C('♥', 8), C('♣', 11), C('♥', 2),
+        ],
+        W: [],
+      },
+      litCards: [PIG, SHEEP, C('♥', 14), TRANSFORMER],
+      revealedLights: [
+        { card: PIG, seat: 'S', isAuto: false },
+        { card: SHEEP, seat: 'N', isAuto: false },
+        { card: C('♥', 14), seat: 'N', isAuto: false },
+        { card: TRANSFORMER, seat: 'W', isAuto: true },
+      ],
+      redDoubled: true,
+      teamScores: { A: -100, B: 160 },
+      roundNumber: 3,
+      dealNumber: 3,
+      trickNumber: 4,
+      firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'LED', '♦': 'NOT_LED', '♣': 'NOT_LED' },
+      playedCards: played,
+      handCounts: { S: 10, E: 10, N: 10, W: 10 },
+      leaderSeat: 'N',
+    }));
+    expect(decision.card).toBe(C('♥', 7));
+    expect(decision.reason).toContain('剩余未现红桃都压不过');
+    expect(decision.reason).not.toContain('缺门垫猪');
+  });
+
   it('probes with ♥J after cashing a top heart with ♥A/K/J/x/x', () => {
     /*
      * 上一墩♥K 已经赢下、对手的♥Q 也已打出：此时手里剩♥A/J/4/3，第三大的

@@ -69,6 +69,12 @@ export const TASK_SCORE = {
    * 让对手用♥8/♥J 白拿一墩，直接断掉全红。
    */
   OWN_CASH_HEART: 200,
+  /**
+   * 全红收尾只剩小牌时，领出一张“剩余未现红桃都压不过”的安全张。多个安全
+   * 张同分时按牌码升序取最小，保留更大的红桃继续控墩；不能把会被对手压过的
+   * 小牌当“连续推进”，否则一墩就把全红送掉。
+   */
+  OWN_SAFE_LEAD_HEART: 190,
   OWN_PARTNER_WIN_HEART: -150,
   OWN_LOSE_HEART: -130,
   OWN_LEAD_HEART: 70,
@@ -715,17 +721,36 @@ function taskBias(
           );
           if (
             cardRank(card) >= 13 &&
-            isHighestRemaining(card, context.hand, knownPlayed) &&
-            !opponentVoidInHearts
+            isHighestRemaining(card, context.hand, knownPlayed)
           ) {
+            if (!opponentVoidInHearts) {
+              return {
+                score: TASK_SCORE.OWN_CASH_HEART,
+                reason: `任务：${task.reason}，先兑现${cardLabel(card)}逼出对手红桃，再收全红`,
+              };
+            }
             return {
-              score: TASK_SCORE.OWN_CASH_HEART,
-              reason: `任务：${task.reason}，先兑现${cardLabel(card)}逼出对手红桃，再收全红`,
+              score: TASK_SCORE.OWN_LEAD_HEART,
+              reason: `任务：${task.reason}，连续领红桃推进`,
+            };
+          }
+          /*
+           * Small-card finish. If only two or three hearts remain, the full red
+           * is decided by whether the led heart can beat every unseen heart
+           * outside our hand. In 2_3_3 trick 4 North held ♥7/♥3 with only ♥4
+           * outside: leading ♥3 lost the trick (and the full red) to ♥4, while
+           * ♥7 could not be beaten. A bare "continue hearts" score gave both
+           * cards the same value, leaving the loss to unrelated sell routes.
+           */
+          if (isHighestRemaining(card, context.hand, knownPlayed)) {
+            return {
+              score: TASK_SCORE.OWN_SAFE_LEAD_HEART,
+              reason: `任务：${task.reason}，领${cardLabel(card)}安全收下本墩，剩余未现红桃都压不过`,
             };
           }
           return {
-            score: TASK_SCORE.OWN_LEAD_HEART,
-            reason: `任务：${task.reason}，连续领红桃推进`,
+            score: TASK_SCORE.OWN_LOSE_HEART,
+            reason: `任务：${task.reason}，领${cardLabel(card)}会被更高的未现红桃压过，会断送全红`,
           };
         }
         return { score: 0, reason: null };
@@ -1008,6 +1033,14 @@ function taskBias(
     }
 
     case 'HELP_PARTNER_SELL': {
+      /*
+       * A full-red / slam route owns every heart. Letting a "lead the partner's
+       * void suit so they can shed their lit pig" bonus override it is fatal:
+       * the low heart loses the trick, an opponent captures the heart, and the
+       * all-red (200/400) is gone for one pig. Finish the hearts first; the pig
+       * can be sold with the remaining tricks.
+       */
+      if (heartCollecting) return { score: 0, reason: null };
       const partnerGoods = [...partnerLitNegative(plan), ...(partnerLitSheep(plan) ? [SHEEP] : [])];
       if (partnerGoods.length === 0) return { score: 0, reason: null };
       const partnerGoodInTrick = facts.candidateTrick.some((play) => partnerGoods.includes(play.card));
