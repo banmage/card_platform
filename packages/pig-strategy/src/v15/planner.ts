@@ -100,6 +100,13 @@ export const TASK_SCORE = {
    * biases when a safe non-heart discard exists.
    */
   PARTNER_FULL_RED_HEART_TO_OPPONENT: -600,
+  /**
+   * Covering the partner's already-winning heart guarantees the trick leaves
+   * the full-red line. The regular HELP_OVERTAKE_HEART penalty is weighted by
+   * task priority, so a higher-priority task can still make the overtake look
+   * attractive; this unconditional penalty keeps the partner's heart safe.
+   */
+  PARTNER_FULL_RED_HEART_OVERTAKE: -420,
 
   SELL_DUMP_OPPONENT: 200,
   SELL_SELF_CAPTURE: -230,
@@ -812,6 +819,45 @@ function taskBias(
         return { score: 0, reason: null };
       }
       if (facts.winner === null) return { score: 0, reason: null };
+      /*
+       * 同伴此刻已经赢着这一墩红桃。公开信息投影仍会给后手敌方一些反超
+       * 概率，但我们跟出的低红桃并不能改变这个概率；把低红桃当作“送给
+       * 其他两家”会逼 AI 用更大的红桃盖过同伴，直接断掉仍在进行的全红。
+       * 只有真正大过同伴当前赢牌的红桃才算“盖过”，其余跟牌一律视为让
+       * 同伴继续收红，把高红桃留到同伴能用更大牌接走的时候。
+       */
+      const partnerWinningHeart =
+        facts.leadSuit === '♥' &&
+        facts.trickHasHeart &&
+        facts.existingWinner !== null &&
+        facts.existingWinner !== seat &&
+        isTeammate(seat, facts.existingWinner);
+      if (partnerWinningHeart && cardIsHeart) {
+        const partnerWinningRank = Math.max(
+          ...context.currentTrick
+            .filter((play) => cardSuit(play.card) === '♥')
+            .map((play) => cardRank(play.card)),
+        );
+        if (cardRank(card) > partnerWinningRank) {
+          return {
+            score: TASK_SCORE.HELP_OVERTAKE_HEART,
+            reason: `任务：${task.reason}，不能盖过同伴的红桃`,
+          };
+        }
+        const highestHeart = Math.max(
+          ...context.hand
+            .filter((held) => cardSuit(held) === '♥')
+            .map((held) => cardRank(held)),
+        );
+        const feedHigh = cardRank(card) === highestHeart;
+        return {
+          score: TASK_SCORE.HELP_WIN_HEART +
+            (feedHigh ? TASK_SCORE.HELP_FEED_HIGH_HEART : 0),
+          reason: feedHigh
+            ? `任务：${task.reason}，把最高红桃${cardLabel(card)}喂给同伴`
+            : `任务：${task.reason}，让同伴收红`,
+        };
+      }
       if (facts.winner === partner) {
         if (cardIsHeart) {
           const highestHeart = Math.max(
@@ -2245,8 +2291,36 @@ export function evaluateCardWithTaskPlan(
   const partnerCollectingHearts = plan.tasks.some(
     (task) => task.kind === 'HELP_PARTNER_FULL_RED' || task.kind === 'HELP_PARTNER_SLAM',
   );
+  /*
+   * 同伴已经赢着这墩红桃时，低于其赢牌的红桃只是跟牌，不是“把红桃垫给
+   * 敌方”。投影仍可能把赢家判给后手敌方，若照扣 -600，AI 会用更大的
+   * 红桃反超同伴（例如♥K 盖♥10）来逃避罚分，反而亲手断掉全红。
+   */
+  const partnerWinningHeart =
+    partnerCollectingHearts &&
+    facts.leadSuit === '♥' &&
+    facts.trickHasHeart &&
+    facts.existingWinner !== null &&
+    facts.existingWinner !== context.seat &&
+    isTeammate(context.seat, facts.existingWinner);
+  const partnerWinningHeartRank = partnerWinningHeart
+    ? Math.max(
+      ...context.currentTrick
+        .filter((play) => cardSuit(play.card) === '♥')
+        .map((play) => cardRank(play.card)),
+    )
+    : null;
+  const followsPartnerHeart =
+    partnerWinningHeartRank !== null &&
+    cardSuit(card) === '♥' &&
+    cardRank(card) < partnerWinningHeartRank;
+  const coversPartnerHeart =
+    partnerWinningHeartRank !== null &&
+    cardSuit(card) === '♥' &&
+    cardRank(card) > partnerWinningHeartRank;
   if (
     partnerCollectingHearts &&
+    !followsPartnerHeart &&
     !facts.leading &&
     cardSuit(card) === '♥' &&
     facts.winner !== null &&
@@ -2254,6 +2328,18 @@ export function evaluateCardWithTaskPlan(
   ) {
     score += TASK_SCORE.PARTNER_FULL_RED_HEART_TO_OPPONENT;
     reasons.push('任务：同伴正在收全红，不能把红桃垫给敌方');
+  }
+  /*
+   * 同伴全红仍在进行时，无论投影把赢家判给谁，都不许用更大的红桃盖过
+   * 同伴已经赢着的牌。否则高优先任务可能让反超看起来比跟低牌更划算，
+   * 一手♥K 盖♥10 就足以毁掉整条全红。
+   */
+  if (
+    plan.tasks.some((task) => task.kind === 'HELP_PARTNER_FULL_RED') &&
+    coversPartnerHeart
+  ) {
+    score += TASK_SCORE.PARTNER_FULL_RED_HEART_OVERTAKE;
+    reasons.push('任务：同伴正在收全红，不能盖过同伴的红桃');
   }
 
   const opening = openingBias(context, plan, card);

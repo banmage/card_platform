@@ -853,6 +853,56 @@ describe('V1.5 task planner', () => {
     expect([C('♥', 4), C('♥', 3)]).toContain(choosePlayV15(ctx).card);
   });
 
+  it('does not cover a partner winning heart while their full red is live', () => {
+    /*
+     * Replays 2_1_5 trick 6: South already collected ♥5/♥Q and led ♥10 for
+     * the second heart round. North holds ♥K/♥6/♥4/♥2 and West still has to
+     * play. The public projection gives West a 60.6% chance to overtake ♥10
+     * with one of the unseen hearts, so the old "heart to the other two
+     * seats" penalty scored a low follow at −720 while covering with ♥K only
+     * cost −220. North therefore cashed ♥K over partner's ♥10 and killed the
+     * live full red. A low heart cannot change West's chance of overtaking;
+     * only a heart that actually outranks partner's current winning card is
+     * an overtake, and it must never look cheaper than following.
+     */
+    const ctx = context({
+      seat: 'N',
+      hand: [
+        C('♥', 13), C('♦', 12), C('♦', 8), C('♥', 6),
+        C('♥', 4), C('♥', 2), C('♠', 2), C('♠', 11),
+      ],
+      legalCards: [C('♥', 13), C('♥', 6), C('♥', 4), C('♥', 2)],
+      currentTrick: [
+        { seat: 'S', card: C('♥', 10) },
+        { seat: 'E', card: C('♥', 3) },
+      ],
+      capturedCards: {
+        S: [C('♠', 6), C('♥', 5), C('♠', 9), C('♥', 12)],
+        E: [C('♠', 5), C('♠', 7), C('♠', 13), C('♠', 12)],
+        N: [C('♣', 5), C('♦', 6), C('♣', 12), C('♣', 11)],
+        W: [
+          C('♣', 6), C('♣', 9), C('♣', 13), C('♣', 4),
+          C('♣', 8), C('♣', 2), C('♣', 3), C('♣', 7),
+        ],
+      },
+      litCards: [C('♦', 11)],
+      revealedLights: [{ card: C('♦', 11), seat: 'W', isAuto: false }],
+      teamScores: { A: -10, B: 230 },
+      handCounts: { S: 7, E: 7, N: 8, W: 8 },
+      trickNumber: 6,
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'LED' },
+    });
+    const plan = buildTaskPlan(ctx);
+    expect(plan.tasks.some((task) => task.kind === 'HELP_PARTNER_FULL_RED')).toBe(true);
+    const lowHeart = evaluateCardWithTaskPlan(ctx, C('♥', 6), plan, false);
+    const king = evaluateCardWithTaskPlan(ctx, C('♥', 13), plan, false);
+    expect(lowHeart.score).toBeGreaterThan(king.score);
+    expect(lowHeart.reasons.join('\n')).not.toContain('不能把红桃送给其他两家');
+    const decision = choosePlayV15(ctx);
+    expect(decision.card).not.toBe(C('♥', 13));
+    expect(decision.card).toBe(C('♥', 6));
+  });
+
   it('forbids a lit-transformer self-drop while pig or negative hearts remain', () => {
     /*
      * The hand from the report (♠Q86 ♥A95 ♣KJ1074 ♦82) lit the transformer
