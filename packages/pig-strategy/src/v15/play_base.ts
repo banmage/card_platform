@@ -201,8 +201,9 @@ function scoreLead(
       score += PLAY_SCORE.JACK_QUEEN + (rank - 11) * PLAY_SCORE.JACK_QUEEN_HIGH_STEP;
       reasons.push('P-16/S-10 次选：J/Q，连张先大');
     } else if ((rank === 2 || rank === 3) && !isEndgame(context)) {
-      score += PLAY_SCORE.LOW_EXIT;
-      reasons.push('P-51 保留2/3脱手张');
+      score +=
+        PLAY_SCORE.LOW_EXIT + (rank - 2) * PLAY_SCORE.LOW_EXIT_HIGH_STEP;
+      reasons.push('P-51 保留2/3脱手张，连张先出较大一张');
     }
     if (suitLength(hand, suit) >= 4 && hand.some(
       (candidate) => cardSuit(candidate) === suit && (cardRank(candidate) === 14 || cardRank(candidate) === 13),
@@ -411,8 +412,9 @@ function scoreFollow(
       score += PLAY_SCORE.MIDDLE_RANK + (rank - 6) * PLAY_SCORE.MIDDLE_RANK_HIGH_STEP;
       reasons.push('P-28/P-51 跟牌中间张：先大后小，保留小牌安全垫');
     } else if (rank === 2 || rank === 3) {
-      score += PLAY_SCORE.LOW_EXIT;
-      reasons.push('P-51 跟牌保留2/3安全垫');
+      score +=
+        PLAY_SCORE.LOW_EXIT + (rank - 2) * PLAY_SCORE.LOW_EXIT_HIGH_STEP;
+      reasons.push('P-51 跟牌保留2/3安全垫，连张先出较大一张');
     } else if (rank === 11 || rank === 12) {
       score += PLAY_SCORE.JACK_QUEEN + (rank - 11) * PLAY_SCORE.JACK_QUEEN_HIGH_STEP;
       reasons.push('P-28/S-10 跟牌J/Q次选，连张先大');

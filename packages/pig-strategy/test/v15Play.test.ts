@@ -1320,6 +1320,42 @@ describe('V1.5-lite first-lead and signal protocols', () => {
     expect(decision.card).toBe(C('♠', 3));
   });
 
+  it('plays ♠3 before ♠2 when keeping the 2 as the last-card signal (1_3_5)', () => {
+    /*
+     * 1_3_5 第10墩：同伴北家♠4 已赢墩，南家持♠A/3/2 只需跟小。♠3 是剩余
+     * 次顶张，动态层会因“损失次顶张控制”给它一点降权，旧逻辑因此更愿意先垫
+     * ♠2；但同门仍有♠A/♠3，先出2会让同伴误读成“黑桃已到最后一张”。P-51
+     * 要求连张先出较大一张，把2留到真正的末张。
+     */
+    const decision = choosePlayV15(context({
+      seat: 'S',
+      hand: [C('♠', 2), C('♦', 14), C('♠', 14), C('♠', 3)],
+      legalCards: [C('♠', 2), C('♠', 14), C('♠', 3)],
+      currentTrick: [
+        { seat: 'N', card: C('♠', 4) },
+        { seat: 'W', card: C('♦', 4) },
+      ],
+      capturedCards: {
+        S: [],
+        E: [],
+        N: [
+          C('♠', 13), C('♠', 12), C('♠', 11), C('♠', 10), C('♠', 9),
+          C('♠', 8), C('♠', 7), C('♠', 6), C('♠', 5),
+        ],
+        W: [],
+      },
+      teamScores: { A: -370, B: 180 },
+      roundNumber: 3,
+      dealNumber: 5,
+      trickNumber: 10,
+      handCounts: { S: 4, E: 4, N: 3, W: 3 },
+      leaderSeat: 'N',
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'LED', '♣': 'LED' },
+    }));
+    expect(decision.card).toBe(C('♠', 3));
+    expect(decision.reason).toContain('连张先出较大一张');
+  });
+
   it('keeps a non-last 2 when it is the only losing play', () => {
     const currentTrick: readonly TrickPlay[] = [
       { seat: 'S', card: C('♠', 13) },

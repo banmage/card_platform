@@ -55,6 +55,13 @@ export const PLAY_SCORE = {
   JACK_QUEEN: 20,
   JACK_QUEEN_HIGH_STEP: 2,
   LOW_EXIT: -20,
+  /**
+   * Consecutive low cards (2/3) lead with the higher one first, keeping the 2
+   * as the true last-card signal and safe exit. Without this step both ranks
+   * receive the same LOW_EXIT and the lower-card tie-break leaks a misleading
+   * 2 while the suit still has several cards.
+   */
+  LOW_EXIT_HIGH_STEP: 2,
   LONG_SUIT_ENTRY: 15,
   LEAD_LIT_PENALTY: -120,
   /** Sheep is unlit/unknown: do not voluntarily open diamonds. */
