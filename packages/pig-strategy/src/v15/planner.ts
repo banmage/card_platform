@@ -1343,10 +1343,17 @@ function taskBias(
        * a later heart trick can force ♥A to win exactly when partner sheds the
        * lit ♠Q onto it. Do not apply while either side is collecting all red,
        * or when the trick itself contains a key card we would capture.
+       *
+       * Only the partner's lit pig creates this endplay. Any lit pig is not
+       * enough: if an opponent lit ♠Q, cashing ♥A here just wins a doubled
+       * heart trick and hands us a large negative pile while a teammate is
+       * already winning with a lower heart. In 1_1_1 trick 2 North held
+       * ♥A/8/7/5 and South was winning with ♥6; the opponent (East) had lit
+       * the pig, yet the old `litCards.includes(PIG)` check cashed ♥A.
        */
       if (
         plan.pigOwner === null &&
-        context.litCards.includes(PIG) &&
+        plan.lightsBySeat[partner].includes(PIG) &&
         !context.hand.includes(PIG) &&
         !heartCollecting &&
         !partnerCollectingHearts &&

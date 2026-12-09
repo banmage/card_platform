@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
+  HEART_A,
   PIG,
+  SHEEP,
+  TRANSFORMER,
   cardRank,
   cardSuit,
   encodeCard,
@@ -130,6 +133,67 @@ const CASH_PREFIX: readonly (readonly [Seat, CardCode])[] = [
   ['N', 41],
   ['W', 50],
 ];
+
+function opponentLitPigHeartContext(): PlayDecisionContext {
+  /*
+   * Exact 1_1_1 trick 2: West led ♥3 after winning trick 1 with ♥K/♥Q/♥J/♥4.
+   * South is temporarily winning with ♥6 and East has played ♥2. North holds
+   * ♥A/8/7/5, so the full-red route is already dead, but the lit pig belongs
+   * to East (opponent), not South (partner). North must duck with ♥5 and let
+   * South keep the trick, not cash the doubled ♥A.
+   */
+  return {
+    seat: 'N',
+    hand: [
+      C('♥', 14), C('♠', 9), C('♠', 8), C('♠', 6), C('♣', 6), C('♣', 3),
+      C('♣', 5), C('♥', 5), C('♦', 14), C('♠', 4), C('♥', 7), C('♥', 8),
+    ],
+    legalCards: [C('♥', 14), C('♥', 5), C('♥', 7), C('♥', 8)],
+    currentTrick: [
+      { seat: 'W', card: C('♥', 3) },
+      { seat: 'S', card: C('♥', 6) },
+      { seat: 'E', card: C('♥', 2) },
+    ],
+    capturedCards: {
+      S: [],
+      E: [],
+      N: [],
+      W: [C('♥', 4), C('♥', 11), C('♥', 13), C('♥', 12)],
+    },
+    litCards: [PIG, HEART_A, TRANSFORMER, SHEEP],
+    redDoubled: true,
+    teamScores: { A: 0, B: 0 },
+    totalPigHeads: { A: 0, B: 0 },
+    wins: { A: 0, B: 0 },
+    roundNumber: 1,
+    dealNumber: 1,
+    trickNumber: 2,
+    firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'LED', '♦': 'NOT_LED', '♣': 'NOT_LED' },
+    playedCards: [
+      { seat: 'E', card: C('♥', 4) },
+      { seat: 'N', card: C('♥', 11) },
+      { seat: 'W', card: C('♥', 13) },
+      { seat: 'S', card: C('♥', 12) },
+      { seat: 'W', card: C('♥', 3) },
+      { seat: 'S', card: C('♥', 6) },
+      { seat: 'E', card: C('♥', 2) },
+    ],
+    handCounts: { S: 12, E: 12, N: 12, W: 12 },
+    leaderSeat: 'W',
+    lightingStatus: [
+      { seat: 'S', submitted: true, count: 1 },
+      { seat: 'E', submitted: true, count: 1 },
+      { seat: 'N', submitted: true, count: 1 },
+      { seat: 'W', submitted: true, count: 1 },
+    ],
+    revealedLights: [
+      { card: TRANSFORMER, seat: 'S', isAuto: false },
+      { card: PIG, seat: 'E', isAuto: false },
+      { card: HEART_A, seat: 'N', isAuto: false },
+      { card: SHEEP, seat: 'W', isAuto: true },
+    ],
+  };
+}
 
 function cashHighHeartContext(): PlayDecisionContext {
   const playedCards: TrickPlay[] = CASH_PREFIX.map(([seat, card]) => ({ seat, card }));
@@ -387,5 +451,19 @@ describe('V1.5 endgame pig avoidance', () => {
     expect(decision.card).toBe(C('♥', 14));
     expect(decision.reason).toContain('兑现♥A');
     expect(decision.reason).toContain('避免末家被逼收猪');
+  });
+
+  it('does not cash the lit ♥A when an opponent owns the unplayed pig', () => {
+    /*
+     * 1_1_1 trick 2: West already took four hearts, so North cannot collect
+     * all red any more. East lit the pig; North does not need to remove ♥A to
+     * dodge a partner pig discard. Cashing ♥A would overtake South's winning
+     * ♥6 and drag a doubled ♥A plus ♥6 into North's own pile.
+     */
+    const ctx = opponentLitPigHeartContext();
+    const decision = choosePlayV15(ctx);
+    expect(decision.card).toBe(C('♥', 5));
+    expect(decision.reason).not.toContain('避免末家被逼收猪');
+    expect(decision.reason).toContain('己方不收红心负分');
   });
 });
