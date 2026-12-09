@@ -31,6 +31,7 @@ import {
   knownPlayedSet,
   knownTrickWinner,
   projectTrickWinner,
+  projectedSeatScore,
   remainingGoodsValue,
   shownVoidIn,
   suitLength,
@@ -118,6 +119,38 @@ function isMiddle(rank: number): boolean {
 
 function isEndgame(context: PlayDecisionContext): boolean {
   return context.hand.length <= 5;
+}
+
+/** Seats still to act in the current trick after the acting seat has played. */
+function pendingSeatsAfterActingSeat(context: PlayDecisionContext): Seat[] {
+  if (context.currentTrick.length === 0) return [];
+  const played = new Set(context.currentTrick.map((play) => play.seat));
+  played.add(context.seat);
+  const lastIndex = SEATS.indexOf(context.seat);
+  const pending: Seat[] = [];
+  for (let offset = 1; offset < SEATS.length; offset += 1) {
+    const seat = SEATS[(lastIndex + offset) % SEATS.length] as Seat;
+    if (!played.has(seat)) pending.push(seat);
+  }
+  return pending;
+}
+
+/**
+ * Any negative scoring card still unseen by the acting seat: an unplayed heart
+ * or the pig. Public voids alone do not create risk if there is nothing left
+ * to dump.
+ */
+function hasUnseenNegativeCard(
+  context: PlayDecisionContext,
+  knownPlayed: ReadonlySet<CardCode>,
+): boolean {
+  const seen = new Set<CardCode>(knownPlayed);
+  for (const card of context.hand) seen.add(card);
+  for (const play of context.currentTrick) seen.add(play.card);
+  for (let rank = 2; rank <= 14; rank += 1) {
+    if (!seen.has(encodeCard('♥', rank))) return true;
+  }
+  return !seen.has(PIG);
 }
 
 /**
@@ -708,6 +741,7 @@ function scoreFollow(
   posture: LightingPosture,
   knownPlayed: ReadonlySet<CardCode>,
   preserveBigForSlam: boolean,
+  taskPlan: ReturnType<typeof buildTaskPlan>,
   reasons: string[],
 ): number {
   const { seat, hand, currentTrick, capturedCards, litCards, redDoubled } = context;
@@ -762,6 +796,98 @@ function scoreFollow(
     opponentWinning &&
     weWin &&
     cardSuit(card) === '♥';
+  const pendingSeats = pendingSeatsAfterActingSeat(context);
+  const pendingOpponents = pendingSeats.filter(
+    (pendingSeat) => !isTeammate(seat, pendingSeat),
+  );
+  const protectingSheepWithWin =
+    holdsSheep && card !== SHEEP && !isScoringCard(card) && immediate >= 0;
+  /*
+   * P-62: an opponent already wins, we overtake, and opponents still behind us
+   * can dump hearts/pig into the trick. The partial trick often looks harmless
+   * (raw = 0), so neither P-23 nor the immediate value sees the incoming
+   * negative points. In the endgame a clean trick is not worth overtaking with
+   * a boss card: the free negative dump is exactly how the boss turns into a
+   * loss. This intentionally gives "do not take a negative trick" priority over
+   * P-34 "shed the boss". Winning a clean trick to protect our own sheep
+   * (P-55) is a deliberate exception.
+   */
+  const endgameNegativeDumpRisk =
+    isEndgame(context) &&
+    !finalPlayer &&
+    opponentWinning &&
+    weWin &&
+    winner !== existingWinner &&
+    raw === 0 &&
+    pendingOpponents.length > 0 &&
+    !protectingSheepWithWin &&
+    hasUnseenNegativeCard(context, knownPlayed);
+
+  /*
+   * P-61: an opponent's lit transformer is still loose and that opponent is
+   * behind us in this trick. If our side wins while our pile is negative, the
+   * ×4 lands on that negative pile. Avoid overtaking such a trick.
+   */
+  const litTransformerLighter =
+    context.revealedLights?.find((light) => light.card === TRANSFORMER)?.seat ??
+    (lit.has(TRANSFORMER) && hand.includes(TRANSFORMER) ? seat : null);
+  const enemyLooseLitTransformer =
+    lit.has(TRANSFORMER) &&
+    litTransformerLighter !== null &&
+    !isTeammate(seat, litTransformerLighter) &&
+    !knownPlayed.has(TRANSFORMER) &&
+    !currentTrick.some((play) => play.card === TRANSFORMER) &&
+    !hand.includes(TRANSFORMER);
+  const winnerPileAfter = projectedSeatScore(
+    [...capturedCards[winner], ...candidateTrick.map((play) => play.card)],
+    lit,
+    redDoubled,
+  );
+  const litTransformerDumpRisk =
+    enemyLooseLitTransformer &&
+    pendingSeats.includes(litTransformerLighter) &&
+    (leadSuit === '♣' || shownVoidIn(context, litTransformerLighter, leadSuit)) &&
+    weWin &&
+    raw >= 0 &&
+    winnerPileAfter < 0;
+
+  /*
+   * P-61 mirror: the partner is about to take a lit transformer (×4). Feeding
+   * a pig or heart into that trick multiplies our own negative points, even
+   * when a sell/avoid task otherwise rewards shedding the card.
+   */
+  const partnerReceivesLitTransformer =
+    winner !== seat &&
+    isTeammate(seat, winner) &&
+    lit.has(TRANSFORMER) &&
+    (capturedCards[winner].includes(TRANSFORMER) ||
+      candidateTrick.some((play) => play.card === TRANSFORMER));
+  const litTransformerPartnerDonation =
+    partnerReceivesLitTransformer &&
+    (card === PIG || cardSuit(card) === '♥');
+
+  /*
+   * P-61: donating our lit transformer to an opponent who is actively
+   * collecting all red. The pile still looks negative while the hearts are
+   * incomplete, so `immediate` rewards the ×4 today; after the full-red flip
+   * the same ×4 multiplies a positive pile. Treat the active plan as the
+   * signal, not the current pile sign.
+   */
+  const recipientCollectingFullRed =
+    taskPlan.opponents.includes(winner) &&
+    (taskPlan.lightsBySeat[winner].includes(HEART_A) ||
+      capturedCards[winner].filter((held) => cardSuit(held) === '♥').length +
+        candidateTrick.filter((play) => cardSuit(play.card) === '♥').length >= 6) &&
+    taskPlan.tasks.some(
+      (task) =>
+        task.kind === 'BREAK_OPP_FULL_RED' &&
+        task.target === winner &&
+        task.status === 'ACTIVE',
+    );
+  const litTransformerFullRedDonation =
+    card === TRANSFORMER &&
+    lit.has(TRANSFORMER) &&
+    recipientCollectingFullRed;
 
   let score = immediate;
   if (finalPlayer) {
@@ -827,6 +953,26 @@ function scoreFollow(
       score += PLAY_SCORE.WIN_POSITIVE_BONUS;
       reasons.push('P-23 对手赢墩且本墩为正分，能赢则争');
     }
+  }
+
+  if (endgameNegativeDumpRisk) {
+    score += PLAY_SCORE.WIN_NEGATIVE_PENALTY;
+    reasons.push('P-62 残局：对手已赢且其后仍有敌方，不反超接下红桃/猪负分');
+  }
+
+  if (litTransformerDumpRisk) {
+    score += PLAY_SCORE.LIT_TRANSFORMER_PENDING_RISK;
+    reasons.push('P-61 敌方亮变未落且可垫入本墩：不抢会接负分的墩');
+  }
+
+  if (litTransformerPartnerDonation) {
+    score += PLAY_SCORE.LIT_TRANSFORMER_PARTNER_DONATION;
+    reasons.push('P-61 同伴将收亮变×4：不把猪/红桃垫进其墩');
+  }
+
+  if (litTransformerFullRedDonation) {
+    score += PLAY_SCORE.LIT_TRANSFORMER_FULL_RED_DONATION;
+    reasons.push('P-61 敌方正在收全红：不把亮变垫进将翻正的正分堆');
   }
 
   // Holding the sheep and letting an opponent win a safe trick is how the
@@ -983,7 +1129,11 @@ function scoreFollow(
         score += PLAY_SCORE.POSITIVE_POOL_KEEP_HIGH;
         reasons.push('P-52 正剩余货值：不轻易垫大牌，留作后续控羊');
       }
-    } else if (!isScoringCard(card) && isHighestRemaining(card, hand, knownPlayed)) {
+    } else if (
+      !isScoringCard(card) &&
+      !endgameNegativeDumpRisk &&
+      isHighestRemaining(card, hand, knownPlayed)
+    ) {
       score += PLAY_SCORE.ENDGAME_SHED;
       reasons.push('P-34 残局：优先脱手场最大非计分张');
     }
@@ -1119,7 +1269,7 @@ function buildCandidates(
     const reasons: string[] = [];
     const baseScore = leading
       ? scoreLead(card, context, posture, knownPlayed, preserveBigForSlam, taskPlan.firstLead, reasons)
-      : scoreFollow(card, context, posture, knownPlayed, preserveBigForSlam, reasons);
+      : scoreFollow(card, context, posture, knownPlayed, preserveBigForSlam, taskPlan, reasons);
     const taskEvaluation = evaluateCardWithTaskPlan(context, card, taskPlan, leading);
     return {
       card,

@@ -140,6 +140,21 @@ export const PLAY_SCORE = {
    */
   PARTNER_SHEEP_DUMP_HIGH: 24,
   PARTNER_SHEEP_KEEP_LOW: -24,
+  /**
+   * 亮变未落且能垫进本墩的敌方还在后面：本墩若由我方收下且吃掉负分，×4 会把
+   * 负分放大。此时不要把“脱手大牌”当成收益，宁可让过。
+   */
+  LIT_TRANSFORMER_PENDING_RISK: -90,
+  /**
+   * 同伴已经/即将收下亮变（×4）：再往这墩垫猪或红桃，等于主动帮对手放大自家
+   * 负分。即使任务计划要求卖货，也不能往 ×4 的同伴堆里送负分。
+   */
+  LIT_TRANSFORMER_PARTNER_DONATION: -150,
+  /**
+   * 敌方正在收全红：当前堆可能仍是负分，但全红成立后会翻正，亮变 ×4 会把
+   * +200/+400 放大成灾难。必须压过“卖出亮变/脱手”的即时收益。
+   */
+  LIT_TRANSFORMER_FULL_RED_DONATION: -640,
 } as const;
 
 export const PLAY_PARAMETER_VERSION = 'V1.5.2-lite';

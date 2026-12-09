@@ -206,6 +206,11 @@ export const TASK_SCORE = {
   TRANSFORMER_ENEMY_NEGATIVE: 190,
   TRANSFORMER_ENEMY_POSITIVE: -170,
   TRANSFORMER_ENEMY_SOLO: -150,
+  /**
+   * 敌方正在收全红时，其当前堆可能仍是负分（红桃尚未收齐），但全红一旦成立
+   * 整堆会翻正，亮变 ×4 会把 +200/+400 放大成灾难。不能只看当前符号。
+   */
+  TRANSFORMER_ENEMY_FULL_RED: -300,
   TRANSFORMER_TEAM_NEGATIVE: -190,
   TRANSFORMER_TEAM_POSITIVE: 150,
   TRANSFORMER_TEAM_SOLO: 130,
@@ -1698,6 +1703,32 @@ function transformerBias(
   const solo = otherScoring === 0;
 
   if (plan.opponents.includes(facts.winner)) {
+    /*
+     * Full-red flips the recipient's pile from negative to positive. A lit
+     * transformer donated while the opponent is still collecting hearts looks
+     * like a ×4 amplification of a negative pile today, but becomes a ×4
+     * amplification of +200/+400 once the thirteenth heart lands. The current
+     * pile sign is therefore not enough evidence; the active plan is.
+     */
+    const winnerCollectingFullRed = plan.tasks.some(
+      (task) =>
+        task.kind === 'BREAK_OPP_FULL_RED' &&
+        task.target === facts.winner &&
+        task.status === 'ACTIVE',
+    ) && (
+      plan.lightsBySeat[facts.winner].includes(HEART_A) ||
+      context.capturedCards[facts.winner].filter(
+        (held) => cardSuit(held) === '♥',
+      ).length + facts.candidateTrick.filter(
+        (play) => cardSuit(play.card) === '♥',
+      ).length >= 6
+    );
+    if (winnerCollectingFullRed) {
+      return {
+        score: TASK_SCORE.TRANSFORMER_ENEMY_FULL_RED,
+        reason: '任务：变压器管理，敌方正在收全红，不能把变压器送进将翻正的正分堆',
+      };
+    }
     if (before < 0) {
       return {
         score: TASK_SCORE.TRANSFORMER_ENEMY_NEGATIVE,
