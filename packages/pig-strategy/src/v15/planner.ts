@@ -1559,7 +1559,28 @@ function transformerBias(
    */
   const litTransformer = lit.has(TRANSFORMER);
   const selfLitTransformer = plan.lightsBySeat[seat].includes(TRANSFORMER);
-  const currentlyWins = facts.leading || knownTrickWinner(facts.candidateTrick) === seat;
+  const knownPlayed = knownPlayedSet(context.playedCards ?? [], context.capturedCards);
+  /*
+   * P-61 领出侧：领亮变时“当前领先”不等于“自己会收下”。只要还有未现的
+   * 更大梅花，亮变就可能被别家（尤其是负分敌方）接手。此时若敌方合计仍是
+   * 负分，领变就是主动把 ×4 送给负分堆，属于正收益，不能套用自落罚分。
+   * 只有在亮变无人能压过时，领出才等价于自收。
+   */
+  const leadDonatesLitTransformer =
+    facts.leading &&
+    card === TRANSFORMER &&
+    selfLitTransformer &&
+    !isHighestRemaining(TRANSFORMER, context.hand, knownPlayed) &&
+    plan.opponents
+      .map((opponent) => projectedSeatScore(
+        context.capturedCards[opponent],
+        lit,
+        context.redDoubled,
+      ))
+      .reduce((total, value) => total + value, 0) < 0;
+  const currentlyWins = facts.leading
+    ? !leadDonatesLitTransformer
+    : knownTrickWinner(facts.candidateTrick) === seat;
   const selfPlaysLitTransformer =
     litTransformer &&
     card === TRANSFORMER &&
@@ -1577,7 +1598,6 @@ function transformerBias(
    * wins before partner can shed the transformer therefore moves the ×4 onto
    * our own hearts and pig.
    */
-  const knownPlayed = knownPlayedSet(context.playedCards ?? [], context.capturedCards);
   const partnerLooseLitTransformer =
     litTransformer &&
     !knownPlayed.has(TRANSFORMER) &&

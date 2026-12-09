@@ -744,6 +744,115 @@ describe('V1.5 task planner', () => {
     expect(decision.reason).toContain('变压器');
   });
 
+  it('leads a lit transformer into a negative opponent pile instead of treating it as a self-drop', () => {
+    /*
+     * Replays 1_3_9 trick 10: South lit ♣10 and has already played one club,
+     * so the original suit is longer than three. The old hard self-drop gate
+     * saw "leading" as "currently winning" and scored ♣10 at −500, even
+     * though West still held ♣K/♣Q and both opponents' piles were negative.
+     * Leading the lit transformer there is a donation: West wins and the ×4
+     * multiplies its negative pile. The guard must only fire when the
+     * transformer cannot be overtaken.
+     */
+    const ctx = context({
+      seat: 'S',
+      hand: [TRANSFORMER, C('♣', 6), C('♣', 4), C('♠', 13)],
+      legalCards: [TRANSFORMER, C('♣', 6), C('♣', 4), C('♠', 13)],
+      litCards: [TRANSFORMER],
+      revealedLights: [{ card: TRANSFORMER, seat: 'S', isAuto: false }],
+      capturedCards: {
+        S: [C('♥', 3), C('♥', 4)],
+        E: [],
+        N: [],
+        W: [C('♥', 12), C('♥', 11), C('♥', 10)],
+      },
+      playedCards: [{ seat: 'S', card: C('♣', 7) }],
+      handCounts: { S: 4, E: 4, N: 4, W: 4 },
+      trickNumber: 10,
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'LED', '♣': 'LED' },
+    });
+    const plan = buildTaskPlan(ctx);
+    const evaluation = evaluateCardWithTaskPlan(ctx, TRANSFORMER, plan, true);
+    expect(evaluation.score).toBeGreaterThan(0);
+    expect(evaluation.reasons.join('\n')).toContain('负分敌方收下');
+    expect(choosePlayV15(ctx).card).toBe(TRANSFORMER);
+  });
+
+  it('keeps a partner full-red task when our own full-red is not credible', () => {
+    /*
+     * Replays 1_3_7 trick 1: West holds ♥K/♥4, cannot sweep the remaining
+     * hearts, and East lit ♥A. `ownFullRed` is still status ACTIVE with
+     * relevant=false, so the old `status !== 'ACTIVE'` gate dropped
+     * HELP_PARTNER_FULL_RED entirely. West then cashed ♥K over East's ♥10.
+     */
+    const ctx = context({
+      seat: 'W',
+      hand: [
+        C('♥', 13), C('♠', 10), C('♠', 7), C('♠', 9), C('♠', 11),
+        C('♠', 14), C('♦', 10), C('♦', 8), C('♦', 14), C('♥', 4),
+        C('♣', 4), C('♣', 6), TRANSFORMER,
+      ],
+      legalCards: [C('♥', 13), C('♥', 4)],
+      currentTrick: [
+        { seat: 'S', card: C('♥', 3) },
+        { seat: 'E', card: C('♥', 10) },
+        { seat: 'N', card: C('♥', 6) },
+      ],
+      litCards: [HEART_A],
+      revealedLights: [{ card: HEART_A, seat: 'E', isAuto: false }],
+      handCounts: { S: 12, E: 12, N: 12, W: 13 },
+      trickNumber: 1,
+    });
+    const plan = buildTaskPlan(ctx);
+    const help = plan.tasks.find((task) => task.kind === 'HELP_PARTNER_FULL_RED');
+    expect(help?.status).toBe('ACTIVE');
+    expect(help?.reason).toContain('促成/配合同伴E收全红');
+    expect(choosePlayV15(ctx).card).toBe(C('♥', 4));
+  });
+
+  it('turns a dead partner full-red into an ordinary negative dump', () => {
+    /*
+     * Replays 1_2_4 trick 6: partner North captured four hearts, but West led
+     * ♥K and North (last) cannot beat it because South holds ♥A. The old
+     * planner kept HELP_PARTNER_FULL_RED alive and scored dumping ♥4 at −700
+     * while overtaking with ♥A scored only −260, so the AI took the trick and
+     * gave the hearts to our own side. Once a heart trick is projected with
+     * zero chance for partner, the full-red task must be impossible and the
+     * low heart is simply a negative dump to the opponent.
+     */
+    const ctx = context({
+      seat: 'S',
+      hand: [
+        C('♥', 4), C('♦', 4), C('♠', 9), C('♦', 14),
+        C('♦', 3), C('♠', 13), C('♥', 3), C('♥', 14),
+      ],
+      legalCards: [C('♥', 4), C('♥', 3), C('♥', 14)],
+      currentTrick: [{ seat: 'W', card: C('♥', 13) }],
+      capturedCards: {
+        S: [
+          C('♣', 6), C('♣', 11), C('♣', 3), C('♣', 9),
+          C('♣', 8), C('♣', 12), C('♣', 14), C('♣', 7),
+        ],
+        E: [],
+        N: [C('♥', 6), C('♥', 5), C('♥', 12), C('♥', 11)],
+        W: [
+          C('♠', 8), C('♠', 14), C('♠', 12), C('♠', 3),
+          C('♣', 4), C('♠', 5), C('♣', 2), C('♣', 5),
+        ],
+      },
+      teamScores: { A: -480, B: -120 },
+      handCounts: { S: 8, E: 8, N: 8, W: 8 },
+      trickNumber: 6,
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'NOT_LED', '♣': 'LED' },
+    });
+    const plan = buildTaskPlan(ctx);
+    expect(plan.tasks.some((task) => task.kind === 'HELP_PARTNER_FULL_RED')).toBe(false);
+    const lowHeart = evaluateCardWithTaskPlan(ctx, C('♥', 4), plan, false);
+    const heartAce = evaluateCardWithTaskPlan(ctx, C('♥', 14), plan, false);
+    expect(lowHeart.score).toBeGreaterThan(heartAce.score);
+    expect([C('♥', 4), C('♥', 3)]).toContain(choosePlayV15(ctx).card);
+  });
+
   it('forbids a lit-transformer self-drop while pig or negative hearts remain', () => {
     /*
      * The hand from the report (♠Q86 ♥A95 ♣KJ1074 ♦82) lit the transformer

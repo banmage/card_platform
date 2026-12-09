@@ -474,6 +474,40 @@ function fullRedFacts(
     };
   }
   /*
+   * A partner full-red dies the moment a heart trick is already decided for
+   * someone else. This is especially important on the current trick: if the
+   * projection gives partner zero chance of winning a heart trick that is in
+   * progress, feeding that trick to an opponent is a normal negative dump, not
+   * a full-red break. Without this gate the planner kept HELP_PARTNER_FULL_RED
+   * alive and penalised the low-heart dump far more than overtaking partner.
+   */
+  const currentTrickHasHeart = context.currentTrick.some(
+    (play) => cardSuit(play.card) === '♥',
+  );
+  const currentTrickProjection = currentTrickHasHeart
+    ? projectTrickWinner(
+      context,
+      context.currentTrick,
+      knownPlayedSet(context.playedCards ?? [], context.capturedCards),
+    )
+    : null;
+  if (
+    target !== seat &&
+    isTeammate(seat, target) &&
+    currentTrickProjection !== null &&
+    (currentTrickProjection.probabilities[target] ?? 0) <= 0
+  ) {
+    return {
+      status: 'IMPOSSIBLE',
+      probability: 0,
+      captured,
+      relevant: true,
+      blockedByOwnHearts: false,
+      blockedByOurHeartA: false,
+      notCredible: false,
+    };
+  }
+  /*
    * An opponent's full red is already impossible while our hand holds ♥A:
    * only we can win a trick with it, and nothing forces us to discard it
    * off-suit. The old logic treated "we hold high hearts" as a break resource
@@ -813,8 +847,16 @@ export function buildTaskPlan(context: PlayDecisionContext): TaskPlan {
     }
   }
 
+  /*
+   * Only a *live* own full-red suppresses helping partner. `status` stays
+   * ACTIVE even when `relevant` is false (e.g. the hand cannot sweep the
+   * remaining hearts, or partner's route is not credible). Using the raw
+   * status here silently dropped HELP_PARTNER_FULL_RED for every such hand,
+   * even though there was no competing own plan.
+   */
+  const ownFullRedActive = ownFullRed.status === 'ACTIVE' && ownFullRed.relevant;
   const partnerFullRed = fullRedFacts(partner, seat, heartsBySeat, lightsBySeat, context);
-  if (partnerFullRed.status === 'ACTIVE' && partnerFullRed.relevant && ownFullRed.status !== 'ACTIVE') {
+  if (partnerFullRed.status === 'ACTIVE' && partnerFullRed.relevant && !ownFullRedActive) {
     push(makeTask(
       'HELP_PARTNER_FULL_RED',
       partner,
@@ -827,7 +869,7 @@ export function buildTaskPlan(context: PlayDecisionContext): TaskPlan {
       `促成/配合同伴${partner}收全红（已收${partnerFullRed.captured}张红桃）`,
       ['♥'],
     ));
-  } else if (partnerFullRed.status === 'SATISFIED' && ownFullRed.status !== 'ACTIVE') {
+  } else if (partnerFullRed.status === 'SATISFIED' && !ownFullRedActive) {
     const slam = slamFacts(partner, context.capturedCards, heartsBySeat, seat, lightsBySeat, context);
     if (slam.status === 'ACTIVE' && slam.relevant) {
       push(makeTask(
@@ -843,7 +885,7 @@ export function buildTaskPlan(context: PlayDecisionContext): TaskPlan {
         ['♠', '♦', '♣'],
       ));
     }
-  } else if (partnerFullRed.notCredible && ownFullRed.status !== 'ACTIVE') {
+  } else if (partnerFullRed.notCredible && !ownFullRedActive) {
     push(makeTask(
       'HELP_PARTNER_FULL_RED',
       partner,
