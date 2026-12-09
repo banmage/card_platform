@@ -617,6 +617,46 @@ describe('V1.5 task planner', () => {
     expect(formatTaskPlan(plan)).toContain('收全红');
   });
 
+  it('does not rank ♥A/K/8/5/4 as a high-probability own full-red', () => {
+    /*
+     * 1_1_3 第1墩：东家亮♥A，持♥A/K/8/5/4。A/K 之外的三张都是 8 以下，
+     * 对手可以把 Q/J/T/9 留到后面抓 8/5/4。旧概率只数 A/K 控制张和亮红，
+     * 给了 25%，把“先试探”变成“立即拔A/K”。这里仍保留全红任务供探路，
+     * 但不能压过卖出亮货等更实在的任务。
+     */
+    const plan = buildTaskPlan(context({
+      seat: 'E',
+      hand: [
+        C('♥', 13), C('♥', 14), C('♥', 4), C('♣', 10), C('♦', 11),
+        C('♠', 10), C('♠', 11), C('♦', 10), C('♦', 6), C('♥', 5),
+        C('♦', 12), C('♥', 8), C('♠', 14),
+      ],
+      legalCards: [
+        C('♥', 13), C('♥', 14), C('♥', 4), C('♣', 10), C('♦', 11),
+        C('♠', 10), C('♠', 11), C('♦', 10), C('♦', 6), C('♥', 5),
+        C('♦', 12), C('♥', 8), C('♠', 14),
+      ],
+      capturedCards: { S: [], E: [], N: [], W: [] },
+      litCards: [C('♥', 14), TRANSFORMER],
+      revealedLights: [
+        { card: C('♥', 14), seat: 'E', isAuto: false },
+        { card: PIG, seat: 'N', isAuto: false },
+      ],
+      redDoubled: true,
+      teamScores: { A: -180, B: -560 },
+      dealNumber: 3,
+      trickNumber: 1,
+      handCounts: { S: 13, E: 13, N: 13, W: 13 },
+      leaderSeat: 'E',
+    }));
+    const ownFullRed = plan.tasks.find(
+      (task) => task.kind === 'OWN_FULL_RED',
+    );
+    expect(ownFullRed).toBeDefined();
+    expect(plan.top?.kind).not.toBe('OWN_FULL_RED');
+    expect(plan.top?.priority ?? 0).toBeGreaterThan(ownFullRed?.priority ?? 0);
+  });
+
   it('drops own full-red once the hand can no longer win the remaining hearts', () => {
     /*
      * 北家已收 ♥A/♥7/♥6/♥4，手里只剩 ♥8/♥2，未现红桃还有
@@ -742,6 +782,67 @@ describe('V1.5 task planner', () => {
     }));
     expect(decision.card).toBe(C('♣', 2));
     expect(decision.reason).toContain('变压器');
+  });
+
+  it('does not snatch a transformer from a negative opponent while a later opponent may win it', () => {
+    /*
+     * 1_1_3 第4墩：南家♣8 领出，东家♣10（变压器）已赢。东家此前收下
+     * ♥K/A/Q/J/10/9/2 和亮猪♠Q，预计 −520；北家若用♣A 抢回，变压器就从
+     * 负分敌方的×2 堆搬回自家零分堆，等于放弃一次巨大的放大。
+     *
+     * 公开投影里西家仍有 75% 可能用更大的梅花接过变压器（西家是零分），
+     * 东家保住变压器的概率只有约 25%。旧逻辑只按“最可能的赢家是零分敌方”
+     * 给出 −150，同时给♣A “己方独拿变压器为正”+130，完全忽略 25% 的负分
+     * 分支。现在用概率加权后的期望值比较，北家应当跟小、让东家继续拿着。
+     */
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand: [
+        C('♣', 14), C('♣', 9), C('♠', 7), C('♠', 4), C('♦', 8),
+        C('♦', 2), C('♣', 3), C('♠', 2), C('♣', 4), C('♣', 2),
+      ],
+      legalCards: [
+        C('♣', 14), C('♣', 9), C('♣', 3), C('♣', 4), C('♣', 2),
+      ],
+      currentTrick: [
+        { seat: 'S', card: C('♣', 8) },
+        { seat: 'E', card: TRANSFORMER },
+      ],
+      capturedCards: {
+        S: [C('♥', 4), C('♠', 3), C('♠', 6), C('♥', 6)],
+        E: [
+          C('♥', 13), C('♥', 10), C('♥', 2), C('♥', 9),
+          C('♥', 14), PIG, C('♥', 12), C('♥', 11),
+        ],
+        N: [],
+        W: [],
+      },
+      litCards: [HEART_A, PIG],
+      revealedLights: [
+        { card: HEART_A, seat: 'E', isAuto: false },
+        { card: PIG, seat: 'N', isAuto: false },
+      ],
+      redDoubled: true,
+      teamScores: { A: -180, B: -560 },
+      dealNumber: 3,
+      trickNumber: 4,
+      handCounts: { S: 9, E: 9, N: 10, W: 10 },
+      leaderSeat: 'S',
+      firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'LED', '♦': 'NOT_LED', '♣': 'NOT_LED' },
+      playedCards: [
+        { seat: 'E', card: C('♥', 13) }, { seat: 'N', card: C('♥', 10) },
+        { seat: 'W', card: C('♥', 2) }, { seat: 'S', card: C('♥', 9) },
+        { seat: 'E', card: C('♥', 14) }, { seat: 'N', card: PIG },
+        { seat: 'W', card: C('♥', 12) }, { seat: 'S', card: C('♥', 11) },
+        { seat: 'E', card: C('♥', 4) }, { seat: 'N', card: C('♠', 3) },
+        { seat: 'W', card: C('♠', 6) }, { seat: 'S', card: C('♥', 6) },
+        { seat: 'S', card: C('♣', 8) }, { seat: 'E', card: TRANSFORMER },
+      ],
+    }));
+    expect(decision.card).not.toBe(C('♣', 14));
+    expect(cardSuit(decision.card)).toBe('♣');
+    expect(decision.card).toBeLessThan(TRANSFORMER);
+    expect(decision.reason).not.toContain('己方独拿变压器为正');
   });
 
   it('leads a lit transformer into a negative opponent pile instead of treating it as a self-drop', () => {

@@ -1429,6 +1429,41 @@ describe('V1.5.2 全红探路与破全红（P-13/P-14/P-30）', () => {
     expect(decision.reason).toContain('探路');
   });
 
+  it('probes ♥A/K/8/5/4 with the third-high heart before cashing the tops', () => {
+    /*
+     * 1_1_3 第1墩：东家亮♥A，持♥A/K/8/5/4。旧逻辑因为“还没收到红桃”就直接
+     * 拔♥K，再拔♥A，最后♥4 被对手白拿；三个顶张换两墩，全红当场断掉。
+     * ♥A/K/8/5/4 不是高概率全红，正确顺序是先用第三大的♥8过关：被盖就
+     * 放弃全红并保留♥A/K 安全脱手，过关再拔A/K。
+     */
+    const hand = [
+      C('♥', 13), C('♥', 14), C('♥', 4), C('♣', 10), C('♦', 11),
+      C('♠', 10), C('♠', 11), C('♦', 10), C('♦', 6), C('♥', 5),
+      C('♦', 12), C('♥', 8), C('♠', 14),
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'E',
+      hand,
+      legalCards: hand,
+      capturedCards: { S: [], E: [], N: [], W: [] },
+      litCards: [C('♥', 14), TRANSFORMER],
+      revealedLights: [
+        { card: C('♥', 14), seat: 'E', isAuto: false },
+        { card: PIG, seat: 'N', isAuto: false },
+      ],
+      redDoubled: true,
+      teamScores: { A: -180, B: -560 },
+      dealNumber: 3,
+      trickNumber: 1,
+      handCounts: { S: 13, E: 13, N: 13, W: 13 },
+      leaderSeat: 'E',
+      firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'NOT_LED' },
+    }));
+    expect(decision.card).toBe(C('♥', 8));
+    expect(decision.reason).toContain('第三大');
+    expect(decision.reason).toContain('被盖就放弃全红');
+  });
+
   it('covers the ♥10 probe with the lowest beating heart even while holding the transformer', () => {
     /*
      * 同一墩的西家持♥Q/♥J/♥4 与♣10（亮变），亮红已让红桃×2。只按分数，

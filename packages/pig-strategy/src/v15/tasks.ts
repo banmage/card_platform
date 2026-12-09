@@ -621,6 +621,24 @@ function fullRedFacts(
   let probability = 0.03 + captured * 0.07 + controls * 0.05 + (litHeartA ? 0.12 : 0);
   if (remaining <= 5) probability += 0.05;
   if (target !== seat) probability *= 0.8;
+  /*
+   * ♥A/K + 三张小牌（如 ♥A/K/8/5/4）不是高概率全红：对手可以把 Q/J/T/9
+   * 留到后面，8/5/4 必然被抓住。旧概率只数 A/K 控制张和亮红，给了 25%，
+   * 把“先试探再决定”变成了“立即拔A/K”。这里只降低概率、不取消任务，
+   * 让第一手仍走第三大探路（`forcedOwnFullRedProbeCard`），但不再压过卖亮货
+   * 等更实在的任务。已收红桃或第三大≥10 的强结构不受影响。
+   */
+  const ownAkLowStructure =
+    target === seat &&
+    captured === 0 &&
+    ownHandHearts.length >= 3 &&
+    [...ownHandHearts]
+      .sort((left, right) => cardRank(right) - cardRank(left))
+      .slice(0, 3)
+      .some((card) => cardRank(card) < 10) &&
+    ownHandHearts.some((card) => cardRank(card) === 14) &&
+    ownHandHearts.some((card) => cardRank(card) === 13);
+  if (ownAkLowStructure) probability = Math.min(probability, 0.08);
   if (notCredible) probability = Math.min(probability, 0.02);
   probability = clamp(probability, 0, 0.9);
 

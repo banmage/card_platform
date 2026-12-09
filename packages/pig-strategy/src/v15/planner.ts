@@ -17,6 +17,7 @@ import {
 } from '@card-platform/pig-domain';
 import {
   cardValue,
+  expectedTransformerTeamValue,
   isHighestRemaining,
   isTeammate,
   knownPlayedSet,
@@ -221,7 +222,6 @@ export const TASK_SCORE = {
   TRANSFORMER_TEAM_NEGATIVE: -190,
   TRANSFORMER_TEAM_POSITIVE: 150,
   TRANSFORMER_TEAM_SOLO: 130,
-  TRANSFORMER_STEAL_FROM_ENEMY_NEGATIVE: -150,
   TRANSFORMER_STEAL_FROM_PARTNER_NEGATIVE: 70,
 
   /** A lit transformer must not be self-captured on a negative/difficult hand. */
@@ -1760,6 +1760,24 @@ function transformerBias(
   }
 
   if (facts.winner === null) return { score: 0, reason: null };
+  const collectingFullRed = (
+    winnerSeat: Seat,
+    trick: readonly TrickPlay[],
+  ): boolean =>
+    plan.opponents.includes(winnerSeat) &&
+    plan.tasks.some(
+      (task) =>
+        task.kind === 'BREAK_OPP_FULL_RED' &&
+        task.target === winnerSeat &&
+        task.status === 'ACTIVE',
+    ) && (
+      plan.lightsBySeat[winnerSeat].includes(HEART_A) ||
+      context.capturedCards[winnerSeat].filter(
+        (held) => cardSuit(held) === '♥',
+      ).length + trick.filter(
+        (play) => cardSuit(play.card) === '♥',
+      ).length >= 6
+    );
   const captured = context.capturedCards[facts.winner];
   const pile = [...captured, ...facts.candidateTrick.map((play) => play.card)];
   const before = projectedSeatScore(captured, lit, context.redDoubled);
@@ -1776,18 +1794,9 @@ function transformerBias(
      * amplification of +200/+400 once the thirteenth heart lands. The current
      * pile sign is therefore not enough evidence; the active plan is.
      */
-    const winnerCollectingFullRed = plan.tasks.some(
-      (task) =>
-        task.kind === 'BREAK_OPP_FULL_RED' &&
-        task.target === facts.winner &&
-        task.status === 'ACTIVE',
-    ) && (
-      plan.lightsBySeat[facts.winner].includes(HEART_A) ||
-      context.capturedCards[facts.winner].filter(
-        (held) => cardSuit(held) === '♥',
-      ).length + facts.candidateTrick.filter(
-        (play) => cardSuit(play.card) === '♥',
-      ).length >= 6
+    const winnerCollectingFullRed = collectingFullRed(
+      facts.winner,
+      facts.candidateTrick,
     );
     if (winnerCollectingFullRed) {
       return {
@@ -1808,12 +1817,71 @@ function transformerBias(
       };
     }
     if (solo) {
+      /*
+       * Do not price a transformer donation only by the single most likely
+       * winner. If the public projection still gives a negative opponent a
+       * meaningful share, the expected transformer value is positive even
+       * though the point estimate says "solo opponent". The base
+       * `expectedTrickTeamValue` already prices that distribution; here we
+       * only remove the old point-estimate solo penalty so the two layers do
+       * not contradict each other.
+       */
+      const expectedTransformer = expectedTransformerTeamValue(
+        context,
+        facts.candidateTrick,
+        seat,
+        knownPlayedSet(context.playedCards ?? [], context.capturedCards),
+      );
+      if (expectedTransformer > 1) {
+        return {
+          score: 0,
+          reason: '任务：变压器管理，按公开概率变压器可能落入负分敌方并被放大，交给基础期望值决策',
+        };
+      }
       return {
         score: TASK_SCORE.TRANSFORMER_ENEMY_SOLO,
         reason: '任务：变压器管理，不能把独拿变压器送给敌方',
       };
     }
     return { score: 0, reason: null };
+  }
+
+  /*
+   * P-61 反向：当前墩的变压器本来会落进负分敌方手里，我们却用更大的梅花
+   * 抢回来。负分敌方拿到 ×4 是巨大的正收益；抢回自家（通常是零分或负分）
+   * 堆只会放弃这次放大，甚至把乘数搬到自己身上。旧逻辑只看“我们赢了这墩”
+   * 且自家堆为 0，就给出“己方独拿变压器为正”的 +130，完全忽略了被抢的
+   * 敌方已有负分。这里不再给抢回加分，让基础 `expectedTrickTeamValue` 用
+   * 公开概率比较“抢回”和“让过”的真实期望差。
+   */
+  if (!facts.leading && before <= 0) {
+    const previousWinner = knownTrickWinner(context.currentTrick);
+    if (previousWinner !== null) {
+      const previousPile = projectedSeatScore(
+        [...context.capturedCards[previousWinner], ...context.currentTrick.map((play) => play.card)],
+        lit,
+        context.redDoubled,
+      );
+      if (
+        plan.opponents.includes(previousWinner) &&
+        previousPile < 0 &&
+        !collectingFullRed(previousWinner, context.currentTrick)
+      ) {
+        /*
+         * Do not add a positive "solo capture" bonus here. The base
+         * `expectedTrickTeamValue` already prices the duck branch (the
+         * opponent keeps the transformer and its negative pile is multiplied)
+         * against the capture branch; a +130 self-capture bonus made the
+         * planner prefer ♣A in 1_1_3 trick 4 despite the huge negative pile
+         * sitting with East. Returning 0 lets the expected values decide,
+         * while still suppressing the old arbitrary solo bonus.
+         */
+        return {
+          score: 0,
+          reason: '任务：变压器管理，负分敌方已经赢着变压器，让基础期望值权衡是否抢回',
+        };
+      }
+    }
   }
 
   if (before < 0) {

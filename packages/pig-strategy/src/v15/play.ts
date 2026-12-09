@@ -1519,6 +1519,14 @@ interface OwnFullRedProbeSetup {
   readonly hearts: readonly CardCode[];
   readonly probe: CardCode | null;
   readonly capturedHearts: number;
+  /**
+   * The first voluntary lead of an ♥A/K/xxx hand uses the third-highest heart
+   * as a cheap probe. If it is covered, abandon the all-red and keep ♥A/K as
+   * safe exits; if it passes, cash the top hearts. Cashing ♥A/♥K first lets
+   * the opponents keep their middle hearts and beats the low cards later, so
+   * the probe must happen before any top heart is cashed.
+   */
+  readonly firstLeadProbe: boolean;
 }
 
 function ownFullRedProbeSetup(
@@ -1530,22 +1538,35 @@ function ownFullRedProbeSetup(
     .filter((card) => cardSuit(card) === '♥')
     .sort((left, right) => cardRank(right) - cardRank(left));
   if (hearts.length === 0) return null;
-  /*
-   * 探路张是“顶张之下、且手里还有更小红桃兜底”的最高红桃：♥A/K/J/x/x 取 ♥J，
-   * ♥A/K/T/x/x 取 ♥10，♥A/K/Q/x/x 取 ♥Q。兑现过一张顶张后，♥A/J/x/x 仍取 ♥J。
-   */
-  const probeIndex = hearts.findIndex(
-    (card, index) =>
-      index < hearts.length - 1 &&
-      cardRank(card) >= 10 &&
-      cardRank(card) <= 12,
-  );
   const capturedHearts = (context.capturedCards[context.seat] ?? [])
     .filter((card) => cardSuit(card) === '♥').length;
+  const topTwoAreAk =
+    hearts.length >= 3 &&
+    cardRank(hearts[0]) === 14 &&
+    cardRank(hearts[1]) === 13;
+  /*
+   * 第一手领出 ♥A/K + 三张以下小牌（如 ♥A/K/8/5/4）不能先拔顶张：对手会把
+   * 中张留到后面，8/5/4 必然被 Q/J/T/9 抓走。先用第三大的 ♥8 过关，被盖就
+   * 立即放弃全红、保留 ♥A/K 安全脱手。这个“第三大”可能低于 10，旧逻辑只找
+   * 10–Q，漏掉了 ♥A/K/8/5/4 这类牌型。
+   *
+   * 兑现过一张顶张后仍按原来的探路张规则：♥A/K/J/x/x 取 ♥J，♥A/K/T/x/x 取
+   * ♥10，以避免赢了探路又继续送中张。
+   */
+  const firstLeadProbe = capturedHearts === 0 && topTwoAreAk;
+  const probeIndex = firstLeadProbe
+    ? 2
+    : hearts.findIndex(
+      (card, index) =>
+        index < hearts.length - 1 &&
+        cardRank(card) >= 10 &&
+        cardRank(card) <= 12,
+    );
   return {
     hearts,
-    probe: probeIndex >= 0 ? hearts[probeIndex] : null,
+    probe: probeIndex >= 0 && probeIndex < hearts.length ? hearts[probeIndex] : null,
     capturedHearts,
+    firstLeadProbe,
   };
 }
 
@@ -1592,7 +1613,13 @@ function forcedOwnFullRedProbeCard(
   if (!leading) return null;
   const setup = ownFullRedProbeSetup(context, taskPlan);
   if (setup === null) return null;
-  const { probe, capturedHearts } = setup;
+  const { probe, capturedHearts, firstLeadProbe } = setup;
+  if (firstLeadProbe && probe !== null) {
+    return {
+      card: probe,
+      reason: `任务：争取自己收全红，先用第三大${cardLabel(probe)}过关：被盖就放弃全红、保留A/K安全脱手，过关再拔A/K收齐`,
+    };
+  }
   if (capturedHearts > 0) {
     if (probe !== null) {
       return {

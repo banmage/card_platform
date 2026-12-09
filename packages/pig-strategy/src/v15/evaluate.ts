@@ -71,6 +71,44 @@ export function cardValue(
   return 0;
 }
 
+/**
+ * Probability-weighted value of the transformer alone in a candidate trick.
+ *
+ * The planner must not price a transformer donation by the single most likely
+ * winner: e.g. a low club may leave the transformer with a solo opponent 75%
+ * of the time and with a heavily negative opponent 25% of the time. The point
+ * estimate sees only the solo branch and penalises the donation, while the
+ * expected outcome is strongly positive. This helper prices only the
+ * transformer's multiplier effect (`withTransformer - withoutTransformer` on
+ * the winner's pile), so callers can compare it with the base expected trick
+ * value without pretending every future card is already known.
+ */
+export function expectedTransformerTeamValue(
+  context: PlayDecisionContext,
+  trick: readonly TrickPlay[],
+  actingSeat: Seat,
+  knownPlayed: ReadonlySet<CardCode>,
+): number {
+  if (!trick.some(({ card }) => card === TRANSFORMER)) return 0;
+  const probabilities = projectTrickWinner(context, trick, knownPlayed).probabilities;
+  const lit = new Set(context.litCards);
+  return SEATS.reduce((total, winner) => {
+    const captured = context.capturedCards[winner];
+    const withTransformer = projectedSeatScore(
+      [...captured, ...trick.map(({ card }) => card)],
+      lit,
+      context.redDoubled,
+    );
+    const withoutTransformer = projectedSeatScore(
+      [...captured, ...trick.filter(({ card }) => card !== TRANSFORMER).map(({ card }) => card)],
+      lit,
+      context.redDoubled,
+    );
+    const delta = withTransformer - withoutTransformer;
+    return total + probabilities[winner] * (isTeammate(actingSeat, winner) ? delta : -delta);
+  }, 0);
+}
+
 export function isHeart(card: CardCode): boolean {
   return cardSuit(card) === '♥';
 }
