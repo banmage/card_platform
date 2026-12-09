@@ -17,7 +17,11 @@ import { choosePlayV15WithTrace } from '@card-platform/pig-strategy';
 import { buildTaskPlan, formatTaskPlan } from '../packages/pig-strategy/src/v15/tasks';
 import { evaluateCardWithTaskPlan } from '../packages/pig-strategy/src/v15/planner';
 
-const path = process.argv[2] ?? 'gongzhu-1_1_3.json';
+const path = process.argv[2];
+if (path === undefined) {
+  console.error('usage: tsx scripts/analyze-deal.ts <deal-export.json>');
+  process.exit(1);
+}
 const json = JSON.parse(readFileSync(path, 'utf8'));
 const debugTrick = process.env.DEBUG_TRICK ? Number(process.env.DEBUG_TRICK) : null;
 

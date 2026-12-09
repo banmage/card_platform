@@ -15,8 +15,8 @@ import { choosePlayV15 } from '../src/v15/play';
 const C = encodeCard;
 
 /*
- * First 43 plays of `gongzhu-round-1-deal-4.json`. West is on turn at trick
- * 11 with ♣7 ♣6 ♣2; partner East lit the sheep, is publicly void in clubs and
+ * Typical endgame. West is on turn at trick 11 with ♣7 ♣6 ♣2; partner East
+ * lit the sheep, is publicly void in clubs and
  * still holds ♦J. South leads ♣K and already owns the trick.
  */
 const PREFIX: readonly (readonly [Seat, CardCode])[] = [
@@ -117,8 +117,8 @@ describe('V1.5 endgame sheep capture', () => {
 });
 
 /*
- * First eight tricks of `gongzhu-round-4-deal-1.json`. North is void in hearts
- * and on turn at trick 9 holding ♣K ♣A ♣5 ♣4 ♣3 while the lit sheep (W) and
+ * Typical endgame. North is void in hearts and on turn at trick 9 holding
+ * ♣K ♣A ♣5 ♣4 ♣3 while the lit sheep (W) and
  * the lit transformer are still live. The remaining goods pool is positive, so
  * endgame discards must keep the boss clubs and shed the small ones.
  */
@@ -311,7 +311,7 @@ describe('V1.5 partner transformer sheep route', () => {
 describe('V1.5 sure-winner heart-discard avoidance', () => {
   it('leads the heart escape instead of cashing a sure club winner', () => {
     /*
-     * `gongzhu-1_2_5.json` trick 9. North already owns four hearts and holds
+     * Endgame trick 9. North already owns four hearts and holds
      * ♣7♣6♣K♣A + ♥10. Every higher club is in hand or played, and only one
      * unseen club remains, so any club lead wins while both void seats dump
      * hearts. The value line is to lead ♥10 and give West the lead instead.
@@ -367,8 +367,8 @@ describe('V1.5 sure-winner heart-discard avoidance', () => {
 });
 
 /*
- * First six tricks of `gongzhu-1_2_4.json`. South (the sheep lighter's
- * teammate) owns ♥A, East leads ♥10 at trick 7, and North is void in hearts
+ * Typical endgame. South (the sheep lighter's teammate) owns ♥A, East leads
+ * ♥10 at trick 7, and North is void in hearts
  * holding the sheep ♦J plus the pig ♠Q. No public information says South holds
  * the only higher heart ♥K, so North must not gamble the sheep onto this trick.
  */

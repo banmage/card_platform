@@ -442,6 +442,8 @@ function scoreLead(
   context: PlayDecisionContext,
   posture: LightingPosture,
   knownPlayed: ReadonlySet<CardCode>,
+  preserveBigForSlam: boolean,
+  firstOwnLead: boolean,
   reasons: string[],
 ): number {
   const { hand, litCards, trickNumber } = context;
@@ -470,10 +472,23 @@ function scoreLead(
   const spadeLeadShowsNoDifficulty =
     !hasPig && (spadePenCount === 0 || (spadePenCount === 1 && spadeCount >= 4));
   const pigUnlanded = !knownPlayed.has(PIG);
+  /** 亮猪归谁：`revealedLights` 里猪的亮牌者，可能缺席（信息不全）。 */
+  const pigLighter = context.revealedLights?.find((light) => light.card === PIG)?.seat ?? null;
+  const opponentLitPig = pigLighter !== null && !isTeammate(context.seat, pigLighter);
   /**
-   * P-04/P-57: an opponent's lit pig invites a spade-pen lead to run the pen.
-   * Only the holder can light a card, so a lit pig outside our hand is not our
-   * own problem and must not be suppressed by the S-01/P-01 guard below.
+   * P-04/P-57（V1.5.2 重写）：敌方亮猪未落时，这头猪早晚要落进我们队 —— 亮猪者只要
+   * 在一墩黑桃里有人能赢，就会把♠Q 垫给赢家；真正可选的只是“由谁收”：
+   *   - 我们自己收：自己这堆通常不带变压器，−200 按 ×1 记；
+   *   - 让带亮变（×4）的同伴收：−200 被放大成 −800。
+   * 所以持♠K/♠A 时应主动用猪圈把亮猪接过来，而且**第一次有机会就接**（第一手上手
+   * 就领，别先出小♠把时机拖后）。拖到后面，亮猪者一旦把♠Q 垫给带亮变（×4）的
+   * 同伴，−200 就会变成 −800；自己早接只按 ×1 计。
+   * 亮猪者只剩♠Q 时改领小♠逼其自收窝猪 −400（更便宜）；满贯路线保留 K/A。
+   */
+  const enemyLitPigLive = pigUnlanded && opponentLitPig && !preserveBigForSlam;
+  /**
+   * P-04/P-57: an opponent's lit pig also lifts the S-01/P-01 “don't open spades”
+   * guard below: opening a *low* spade here is the chase itself.
    */
   const runningOpponentPigPen = lit.has(PIG) && !hasPig;
   let score = 0;
@@ -513,6 +528,20 @@ function scoreLead(
     }
   }
 
+  if (enemyLitPigLive && suit === '♠') {
+    if (rank >= 13 && !hand.includes(TRANSFORMER)) {
+      score += PLAY_SCORE.PIG_PEN_CAPTURE_LEAD +
+        (firstOwnLead ? PLAY_SCORE.PIG_PEN_CAPTURE_FIRST_LEAD : 0) +
+        (14 - rank) * 2;
+      reasons.push(firstOwnLead
+        ? 'P-04/P-57 敌方亮猪未落：第一手用♠K/♠A把亮猪接到自家墩（−200×1），别拖到亮变的同伴吃×4'
+        : 'P-04/P-57 敌方亮猪未落：用♠K/♠A把亮猪接到自家墩，别让亮变的同伴吃×4');
+    } else if (rank < 12) {
+      score += PLAY_SCORE.CHASE_PIG_SPADE_LEAD;
+      reasons.push('P-04/P-57 敌方亮猪未落：领小♠逼亮猪者自收窝猪（−400）优于己方接猪');
+    }
+  }
+
   if (
     suit === '♠' &&
     pigUnlanded &&
@@ -520,8 +549,25 @@ function scoreLead(
     !runningOpponentPigPen
   ) {
     if (hasPig) {
-      score += PLAY_SCORE.SPADE_OWN_PIG_LEAD;
-      reasons.push('P-01/P-35 自己持猪，不主动领黑桃，避免自收猪');
+      /*
+       * With four or more spades the pig is not exposed by one low lead:
+       * three spades remain to duck with. Prefer a small spade as a waiting
+       * move instead of cashing a suit where both opponents are singleton,
+       * which creates the voids they later use to dump pigs/hearts.
+       */
+      const waitingSmallSpade =
+        !firstOwnLead &&
+        !firstTrick &&
+        spadeCount >= 4 &&
+        card !== PIG &&
+        rank <= 5;
+      if (waitingSmallSpade) {
+        score += PLAY_SCORE.WAITING_SMALL_SPADE;
+        reasons.push('P-35/P-51 持猪且黑桃≥4：领最小♠等待，不主动卖猪、也不替敌方做缺门');
+      } else {
+        score += PLAY_SCORE.SPADE_OWN_PIG_LEAD;
+        reasons.push('P-01/P-35 自己持猪，不主动领黑桃，避免自收猪');
+      }
     } else {
       score += PLAY_SCORE.SPADE_PIG_PEN_LEAD;
       reasons.push('P-01 持猪圈但黑桃不足4张，不主动领黑桃');
@@ -576,6 +622,10 @@ function scoreLead(
     score += diamondControls === 0
       ? PLAY_SCORE.DIAMOND_UNKNOWN_SHEEP
       : PLAY_SCORE.DIAMOND_UNKNOWN_SHEEP_WITH_CONTROL;
+    if (rank <= 10) {
+      score += PLAY_SCORE.DIAMOND_UNKNOWN_SHEEP_LOW;
+      reasons.push('P-09 羊未亮：不主动领小方片，避免消耗同伴争羊控制张');
+    }
     reasons.push(
       diamondControls === 0
         ? 'P-09 羊未亮且归属不明，不主动攻方片'
@@ -650,6 +700,7 @@ function scoreFollow(
   context: PlayDecisionContext,
   posture: LightingPosture,
   knownPlayed: ReadonlySet<CardCode>,
+  preserveBigForSlam: boolean,
   reasons: string[],
 ): number {
   const { seat, hand, currentTrick, capturedCards, litCards, redDoubled } = context;
@@ -723,6 +774,39 @@ function scoreFollow(
     }
   }
 
+  /*
+   * P-04/P-57 亮猪接线（跟随侧）：亮猪未落且由敌方亮出时，我们打出的任何黑桃大牌
+   * （♠K/♠A）都是在“邀请”亮猪者把♠Q 垫上来、由我们把 −200 接进自家墩。这不是
+   * 失误，而是主动挑一个更便宜的收猪人：自己这一堆通常 ×1，带亮变的同伴是 ×4。
+   * 所以第一墩黑桃机会就要接，别等猪漂走。
+   */
+  const followPigLighter = context.revealedLights?.find((light) => light.card === PIG)?.seat ?? null;
+  const followEnemyPigLive =
+    followPigLighter !== null &&
+    !isTeammate(seat, followPigLighter) &&
+    lit.has(PIG) &&
+    !hand.includes(PIG) &&
+    !knownPlayed.has(PIG);
+  /* 只有这张牌现在就能赢下同门领头时才谈“接猪”，否则等于白扔 K/A。 */
+  const bestLeadSuitRank = Math.max(
+    ...currentTrick
+      .filter((play) => cardSuit(play.card) === leadSuit)
+      .map((play) => cardRank(play.card)),
+  );
+  if (
+    followEnemyPigLive &&
+    !preserveBigForSlam &&
+    !hand.includes(TRANSFORMER) &&
+    leadSuit === '♠' &&
+    cardSuit(card) === '♠' &&
+    rank >= 13 &&
+    rank > bestLeadSuitRank &&
+    !currentTrick.some((play) => play.card === PIG)
+  ) {
+    score += PLAY_SCORE.PIG_PEN_CAPTURE_FOLLOW;
+    reasons.push('P-04/P-57 敌方亮猪未落：用♠K/♠A 把亮猪接到自家墩（−200×1），别让亮变的同伴吃×4');
+  }
+
   if (opponentWinning && weWin) {
     if (raw < 0 && !firstHeartCover) {
       score += PLAY_SCORE.WIN_NEGATIVE_PENALTY;
@@ -756,10 +840,9 @@ function scoreFollow(
   /*
    * Do not price sheep safety off the single most-likely winner. Even when the
    * projection leans toward partner, the opponent's share still loses the
-   * sheep, so scale the discard penalty by that probability. This is
-   * `gongzhu-1_2_4` T7: East's ♥10 is already the second-highest heart, only
-   * ♥K beats it, and nothing public says South holds that king; the old
-   * point-estimate called South the winner and let North shed ♦J.
+   * sheep, so scale the discard penalty by that probability. A point estimate
+   * from the single most-likely winner is not enough when a large minority
+   * still captures the sheep.
    *
    * Keep the sheep unless partner is essentially certain to control the trick:
    * shedding it has no upside over discarding another card, while a capture is
@@ -882,11 +965,51 @@ function buildCandidates(
   leading: boolean,
 ): Candidate[] {
   const knownPlayed = knownPlayedSet(context.playedCards ?? [], context.capturedCards);
+  const preserveBigForSlam = taskPlan.tasks.some(
+    (task) => task.kind === 'OWN_SLAM' || task.kind === 'HELP_PARTNER_SLAM',
+  );
+  /*
+   * Hard rule: once an opponent has lit the pig and we hold a spade pen, the
+   * first spade opportunity must connect the pig.
+   * Additive scores alone let ♦AK entries, long-suit setup and the first-lead
+   * diamond gate win occasionally; lock the pen card so the rule is
+   * deterministic (slam and lit-transformer exceptions are handled inside).
+   */
+  const forcedPen = preserveBigForSlam
+    ? null
+    : forcedPigPenCaptureCard(context, taskPlan, knownPlayed);
+  if (forcedPen !== null) {
+    return [{
+      card: forcedPen,
+      score: Number.MAX_SAFE_INTEGER,
+      reasons: [
+        leading
+          ? `P-04/P-57 敌方亮猪未落：第一手用${cardLabel(forcedPen)}把亮猪接到自家墩（−200×1），不让它漂到亮变的同伴`
+          : `P-04/P-57 敌方亮猪未落：用${cardLabel(forcedPen)}把亮猪接到自家墩（−200×1），不让它漂到亮变的同伴`,
+      ],
+    }];
+  }
+  /*
+   * P-30 hard guard: an opponent who lit hearts and is probing with ♥10/J/Q
+   * must be covered. Letting it through cashes ♥A/♥K for the all-red (and
+   * possibly a slam); paying one doubled heart trick is far cheaper. The
+   * override intentionally beats TRANSFORMER_MANAGEMENT/AVOID_HEARTS.
+   */
+  const forcedBreak = forcedBreakFullRedProbeCard(context, taskPlan);
+  if (forcedBreak !== null) {
+    return [{
+      card: forcedBreak,
+      score: Number.MAX_SAFE_INTEGER,
+      reasons: [
+        `P-30 敌方亮红中张探路：用${cardLabel(forcedBreak)}果断盖过，打断全红/满贯路线（吃一墩红心负分也远好过让对方收全红）`,
+      ],
+    }];
+  }
   const evaluated = context.legalCards.map((card): Candidate => {
     const reasons: string[] = [];
     const baseScore = leading
-      ? scoreLead(card, context, posture, knownPlayed, reasons)
-      : scoreFollow(card, context, posture, knownPlayed, reasons);
+      ? scoreLead(card, context, posture, knownPlayed, preserveBigForSlam, taskPlan.firstLead, reasons)
+      : scoreFollow(card, context, posture, knownPlayed, preserveBigForSlam, reasons);
     const taskEvaluation = evaluateCardWithTaskPlan(context, card, taskPlan, leading);
     return {
       card,
@@ -933,12 +1056,109 @@ const choosePolicyCard: PolicyChooser = (context) => {
   return best.card;
 };
 
+/**
+ * 敌方亮猪未落、我们手里还有♠K/♠A：这是一个“主动挑谁收猪”的宣示时刻。
+ *
+ * 两墩推演（LOOKAHEAD）只会看到“我这墩把 −200 接进自己堆”，看不到“不接的话，两墩
+ * 之后这头猪会漂到带亮变（×4）的同伴堆上变成 −800”。这种跨墩、依赖倍率的取舍必须
+ * 交给 P-04/P-57 的显式评分，否则推演一定会把接猪的那一刻否决掉。
+ *
+ * 这里返回**具体要出的猪圈牌**而不是布尔值：P-04/P-57 是用户要求的硬规则
+ * （“敌方亮猪、己方有猪圈，第一张黑桃机会必定用猪圈拱猪，除非要收满贯”），
+ * 不能只靠加分让别的启发式（如 ♦AK 示控、长套建立）偶尔压过去。调用方在
+ * 该函数返回非空时直接锁死这张牌。
+ *
+ * 返回 null 的情形：
+ * - 猪已落（已出/已收），不再需要接；
+ * - 亮猪者是同伴或未知（信息不足，不冒险）；
+ * - 自己持猪/亮变，或已有满贯任务（留大牌）；
+ * - 当前不是黑桃墩，或跟牌时猪圈牌压不过当前最大黑桃。
+ */
+function forcedPigPenCaptureCard(
+  context: PlayDecisionContext,
+  taskPlan: ReturnType<typeof buildTaskPlan>,
+  knownPlayed: ReadonlySet<CardCode>,
+): CardCode | null {
+  if (context.hand.includes(PIG) || context.hand.includes(TRANSFORMER)) return null;
+  if (!new Set(context.litCards).has(PIG) || knownPlayed.has(PIG)) return null;
+  const lighter = context.revealedLights?.find((light) => light.card === PIG)?.seat ?? null;
+  if (lighter === null || isTeammate(context.seat, lighter)) return null;
+  if (taskPlan.tasks.some((task) => task.kind === 'OWN_SLAM' || task.kind === 'HELP_PARTNER_SLAM')) {
+    return null;
+  }
+  const leading = context.currentTrick.length === 0;
+  if (!leading && cardSuit(context.currentTrick[0].card) !== '♠') return null;
+  /* 自己亮的♠K/♠A 在该门首次领出时不可用；只锁定规则引擎给出的合法牌。 */
+  const penCards = context.hand
+    .filter((held) =>
+      cardSuit(held) === '♠' &&
+      cardRank(held) >= 13 &&
+      context.legalCards.includes(held),
+    )
+    .sort((left, right) => cardRank(left) - cardRank(right));
+  if (penCards.length === 0) return null;
+  if (leading) return penCards[0];
+  /* 猪已经在墩上时，接猪变成“从别人手里抢回猪”，交给 AVOID/PUSH 任务判断。 */
+  if (context.currentTrick.some((play) => play.card === PIG)) return null;
+  const bestLeadRank = Math.max(
+    ...context.currentTrick
+      .filter((play) => cardSuit(play.card) === '♠')
+      .map((play) => cardRank(play.card)),
+  );
+  return penCards.find((held) => cardRank(held) > bestLeadRank) ?? null;
+}
+
+/**
+ * P-30 破敌全红的硬性拦截：敌方亮红（或已验证在收红）后用♥10/♥J/♥Q
+ * “中间张探路”时，如果我们能盖过，必须立刻盖，不能因为“收红心要背负分”
+ * 或“自己持变不能收负分墩”而放行。
+ *
+ * 典型场景：亮红者持♥A/♥K 和♥10，用♥10 探路。防守方若持♥Q/♥J，旧评分
+ * 为了躲红心负分把♥4 让过去，亮红者赢下后连拔♥A/♥K 收全红（亮红加倍时
+ * +400，还能转满贯）；正确下法是用能压过♥10 的最小♥J 盖过——吃掉一墩
+ * 红心负分（×2）看似亏，但把 +400 的全红/满贯路线直接打断，净收益远高。
+ *
+ * 只在“当前赢家正是全红威胁者、且其赢牌是 10~Q 的中张探路”时触发；对方
+ * 已经在兑现♥K/♥A，或当前赢家不是威胁者时不介入，避免普通护红桃被劫持。
+ * 盖牌取能压过当前最大红桃的最小一张，尽量少背负分。
+ */
+function forcedBreakFullRedProbeCard(
+  context: PlayDecisionContext,
+  taskPlan: ReturnType<typeof buildTaskPlan>,
+): CardCode | null {
+  const threat = taskPlan.tasks.find((task) => task.kind === 'BREAK_OPP_FULL_RED')?.target;
+  if (threat === undefined) return null;
+  if (context.currentTrick.length === 0) return null;
+  if (cardSuit(context.currentTrick[0].card) !== '♥') return null;
+  if (knownTrickWinner(context.currentTrick) !== threat) return null;
+  const bestHeartRank = Math.max(
+    ...context.currentTrick
+      .filter((play) => cardSuit(play.card) === '♥')
+      .map((play) => cardRank(play.card)),
+  );
+  /* ♥10/J/Q 才是“探路中张”；♥K/♥A 是对方在兑现控制张，不是探路。 */
+  if (bestHeartRank < 10 || bestHeartRank > 12) return null;
+  const beating = context.legalCards
+    .filter((card) => cardSuit(card) === '♥' && cardRank(card) > bestHeartRank)
+    .sort((left, right) => cardRank(left) - cardRank(right));
+  return beating[0] ?? null;
+}
+
 function applyLookahead(
   context: PlayDecisionContext,
   taskPlan: ReturnType<typeof buildTaskPlan>,
   candidates: readonly Candidate[],
 ): Candidate[] {
   if (!shouldUseLookahead(context, { firstLead: taskPlan.firstLead })) {
+    return [...candidates];
+  }
+  if (forcedPigPenCaptureCard(context, taskPlan, knownPlayedSet(
+    context.playedCards ?? [],
+    context.capturedCards,
+  )) !== null) {
+    return [...candidates];
+  }
+  if (forcedBreakFullRedProbeCard(context, taskPlan) !== null) {
     return [...candidates];
   }
 
@@ -1080,3 +1300,4 @@ export function choosePlayV15WithTrace(context: PlayDecisionContext): PlayTrace 
 export function choosePlayV15(context: PlayDecisionContext): PlayDecision {
   return choosePlayV15WithTrace(context).decision;
 }
+

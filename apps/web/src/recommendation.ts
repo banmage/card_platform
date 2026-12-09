@@ -6,11 +6,9 @@ import {
   TRANSFORMER,
   cardLabel,
   isKeyCard,
-  teamForSeat,
   type CardCode,
   type MatchGameState,
   type PlayDecision,
-  type Team,
 } from '@card-platform/pig-domain';
 import { evaluateLightingPosture } from '@card-platform/pig-strategy';
 
@@ -135,8 +133,6 @@ export function buildRecommendationDetail(
   state: MatchGameState,
   decision: PlayDecision,
 ): RecommendationDetail {
-  const ownTeam: Team = teamForSeat('S');
-  const opponentTeam: Team = ownTeam === 'A' ? 'B' : 'A';
   const posture = evaluateLightingPosture(state.teamScores, 'S', state.dealNumber);
   const postureText = POSTURE_TEXT[posture.kind];
   const { summary, rules } = parseDecisionReason(decision.reason);
@@ -156,10 +152,6 @@ export function buildRecommendationDetail(
       },
       { label: '威胁信息', value: threatLines(state).join('；') },
       { label: '关键牌判断', value: keyCardJudgment(state, decision.card) },
-      {
-        label: '猪头',
-        value: `己方 ${state.totalPigHeads[ownTeam]} / 敌方 ${state.totalPigHeads[opponentTeam]}`,
-      },
     ],
   };
 }

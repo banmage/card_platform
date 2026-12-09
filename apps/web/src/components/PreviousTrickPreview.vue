@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import {
   cardLabel,
   resolveTrickWinner,
@@ -42,6 +42,48 @@ const orderBySeat = computed(() => {
   });
   return result;
 });
+
+/** 回放出牌顺序的间隔，与现场出牌节奏保持接近。 */
+const PLAY_GAP_MS = 400;
+
+const visiblePlayCount = ref(0);
+let playTimers: number[] = [];
+
+const trickKey = computed(() =>
+  (props.trick ?? []).map(({ seat, card }) => `${seat}:${card}`).join('|'),
+);
+
+const visiblePlays = computed(() =>
+  (props.trick ?? []).slice(0, visiblePlayCount.value),
+);
+
+const visibleSeats = computed(() =>
+  new Set(visiblePlays.value.map(({ seat }) => seat)),
+);
+
+function clearPlayTimers(): void {
+  for (const timer of playTimers) window.clearTimeout(timer);
+  playTimers = [];
+}
+
+function startPlayback(): void {
+  clearPlayTimers();
+  const plays = props.trick ?? [];
+  const reduceMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
+  if (reduceMotion || plays.length <= 1) {
+    visiblePlayCount.value = plays.length;
+    return;
+  }
+  visiblePlayCount.value = 1;
+  for (let index = 1; index < plays.length; index += 1) {
+    playTimers.push(window.setTimeout(() => {
+      visiblePlayCount.value = index + 1;
+    }, index * PLAY_GAP_MS));
+  }
+}
+
+watch(trickKey, startPlayback, { immediate: true });
+onBeforeUnmount(clearPlayTimers);
 </script>
 
 <template>
@@ -59,43 +101,47 @@ const orderBySeat = computed(() => {
       <div class="mini-trick-board">
         <div class="mini-slot mini-slot-n">
           <PlayingCard
-            v-if="playedBySeat.N !== undefined"
+            v-if="visibleSeats.has('N') && playedBySeat.N !== undefined"
+            class="preview-card-play"
             :card="playedBySeat.N"
             size="md"
             :show-key-icon="litSet.has(playedBySeat.N ?? -1)"
             :auto-lit="autoLitSet.has(playedBySeat.N ?? -1)"
           />
-          <span v-if="orderBySeat.N" class="mini-order">{{ orderBySeat.N }}</span>
+          <span v-if="visibleSeats.has('N') && orderBySeat.N" class="mini-order">{{ orderBySeat.N }}</span>
         </div>
         <div class="mini-slot mini-slot-w">
           <PlayingCard
-            v-if="playedBySeat.W !== undefined"
+            v-if="visibleSeats.has('W') && playedBySeat.W !== undefined"
+            class="preview-card-play"
             :card="playedBySeat.W"
             size="md"
             :show-key-icon="litSet.has(playedBySeat.W ?? -1)"
             :auto-lit="autoLitSet.has(playedBySeat.W ?? -1)"
           />
-          <span v-if="orderBySeat.W" class="mini-order">{{ orderBySeat.W }}</span>
+          <span v-if="visibleSeats.has('W') && orderBySeat.W" class="mini-order">{{ orderBySeat.W }}</span>
         </div>
         <div class="mini-slot mini-slot-e">
           <PlayingCard
-            v-if="playedBySeat.E !== undefined"
+            v-if="visibleSeats.has('E') && playedBySeat.E !== undefined"
+            class="preview-card-play"
             :card="playedBySeat.E"
             size="md"
             :show-key-icon="litSet.has(playedBySeat.E ?? -1)"
             :auto-lit="autoLitSet.has(playedBySeat.E ?? -1)"
           />
-          <span v-if="orderBySeat.E" class="mini-order">{{ orderBySeat.E }}</span>
+          <span v-if="visibleSeats.has('E') && orderBySeat.E" class="mini-order">{{ orderBySeat.E }}</span>
         </div>
         <div class="mini-slot mini-slot-s">
           <PlayingCard
-            v-if="playedBySeat.S !== undefined"
+            v-if="visibleSeats.has('S') && playedBySeat.S !== undefined"
+            class="preview-card-play"
             :card="playedBySeat.S"
             size="md"
             :show-key-icon="litSet.has(playedBySeat.S ?? -1)"
             :auto-lit="autoLitSet.has(playedBySeat.S ?? -1)"
           />
-          <span v-if="orderBySeat.S" class="mini-order">{{ orderBySeat.S }}</span>
+          <span v-if="visibleSeats.has('S') && orderBySeat.S" class="mini-order">{{ orderBySeat.S }}</span>
         </div>
       </div>
 
@@ -103,8 +149,8 @@ const orderBySeat = computed(() => {
         <span v-if="leader">领出 {{ SEAT_NAMES[leader] }}家</span>
         <span v-if="winner">赢家 {{ SEAT_NAMES[winner] }}家</span>
         <span class="preview-order-list">
-          <template v-for="(play, index) in trick" :key="`order-${index}`">
-            <b>{{ SEAT_NAMES[play.seat] }}</b>{{ cardLabel(play.card) }}<i v-if="index < trick.length - 1">→</i>
+          <template v-for="(play, index) in visiblePlays" :key="`order-${index}`">
+            <b>{{ SEAT_NAMES[play.seat] }}</b>{{ cardLabel(play.card) }}<i v-if="index < visiblePlays.length - 1">→</i>
           </template>
         </span>
       </footer>
@@ -198,6 +244,27 @@ const orderBySeat = computed(() => {
   --pc-rank: 17px;
   --pc-suit: 14px;
   --pc-center: 27px;
+}
+
+.preview-card-play {
+  animation: preview-card-play 180ms ease-out both;
+}
+
+@keyframes preview-card-play {
+  from {
+    opacity: 0;
+    transform: translateY(7px) scale(0.86);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .preview-card-play {
+    animation: none;
+  }
 }
 
 .mini-order {

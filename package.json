@@ -29,5 +29,9 @@
   "dependencies": {
     "@noble/hashes": "^2.4.0",
     "fflate": "^0.8.3"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "esbuild@0.25.12": true
   }
 }

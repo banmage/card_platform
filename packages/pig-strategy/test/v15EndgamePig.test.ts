@@ -17,16 +17,18 @@ import { buildTaskPlan } from '../src/v15/tasks';
 const C = encodeCard;
 
 /*
- * First six tricks of `gongzhu-1_1_4.json`. North lit ♠Q with five spades and
- * is on turn at trick 7 holding ♠Q ♠7 ♠A ♠2 plus hearts. South leads ♠10 and
+ * Typical endgame: North lit ♠Q with five spades and is on turn at trick 7
+ * holding ♠Q ♠7 ♠A ♠2 plus hearts. South leads ♠10 and
  * East discards ♥J, so only West (holding ♠9) is still to act.
  *
  * The old core projected West as the winner of the ♠Q dump and treated it as
- * certain, scoring the lit pig as if it were safely sold. But the public split
- * is actually N 46.2% / W 53.8%: playing ♠Q self-captures the lit pig in the
- * 46.2% branch, and because North started with five spades that capture is a
- * 窝猪 (-400), not the usual -200. The engine must keep the pig and play a low
- * spade instead, letting partner South win and collect the hearts.
+ * certain, scoring the lit pig as if it were safely sold. But West has no
+ * reason to overtake a trick that would hand it the pig: it can duck with a
+ * lower spade whenever it holds one. The risk that partner South is left
+ * winning the trick (and self-captures the lit ♠Q, a 窝猪 -400 because North
+ * started with five spades) is far higher than the naive "West can beat ♠10"
+ * estimate suggested. The engine must keep the pig and play a low spade
+ * instead, letting partner South win and collect the hearts.
  */
 const PREFIX: readonly (readonly [Seat, CardCode])[] = [
   ['S', 48],
@@ -104,8 +106,8 @@ function context(): PlayDecisionContext {
 }
 
 /*
- * First four tricks of `gongzhu-1_1_3.json` (South lit ♠Q). At trick 5 West
- * leads ♥6, South plays ♥10 and East ♥5, leaving North last with ♥3 ♥8 ♥A.
+ * Typical endgame with South holding the lit ♠Q. At trick 5 West leads ♥6,
+ * South plays ♥10 and East ♥5, leaving North last with ♥3 ♥8 ♥A.
  * If North ducks with ♥3, it keeps ♥A and later wins trick 10 with it while
  * South sheds the lit pig; cashing ♥A now removes that endplay even though the
  * trick itself scores negative hearts.
@@ -182,8 +184,125 @@ function cashHighHeartContext(): PlayDecisionContext {
   };
 }
 
+/*
+ * Typical endgame with South holding the lit ♠Q. West wins trick 7 and leads
+ * trick 8 holding ♣10 ♠J ♠2 ♥J ♥Q ♦J. South still owns the lit pig,
+ * and public counting shows ♠Q is the only spade outside West's hand: every
+ * other spade is either in West's hand or already played/captured. West must
+ * lead a low spade, forcing South to follow with ♠Q and win its own 窝猪
+ * (-400), instead of leading ♣10 and letting South shed the pig onto our trick.
+ */
+const FORCE_PIG_PREFIX: readonly (readonly [Seat, CardCode])[] = [
+  ['W', 7],
+  ['S', 3],
+  ['E', 4],
+  ['N', 5],
+  ['W', 6],
+  ['S', 2],
+  ['E', 27],
+  ['N', 11],
+  ['N', 45],
+  ['W', 46],
+  ['S', 40],
+  ['E', 44],
+  ['W', 1],
+  ['S', 8],
+  ['E', 29],
+  ['N', 12],
+  ['N', 34],
+  ['W', 31],
+  ['S', 36],
+  ['E', 30],
+  ['S', 20],
+  ['E', 24],
+  ['N', 17],
+  ['W', 16],
+  ['E', 15],
+  ['N', 13],
+  ['W', 18],
+  ['S', 14],
+];
+
+function forcedPigCaptureContext(): PlayDecisionContext {
+  const playedCards: TrickPlay[] = FORCE_PIG_PREFIX.map(([seat, card]) => ({ seat, card }));
+  const capturedCards: Record<Seat, CardCode[]> = { S: [], E: [], N: [], W: [] };
+  for (let index = 0; index + 3 < playedCards.length; index += 4) {
+    const trick = playedCards.slice(index, index + 4);
+    capturedCards[knownTrickWinner(trick)].push(...trick.map(({ card }) => card));
+  }
+  const hand = [
+    C('♣', 10),
+    C('♠', 11),
+    C('♠', 2),
+    C('♥', 11),
+    C('♥', 12),
+    C('♦', 11),
+  ];
+  return {
+    seat: 'W',
+    hand,
+    legalCards: hand,
+    currentTrick: [],
+    capturedCards,
+    litCards: [PIG],
+    redDoubled: false,
+    teamScores: { A: 0, B: 0 },
+    totalPigHeads: { A: 0, B: 0 },
+    wins: { A: 0, B: 0 },
+    roundNumber: 3,
+    dealNumber: 1,
+    trickNumber: 8,
+    firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'LED', '♣': 'LED' },
+    playedCards,
+    handCounts: { S: 6, E: 6, N: 6, W: 6 },
+    leaderSeat: 'W',
+    lightingStatus: [
+      { seat: 'S', submitted: true, count: 1 },
+      { seat: 'E', submitted: true, count: 0 },
+      { seat: 'N', submitted: true, count: 0 },
+      { seat: 'W', submitted: true, count: 0 },
+    ],
+    revealedLights: [{ card: PIG, seat: 'S', isAuto: false }],
+  };
+}
+
 describe('V1.5 endgame pig avoidance', () => {
-  it('keeps the lit pig instead of self-capturing a 窝猪 on a 46% projection', () => {
+  it('forces the lit-pig holder to self-capture when ♠Q is its last spade', () => {
+    const ctx = forcedPigCaptureContext();
+    const plan = buildTaskPlan(ctx);
+    expect(plan.top?.kind).toBe('PUSH_PIG_TO_OPPONENT');
+    expect(plan.top?.target).toBe('S');
+    expect(plan.top?.reason).toContain('窝猪');
+
+    const decision = choosePlayV15(ctx);
+    expect(cardSuit(decision.card)).toBe('♠');
+    expect(cardRank(decision.card)).toBeLessThan(cardRank(PIG));
+    expect(decision.reason).toContain('逼S家♠Q');
+  });
+
+  it('does not assume forced self-capture while other spades are unseen', () => {
+    const base = forcedPigCaptureContext();
+    const ctx: PlayDecisionContext = {
+      ...base,
+      playedCards: [],
+      capturedCards: { S: [], E: [], N: [], W: [] },
+      trickNumber: 1,
+      leaderSeat: 'W',
+      firstLedSuitStatus: {
+        '♠': 'NOT_LED',
+        '♥': 'NOT_LED',
+        '♦': 'NOT_LED',
+        '♣': 'NOT_LED',
+      },
+    };
+    const plan = buildTaskPlan(ctx);
+    const pushTask = plan.tasks.find((task) => task.kind === 'PUSH_PIG_TO_OPPONENT');
+    expect(pushTask).toBeDefined();
+    expect(pushTask?.reason).not.toContain('最后一门黑桃');
+    expect(pushTask?.priority).toBeLessThan(760);
+  });
+
+  it('keeps the lit pig instead of self-capturing a 窝猪 when opponents can duck', () => {
     const ctx = context();
     const decision = choosePlayV15(ctx);
     expect(decision.card).not.toBe(PIG);
@@ -200,7 +319,66 @@ describe('V1.5 endgame pig avoidance', () => {
     const pigEvaluation = evaluateCardWithTaskPlan(ctx, PIG, plan, false);
     expect(pigEvaluation.score).toBeLessThan(0);
     expect(pigEvaluation.reasons.join(' ')).toContain('窝猪');
-    expect(pigEvaluation.reasons.join(' ')).toContain('46%');
+    expect(pigEvaluation.reasons.join(' ')).toMatch(/己方收猪风险\d+%/);
+  });
+
+  it('does not shed the lit pig onto partner when opponents can duck', () => {
+    /*
+     * North lit ♠Q. South leads ♣7 and East follows ♣6, so North is void and
+     * must discard. West is still to act but has no reason
+     * to overtake and take the pig; it ducks, leaving partner South's ♣7 as the
+     * winner. The old projection assumed West would beat ♣7 and sold the pig as
+     * "缺门垫猪给敌方", which in fact gifted the lit pig to partner (-400 窝猪).
+     */
+    const ctx: PlayDecisionContext = {
+      seat: 'N',
+      hand: [
+        PIG, C('♠', 7), C('♠', 11), C('♠', 14),
+        C('♥', 5), C('♥', 11), C('♥', 6), C('♥', 9),
+        C('♠', 2), C('♦', 2), C('♦', 4), C('♦', 10), C('♦', 13),
+      ],
+      legalCards: [
+        PIG, C('♠', 7), C('♠', 11), C('♠', 14),
+        C('♥', 5), C('♥', 11), C('♥', 6), C('♥', 9),
+        C('♠', 2), C('♦', 2), C('♦', 4), C('♦', 10), C('♦', 13),
+      ],
+      currentTrick: [
+        { seat: 'S', card: C('♣', 7) },
+        { seat: 'E', card: C('♣', 6) },
+      ],
+      capturedCards: { S: [], E: [], N: [], W: [] },
+      litCards: [PIG],
+      revealedLights: [{ card: PIG, seat: 'N', isAuto: false }],
+      redDoubled: false,
+      teamScores: { A: 0, B: 0 },
+      totalPigHeads: { A: 0, B: 0 },
+      wins: { A: 0, B: 0 },
+      roundNumber: 1,
+      dealNumber: 1,
+      trickNumber: 1,
+      firstLedSuitStatus: {
+        '♠': 'NOT_LED',
+        '♥': 'NOT_LED',
+        '♦': 'NOT_LED',
+        '♣': 'LED',
+      },
+      playedCards: [
+        { seat: 'S', card: C('♣', 7) },
+        { seat: 'E', card: C('♣', 6) },
+      ],
+      handCounts: { S: 13, E: 13, N: 13, W: 13 },
+      leaderSeat: 'S',
+      lightingStatus: [
+        { seat: 'S', submitted: true, count: 0 },
+        { seat: 'E', submitted: true, count: 0 },
+        { seat: 'N', submitted: true, count: 1 },
+        { seat: 'W', submitted: true, count: 0 },
+      ],
+    };
+    const decision = choosePlayV15(ctx);
+    expect(decision.card).not.toBe(PIG);
+    expect(decision.reason).not.toContain('把猪垫给敌方');
+    expect(decision.reason).toContain('避免己方收猪');
   });
 
   it('cashes the high heart as the last player to remove the later pig endplay', () => {

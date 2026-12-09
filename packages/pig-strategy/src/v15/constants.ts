@@ -66,7 +66,40 @@ export const PLAY_SCORE = {
   /** Holding the pig or an under-length pig pen: do not open spades. */
   SPADE_OWN_PIG_LEAD: -90,
   SPADE_PIG_PEN_LEAD: -90,
+  /**
+   * P-35/P-51 waiting move: with the pig plus at least four spades, a low
+   * spade lead no longer exposes the pig immediately (three spades remain to
+   * duck with). It is a safe waiting lead that avoids cashing a suit where
+   * both opponents are down to a singleton, which would hand them a void to
+   * dump pigs/hearts onto later. Prefer it over spending the last control
+   * card of a side suit merely to stay on lead.
+   */
+  WAITING_SMALL_SPADE: 50,
+  /** Low diamonds without the sheep resolved are a gift of the lead/control. */
+  DIAMOND_UNKNOWN_SHEEP_LOW: -60,
   PIG_PEN_LEAD: -90,
+  /**
+   * P-04/P-57 亮猪接线（V1.5.2 重写）：敌方亮猪后，这头猪早晚要落进我们队 —— 亮猪者
+   * 只要在一墩黑桃里有人能赢，就会把♠Q 垫给赢家。真正可选的只是“由谁收”：
+   *   - 我们自己收：自己这堆通常不带变压器，−200 按 ×1 记；
+   *   - 让带亮变（×4）的同伴收：−200 会被放大成 −800。
+   * 所以持♠K/♠A 时应**主动用猪圈把亮猪接过来**，而且越早越好（第一次有机会出黑桃
+   * 就做），免得猪在中盘漂到同伴的 ×4 堆上：一旦亮猪者把♠Q 垫给带亮变的同伴，
+   * −200 会被放大成 −800，远高于自己接猪的 ×1 成本。
+   *
+   * 例外：满贯路线要留 K/A；自己持亮变时收猪会被 ×4，交给同伴反而更便宜。
+   *
+   * 注意：这些分值只是解释/兜底。`play.ts` 的 `forcedPigPenCaptureCard` 会把
+   * “敌方亮猪 + 己方有猪圈 + 第一张黑桃机会”锁成硬规则，避免被 ♦AK 示控、
+   * 长套建立或首引方片闸门等启发式偶尔压过。
+   */
+  PIG_PEN_CAPTURE_LEAD: 130,
+  /** 第一手就接猪，别拖到猪漂到同伴的倍率堆上。 */
+  PIG_PEN_CAPTURE_FIRST_LEAD: 60,
+  /** 跟黑桃时用♠K/♠A 把亮猪接过来。 */
+  PIG_PEN_CAPTURE_FOLLOW: 110,
+  /** 敌方亮猪未落、但亮猪者只剩♠Q 时，领小♠逼其自收窝猪 −400（优于自己接）。 */
+  CHASE_PIG_SPADE_LEAD: 90,
   OWN_DANGER_PIG: -80,
   OWN_DANGER_HEART: -30,
   OWN_DANGER_SHEEP: 20,
@@ -102,4 +135,4 @@ export const PLAY_SCORE = {
   PARTNER_SHEEP_KEEP_LOW: -24,
 } as const;
 
-export const PLAY_PARAMETER_VERSION = 'V1.5.1-lite';
+export const PLAY_PARAMETER_VERSION = 'V1.5.2-lite';

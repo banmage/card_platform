@@ -55,6 +55,19 @@ export const TASK_SCORE = {
   BREAK_LEAD_KEY: 45,
 
   OWN_WIN_HEART: 190,
+  /**
+   * 全红探路中张（♥10/J/Q）。它不是“确定赢墩”，但对手要么放行让我们继续
+   * 收全红，要么只能用大红桃盖过、把红桃负分收进自己堆；两种结局都可接受，
+   * 所以不能按 OWN_LOSE_HEART 处理。略高于 OWN_WIN_HEART，保证同等条件下
+   * 先出最低的探路中张、把♥A/♥K 留作控制。
+   */
+  OWN_PROBE_HEART: 200,
+  /**
+   * 全红推进中领出可兑现的顶张（♥A，或♥A 已在自己手里时的♥K）。先拔顶张把
+   * 对手的红桃全部逼出来，剩下的中小红桃才不会被对手反超；否则领♥3/♥6 会
+   * 让对手用♥8/♥J 白拿一墩，直接断掉全红。
+   */
+  OWN_CASH_HEART: 200,
   OWN_PARTNER_WIN_HEART: -150,
   OWN_LOSE_HEART: -130,
   OWN_LEAD_HEART: 70,
@@ -148,6 +161,17 @@ export const TASK_SCORE = {
   PUSH_PIG_FAIL: -210,
   PUSH_PIG_LEAD: 55,
   PUSH_PIG_LEAD_RISK: -120,
+  /**
+   * The opponent lit the pig and public counting proves ♠Q is its only spade.
+   * Leading a lower spade forces that seat to win the trick with its own lit
+   * pig, scoring 窝猪 -400 instead of letting it shed the pig onto our trick.
+   * This is the concrete 拱猪 route the task list names; without a card bias
+   * the generic lead heuristics can pick an unrelated card and hand the pig
+   * back to our side.
+   */
+  PUSH_PIG_FORCE_CAPTURE: 420,
+  /** Prefer the lowest forcing spade so higher spades stay as future controls. */
+  PUSH_PIG_FORCE_SHORT_STEP: 12,
 
   CAPTURE_SHEEP_SUCCESS: 180,
   CAPTURE_SHEEP_FAIL: -150,
@@ -156,6 +180,12 @@ export const TASK_SCORE = {
   AVOID_PIG_SAFE: 60,
   AVOID_PIG_LEAD: -170,
   AVOID_PIG_DUMP: 70,
+  /**
+   * 猪是手里最后一张黑桃且本墩由敌方收墩：继续持有几乎等于下一墩被逼自收，
+   * 缺门垫掉是严格更优。分值要压过“垫♥K 得 DUMP_NEGATIVE_ENEMY(90)、
+   * 垫猪被 AVOID_PIG_CAPTURE 概率惩罚”的差额。
+   */
+  AVOID_PIG_LAST_SPADE_DUMP: 300,
   /**
    * Cash a top heart while last to play and the lit pig is still loose.
    * Keeping ♥A lets a later trick force us to win it while partner sheds the
@@ -474,12 +504,48 @@ function sureWinnerCollectsHeartDiscards(
   return unseenSuitCards('♥', context.hand, knownPlayed).length > 0;
 }
 
+/**
+ * True when leading `card` forces a lit-pig opponent to capture its own pig.
+ *
+ * Public facts required: the pig is unclaimed and was lit by the task target;
+ * every spade outside our hand is accounted for except ♠Q. The candidate must
+ * be a lower spade so the holder's ♠Q wins the trick instead of our card.
+ * `stuck` distinguishes 窝猪 (-400) from the single-spade exception (-200).
+ */
+function forcedPigSelfCaptureLead(
+  context: PlayDecisionContext,
+  plan: TaskPlan,
+  task: PlanTask,
+  card: CardCode,
+  knownPlayed: ReadonlySet<CardCode>,
+): { readonly forced: boolean; readonly stuck: boolean } {
+  if (context.currentTrick.length > 0) return { forced: false, stuck: false };
+  if (cardSuit(card) !== '♠' || cardRank(card) >= cardRank(PIG)) {
+    return { forced: false, stuck: false };
+  }
+  if (plan.pigOwner !== null || context.hand.includes(PIG)) {
+    return { forced: false, stuck: false };
+  }
+  if (!plan.lightsBySeat[task.target].includes(PIG)) {
+    return { forced: false, stuck: false };
+  }
+  const unseenSpades = unseenSuitCards('♠', context.hand, knownPlayed);
+  if (unseenSpades.length !== 1 || unseenSpades[0] !== PIG) {
+    return { forced: false, stuck: false };
+  }
+  const playedSpades = (context.playedCards ?? []).filter(
+    (play) => play.seat === task.target && cardSuit(play.card) === '♠',
+  ).length;
+  return { forced: true, stuck: playedSpades + 1 > 1 };
+}
+
 function taskBias(
   task: PlanTask,
   context: PlayDecisionContext,
   plan: TaskPlan,
   card: CardCode,
   facts: CandidateFacts,
+  knownPlayed: ReadonlySet<CardCode>,
 ): { score: number; reason: string | null; critical?: boolean } {
   const seat = context.seat;
   const partner = plan.partner;
@@ -561,6 +627,26 @@ function taskBias(
     case 'OWN_FULL_RED': {
       if (facts.leading) {
         if (cardIsHeart) {
+          /*
+           * P-14 全红收尾：手里掌握顶张时先兑现，别领小红桃。领♥3/♥6
+           * 会被对手用♥8/♥J 白拿一墩，全红当场断掉；正确是拔♥A/♥K 把
+           * 对手红桃全部逼出，再收剩下的中小红桃。对手已公开缺♥时先
+           * 不清门（留给旁门垫猪风险另判）。
+           */
+          const knownPlayed = knownPlayedSet(context.playedCards ?? [], context.capturedCards);
+          const opponentVoidInHearts = plan.opponents.some(
+            (opponent) => shownVoidIn(context, opponent, '♥'),
+          );
+          if (
+            cardRank(card) >= 13 &&
+            isHighestRemaining(card, context.hand, knownPlayed) &&
+            !opponentVoidInHearts
+          ) {
+            return {
+              score: TASK_SCORE.OWN_CASH_HEART,
+              reason: `任务：${task.reason}，先兑现${cardLabel(card)}逼出对手红桃，再收全红`,
+            };
+          }
           return {
             score: TASK_SCORE.OWN_LEAD_HEART,
             reason: `任务：${task.reason}，连续领红桃推进`,
@@ -569,6 +655,34 @@ function taskBias(
         return { score: 0, reason: null };
       }
       if (!facts.trickHasHeart || facts.winner === null) return { score: 0, reason: null };
+      /*
+       * 亮红收全红的“中间张探路”。亮红者持♥K/♥A/♥10 时，面对一张低于
+       * ♥10 的领出，应先出♥10 而不是♥K。♥10 能压住当前最大红桃，先用
+       * 它试探：
+       *   - 西家不盖 → 北家赢下，手里还剩♥A/♥K，直接拔两张收全红；
+       *   - 西家盖过（♥J/♥Q）→ 西家收走红桃负分，北家保留♥A/♥K 可随时垫掉，
+       *     此后一墩红桃都不吃。
+       * 关键是把“可能被对手反超”从“红桃被敌方收走(−130)”纠正为可接受的
+       * 探路分支；否则投影会逼北家先用♥K“确保”这墩，下一墩♥10 再被♥J 抓走。
+       */
+      const leadSuit = facts.leadSuit;
+      const bestRankBefore = leadSuit === null
+        ? null
+        : Math.max(
+          ...context.currentTrick
+            .filter((play) => cardSuit(play.card) === leadSuit)
+            .map((play) => cardRank(play.card)),
+        );
+      const beatsCurrentHeart =
+        leadSuit === '♥' &&
+        cardIsHeart &&
+        (bestRankBefore === null || cardRank(card) > bestRankBefore);
+      if (beatsCurrentHeart && cardRank(card) >= 10 && cardRank(card) <= 12) {
+        return {
+          score: TASK_SCORE.OWN_PROBE_HEART,
+          reason: `任务：${task.reason}，用${cardLabel(card)}探路：对手不盖就继续拔A/K收全红，盖过则保留A/K安全脱手`,
+        };
+      }
       if (facts.winner === seat) {
         return {
           score: TASK_SCORE.OWN_WIN_HEART,
@@ -1023,6 +1137,15 @@ function taskBias(
     }
 
     case 'PUSH_PIG_TO_OPPONENT': {
+      const forcedCapture = forcedPigSelfCaptureLead(context, plan, task, card, knownPlayed);
+      if (forcedCapture.forced) {
+        return {
+          score: TASK_SCORE.PUSH_PIG_FORCE_CAPTURE +
+            TASK_SCORE.PUSH_PIG_FORCE_SHORT_STEP * (cardRank(PIG) - cardRank(card)),
+          reason: `任务：${task.reason}，领${cardLabel(card)}逼${task.target}家♠Q自收${forcedCapture.stuck ? '窝猪（-400）' : '猪（-200）'}`,
+          critical: true,
+        };
+      }
       if (cardIsPig) {
         if (facts.leading) {
           const higherSpades = context.hand.filter(
@@ -1101,10 +1224,10 @@ function taskBias(
       /*
        * Endplay avoidance: when we are last on a heart trick and still hold a
        * top heart, cashing it now removes the card that can later be forced to
-       * win partner's pig discard. This is `gongzhu-1_1_3` T5: North ducked
-       * with ♥3, kept ♥A, and later won T10 with ♥A while South shed the lit
-       * ♠Q onto it. Do not apply while either side is collecting all red, or
-       * when the trick itself contains a key card we would capture.
+       * win partner's pig discard. If we duck with a low heart and keep ♥A,
+       * a later heart trick can force ♥A to win exactly when partner sheds the
+       * lit ♠Q onto it. Do not apply while either side is collecting all red,
+       * or when the trick itself contains a key card we would capture.
        */
       if (
         plan.pigOwner === null &&
@@ -1155,6 +1278,28 @@ function taskBias(
         return {
           score: TASK_SCORE.AVOID_PIG_DUMP,
           reason: `任务：${task.reason}，缺门时把猪垫给敌方`,
+        };
+      }
+
+      /*
+       * 猪是手里**最后一张黑桃**（例如残局持 ♥K/♠Q/♥9）。
+       *
+       * 这时“留着猪等更好的卖猪时机”是假的：下一墩只要有人领一张小于♠Q 的黑桃，
+       * 你就必须跟♠Q 并赢下那墩、自己收猪（对手正好会这么打）。也就是说，留着的
+       * 期望不是“也许能躲掉”，而是“大概率下一墩自己吃 −100/−200”。既然本墩的收墩
+       * 方是敌方（缺门垫牌，收墩方多半是领出的对手），现在垫掉至少在敌方赢时白赚
+       * 一个猪分，比继续持有严格更好；而它的分值也高于任何红桃（♥K 只有 −40）。
+       */
+      if (
+        cardIsPig &&
+        !facts.followingSuit &&
+        suitLength(context.hand, '♠') === 1 &&
+        plan.opponents.includes(facts.winner)
+      ) {
+        return {
+          score: TASK_SCORE.AVOID_PIG_LAST_SPADE_DUMP,
+          reason: `任务：${task.reason}，♠Q已是唯一黑桃，留着必被拱下来，趁缺门先垫给敌方`,
+          critical: true,
         };
       }
 
@@ -1351,9 +1496,9 @@ function transformerBias(
    * Partner's lit transformer is not on the table yet, but it is still in
    * partner's hand whenever it has not appeared. A high club that currently
    * wins will overtake partner if partner dumps it into this club trick, and
-   * the multiplier then moves from partner's pile to ours. This is
-   * `gongzhu-1_1_3` T3: South lit ♣10, East led ♣J, and North's ♣Q would win;
-   * South played the transformer behind it and North's hearts were ×4.
+   * the multiplier then moves from partner's pile to ours. A high club that
+   * wins before partner can shed the transformer therefore moves the ×4 onto
+   * our own hearts and pig.
    */
   const knownPlayed = knownPlayedSet(context.playedCards ?? [], context.capturedCards);
   const partnerLooseLitTransformer =
@@ -1377,8 +1522,9 @@ function transformerBias(
    * lit the card. When partner lit it and we overtake, the multiplier moves
    * from partner's pile to ours. If we still hold unresolved negatives (or
    * the pig), that is exactly the trap P-61 is meant to stop; the previous
-   * `selfLitTransformer` guard missed the `gongzhu-1_1_3` case where North
-   * grabbed partner South's lit ♣10 with ♣Q and then multiplied its hearts.
+   * `selfLitTransformer` guard only covered our own light and missed the
+   * case where we overtake partner's lit transformer and multiply our
+   * negatives instead.
    */
   const hasNegatives = transformerNegativeGoodsInPlay(context, seat, card);
   if (selfPlaysLitTransformer || selfCapturesLitTransformer || selfMightCapturePartnerTransformer) {
@@ -1402,7 +1548,7 @@ function transformerBias(
    * boss control; leading it now removes the card that would otherwise force
    * a duck-or-capture decision on the second club trick. Do not extend this
    * to ♣K/♣A: those are controls, and leading them just gives partner a
-   * bigger card to dump the transformer onto (`gongzhu-1_1_3` T2).
+   * bigger card to dump the transformer onto.
    */
   if (
     facts.leading &&
@@ -1563,8 +1709,8 @@ function partnerLeads(context: PlayDecisionContext, partner: Seat): readonly Car
  * conventions are declared on the immediate first lead after the seat gains
  * the lead: if the seat already led another suit, or diamonds were already
  * seen, a later diamond is an ordinary play and must not be read as the
- * convention. This is `gongzhu-1_1_2`: South's first lead was ♠A (then ♠6),
- * and the later ♦9 was mistakenly treated as the "I hold ♦A" declaration.
+ * convention. For example, a seat that first led ♠A then ♠6 and only later
+ * led ♦9 is not declaring "I hold ♦A".
  */
 function firstDiamondLead(context: PlayDecisionContext, seat: Seat): CardCode | null {
   const tricks = completedTrickPlays(context);
@@ -1955,7 +2101,7 @@ export function evaluateCardWithTaskPlan(
   const reasons: string[] = [];
 
   plan.tasks.forEach((task, index) => {
-    const bias = taskBias(task, context, plan, card, facts);
+    const bias = taskBias(task, context, plan, card, facts, knownPlayed);
     if (bias.score === 0) return;
     const critical =
       task.kind === 'AVOID_PIG' ||
@@ -1969,9 +2115,9 @@ export function evaluateCardWithTaskPlan(
   /*
    * One heart to an opponent is enough to destroy a partner's full red. The
    * generic sell-lit-♥A / dump-negative-heart biases can otherwise outscore
-   * the -140 "other seats take the heart" penalty, which is exactly how
-   * `gongzhu-1_1_5` discarded ♥A to East. Once the partner plan is active,
-   * any heart fed to an opponent carries the whole lost +200/+400 swing.
+   * the -140 "other seats take the heart" penalty and discard ♥A to an
+   * opponent. Once the partner plan is active, any heart fed to an opponent
+   * carries the whole lost +200/+400 swing.
    */
   const partnerCollectingHearts = plan.tasks.some(
     (task) => task.kind === 'HELP_PARTNER_FULL_RED' || task.kind === 'HELP_PARTNER_SLAM',

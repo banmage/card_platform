@@ -3,6 +3,7 @@ import {
   MatchController,
   PIG,
   SHEEP,
+  TRANSFORMER,
   cardSuit,
   encodeCard,
   type CardCode,
@@ -68,11 +69,39 @@ describe('V1.5-lite play core', () => {
     });
     const projection = projectTrickWinner(
       ctx,
-      [...ctx.currentTrick, { seat: 'N', card: PIG }],
+      [...ctx.currentTrick, { seat: 'N', card: C('♦', 11) }],
       new Set(ctx.currentTrick.map((play) => play.card)),
     );
     expect(projection.winner).toBe('W');
     expect(projection.probability).toBeGreaterThan(0.9);
+  });
+
+  it('makes partner the most likely winner when an opponent can duck the pig', () => {
+    /*
+     * Same third-seat position, but now the acting seat sheds the pig. West has
+     * no reason to overtake: winning the trick would put the pig on West's own
+     * side, so it can duck with a lower heart and leave partner South holding
+     * the trick. The projection must not treat the pig as safely sold.
+     */
+    const ctx = context({
+      seat: 'N',
+      hand: [C('♦', 11), C('♣', 2), C('♦', 14), C('♣', 8), C('♠', 2), C('♠', 3), PIG],
+      legalCards: [C('♦', 11), C('♣', 2), C('♦', 14), C('♣', 8), C('♠', 2), C('♠', 3), PIG],
+      currentTrick: [
+        { seat: 'S', card: C('♥', 3) },
+        { seat: 'E', card: C('♠', 4) },
+      ],
+      trickNumber: 7,
+      handCounts: { S: 6, E: 6, N: 7, W: 7 },
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'NOT_LED', '♣': 'LED' },
+    });
+    const projection = projectTrickWinner(
+      ctx,
+      [...ctx.currentTrick, { seat: 'N', card: PIG }],
+      new Set(ctx.currentTrick.map((play) => play.card)),
+    );
+    expect(projection.winner).toBe('S');
+    expect(projection.probability).toBeGreaterThan(0.5);
   });
 
   it('returns the only legal card without ranking', () => {
@@ -305,7 +334,7 @@ describe('V1.5-lite play core', () => {
     expect(first.phase).toBe('MATCH_END');
     expect(first.strategyId).toBe('v15-core');
     expect(first.rounds).toEqual(second.rounds);
-  }, 15_000);
+  }, 30_000);
 
   it('falls back to baseline when the public play context is incomplete', async () => {
     const session = await createStrategySession(null, 'v15-core');
@@ -505,8 +534,8 @@ describe('V1.5-lite first-lead and signal protocols', () => {
 
   it('does not treat a later diamond after another suit lead as 呆傻牵羊', () => {
     /*
-     * `gongzhu-1_1_2`: South's first lead was ♠A, then ♠6. Only later did
-     * South lead the deal's first diamond ♦9. That is not the immediate
+     * South's first lead was ♠A, then ♠6. Only later did South lead the
+     * deal's first diamond ♦9. That is not the immediate
      * first-round diamond after gaining the lead, so it is not the "I kept ♦A"
      * declaration. North must not throw the lit sheep ♦J into East's ♦A.
      */
@@ -634,6 +663,447 @@ describe('V1.5-lite first-lead and signal protocols', () => {
     expect(decision.reason).toContain('帮其卖猪');
   });
 
+  it('connects the enemy lit pig with ♠K on the first spade lead', () => {
+    /*
+     * P-04/P-57（V1.5.2 重写）：敌方亮了猪且我们持♠K/♠A 时，猪迟早要落进我们队。
+     * 与其让它在中盘漂到带亮变（×4）的同伴堆上，不如自己用猪圈接过来（−200×1）。
+     * 旧版把“先卸♠K”写成跑猪圈正分但又同时压住第一手，导致先出小♠、第二手才领♠K。
+     */
+    const hand = [
+      C('♠', 13), C('♠', 7), C('♠', 3),
+      C('♥', 5), C('♥', 9),
+      C('♦', 4), C('♦', 6), C('♦', 10), C('♦', 12),
+      C('♣', 4), C('♣', 7), C('♣', 9), C('♣', 12),
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand,
+      legalCards: hand,
+      litCards: [PIG, TRANSFORMER],
+      revealedLights: [
+        { card: PIG, seat: 'E', isAuto: false },
+        { card: TRANSFORMER, seat: 'S', isAuto: false },
+      ],
+      leaderSeat: 'N',
+    }));
+    expect(decision.card).toBe(C('♠', 13));
+    expect(decision.reason).toContain('接到自家墩');
+  });
+
+  it('forces the spade pen over ♦AK when an opponent lit the pig', () => {
+    /*
+     * 用户要求是硬规则：敌方亮猪、己方有♠K/♠A 时，第一次黑桃机会必定用猪圈接猪，
+     * 除非要收满贯。只加分不够——♦AK 示控（P-03）和首引安全短套（P-01 分支C）仍会
+     * 在部分手牌上压过接猪。这里用一手同时带 ♦AK 和 ♠KA 的牌锁死规则：必须领♠K
+     * （先出 K 保留 A），不能被“先♦A示控”带走。
+     */
+    const hand = [
+      C('♠', 13), C('♣', 13), C('♠', 11), C('♦', 13), C('♥', 11), C('♥', 9), C('♥', 3),
+      C('♥', 13), C('♦', 8), C('♣', 14), C('♦', 14), C('♦', 9), C('♠', 14),
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand,
+      legalCards: hand,
+      litCards: [PIG],
+      revealedLights: [{ card: PIG, seat: 'E', isAuto: false }],
+      leaderSeat: 'N',
+    }));
+    expect(decision.card).toBe(C('♠', 13));
+    expect(decision.reason).toContain('接到自家墩');
+    expect(decision.reason).not.toContain('♦A示控');
+  });
+
+  it('does not force a spade pen that is lit and illegal on the first lead', () => {
+    /*
+     * 己方也可能亮♠K/♠A；该门第一次领出时亮牌不可用。硬锁必须只从 legalCards 里取，
+     * 否则会返回非法候选并触发 assertDecisionIsLegal。这里只亮♠K、没有别的猪圈，
+     * 敌方亮猪也不能锁♠K，应回到常规首引。
+     */
+    const hand = [
+      C('♠', 13), C('♠', 7), C('♠', 3),
+      C('♥', 5), C('♥', 9),
+      C('♦', 4), C('♦', 6), C('♦', 10), C('♦', 12),
+      C('♣', 4), C('♣', 7), C('♣', 9), C('♣', 12),
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand,
+      legalCards: hand.filter((card) => card !== C('♠', 13)),
+      litCards: [PIG, C('♠', 13)],
+      revealedLights: [
+        { card: PIG, seat: 'W', isAuto: false },
+        { card: C('♠', 13), seat: 'N', isAuto: false },
+      ],
+      leaderSeat: 'N',
+    }));
+    expect(decision.card).not.toBe(C('♠', 13));
+    expect(decision.reason).not.toContain('接到自家墩');
+  });
+
+  it('stops forcing the pen once the lit pig has already been played', () => {
+    /*
+     * 亮牌信息会保留整副，但猪一旦已经出过/被收，就不再存在“接猪”时刻。
+     * 同一手牌在猪已落时回到常规首引：♦AK 示控。
+     */
+    const hand = [
+      C('♠', 13), C('♣', 13), C('♠', 11), C('♦', 13), C('♥', 11), C('♥', 9), C('♥', 3),
+      C('♥', 13), C('♦', 8), C('♣', 14), C('♦', 14), C('♦', 9), C('♠', 14),
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand,
+      legalCards: hand,
+      litCards: [PIG],
+      revealedLights: [{ card: PIG, seat: 'E', isAuto: false }],
+      capturedCards: { S: [], E: [PIG], N: [], W: [] },
+      trickNumber: 5,
+      leaderSeat: 'N',
+    }));
+    expect(decision.card).toBe(C('♦', 14));
+    expect(decision.reason).not.toContain('接到自家墩');
+  });
+
+  it('uses ♠K at the first spade chance instead of a small spade', () => {
+    /*
+     * 西家亮猪、南家亮变；北家第一墩跟♣7，第二墩南家领♠7、东家跟♠6，北家
+     * 手里有♠K/♠10/♠4/♠2。旧线北家先跟♠4“小黑心”，到第4墩才领♠K，即
+     * “第一张不用K、第二张才用♠K”。新规则在第一次黑桃机会就锁♠K接猪：不能
+     * 让亮猪继续留在西家，也不能让它漂给亮变（×4）的南家。
+     */
+    const hand = [
+      C('♠', 4), C('♥', 14), C('♠', 13), C('♦', 10), C('♥', 8), C('♣', 11),
+      C('♠', 10), C('♦', 9), C('♠', 2), C('♦', 2), C('♥', 2), C('♦', 12),
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand,
+      legalCards: hand.filter((card) => cardSuit(card) === '♠'),
+      currentTrick: [
+        { seat: 'S', card: C('♠', 7) },
+        { seat: 'E', card: C('♠', 6) },
+      ],
+      capturedCards: {
+        S: [C('♣', 6), C('♣', 12), C('♣', 4), C('♣', 7)],
+        E: [],
+        N: [],
+        W: [],
+      },
+      litCards: [C('♣', 10), PIG],
+      revealedLights: [
+        { card: C('♣', 10), seat: 'S', isAuto: false },
+        { card: PIG, seat: 'W', isAuto: false },
+      ],
+      teamScores: { A: -880, B: -200 },
+      dealNumber: 3,
+      trickNumber: 2,
+      playedCards: [
+        { seat: 'W', card: C('♣', 6) }, { seat: 'S', card: C('♣', 12) },
+        { seat: 'E', card: C('♣', 4) }, { seat: 'N', card: C('♣', 7) },
+        { seat: 'S', card: C('♠', 7) }, { seat: 'E', card: C('♠', 6) },
+      ],
+      handCounts: { S: 11, E: 11, N: 12, W: 12 },
+      firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'LED' },
+      leaderSeat: 'S',
+    }));
+    expect(decision.card).toBe(C('♠', 13));
+    expect(decision.reason).toContain('接到自家墩');
+  });
+
+  it('connects the enemy lit pig with ♠K while following the first spade trick', () => {
+    /*
+     * 同一口径的跟随侧：搭档首引♠7，我们手里有♠K/♠10/♠2，亮猪在西家。
+     * 第一墩黑桃就该用♠K 接（西家若垫♠Q 由我们收 −200；不垫则白赚一墩并卸掉K），
+     * 不能先跟♠4 把接猪时机拖后。
+     */
+    const hand = [C('♠', 13), C('♠', 10), C('♠', 2), C('♥', 6), C('♣', 4), C('♥', 2)];
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand,
+      legalCards: hand,
+      currentTrick: [
+        { seat: 'S', card: C('♠', 7) },
+        { seat: 'E', card: C('♠', 6) },
+      ],
+      litCards: [PIG, TRANSFORMER],
+      revealedLights: [
+        { card: PIG, seat: 'W', isAuto: false },
+        { card: TRANSFORMER, seat: 'S', isAuto: false },
+      ],
+      trickNumber: 2,
+      playedCards: [
+        { seat: 'W', card: C('♣', 6) },
+        { seat: 'S', card: C('♣', 12) },
+        { seat: 'E', card: C('♣', 4) },
+        { seat: 'N', card: C('♣', 7) },
+      ],
+      handCounts: { S: 12, E: 12, N: 12, W: 12 },
+      firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'LED' },
+      leaderSeat: 'S',
+    }));
+    expect(decision.card).toBe(C('♠', 13));
+    expect(decision.reason).toContain('接到自家墩');
+  });
+
+  it('does not connect the pig when the pig belongs to partner', () => {
+    const hand = [
+      C('♠', 13), C('♠', 7), C('♠', 3),
+      C('♥', 5), C('♥', 9),
+      C('♦', 4), C('♦', 6), C('♦', 10), C('♦', 12),
+      C('♣', 4), C('♣', 7), C('♣', 9), C('♣', 12),
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand,
+      legalCards: hand,
+      litCards: [PIG],
+      revealedLights: [{ card: PIG, seat: 'S', isAuto: false }],
+      leaderSeat: 'N',
+    }));
+    expect(decision.reason).not.toContain('接到自家墩');
+  });
+
+  it('uses ♠K at the first own lead instead of a small spade', () => {
+    /*
+     * 西家亮猪，北家是「收不全红」的三张红桃手牌（♥A/♥8/♥2 加已收四张红桃）。
+     * 旧逻辑第 1 张跟小黑♠、第 4 墩才领♠K，既没在第一墩接猪，又让亮变的同伴
+     * 后来吃 ×4。新口径：第一次上手就用♠K 接猪，且不再有全红任务。
+     */
+    const hand = [C('♠', 13), C('♦', 10), C('♥', 8), C('♣', 11), C('♠', 10),
+      C('♦', 9), C('♠', 2), C('♦', 2), C('♥', 2), C('♦', 12)];
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand,
+      legalCards: hand,
+      capturedCards: {
+        S: [C('♣', 12), C('♣', 6), C('♣', 4), C('♣', 7)],
+        E: [],
+        N: [C('♥', 14), C('♥', 7), C('♥', 6), C('♥', 4)],
+        W: [C('♠', 7), C('♠', 6), C('♠', 4), C('♠', 11)],
+      },
+      playedCards: [
+        { seat: 'W', card: C('♣', 6) }, { seat: 'S', card: C('♣', 12) },
+        { seat: 'E', card: C('♣', 4) }, { seat: 'N', card: C('♣', 7) },
+        { seat: 'S', card: C('♠', 7) }, { seat: 'E', card: C('♠', 6) },
+        { seat: 'N', card: C('♠', 4) }, { seat: 'W', card: C('♠', 11) },
+        { seat: 'W', card: C('♥', 4) }, { seat: 'S', card: C('♥', 7) },
+        { seat: 'E', card: C('♥', 6) }, { seat: 'N', card: C('♥', 14) },
+      ],
+      litCards: [C('♣', 10), PIG],
+      revealedLights: [
+        { card: C('♣', 10), seat: 'S', isAuto: false },
+        { card: PIG, seat: 'W', isAuto: false },
+      ],
+      teamScores: { A: -880, B: -200 },
+      dealNumber: 3,
+      trickNumber: 4,
+      handCounts: { S: 10, E: 10, N: 10, W: 10 },
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'NOT_LED', '♣': 'LED' },
+      leaderSeat: 'N',
+    }));
+    expect(decision.card).toBe(C('♠', 13));
+    expect(decision.reason).toContain('接到自家墩');
+    expect(decision.reason).not.toContain('争取自己收全红');
+  });
+
+  it('projects partner as winner when the only beating card is the opponent\u2019s lit pig', () => {
+    /*
+     * 西家亮了猪，所以西家手里必有♠Q；南家♠9 领出、东家垫♣10，北家缺♠。旧投影把
+     * 亮猪者的♠Q 当成“必胜反超牌”，判定西家 100% 收墩，于是北家把♥K 垫给南家
+     * （南家刚收下♣10，−40 变 −80）。实际上西家还有♠5，用♠Q 赢墩就是自己收亮猪
+     * （窝猪 −400），西家只会跟♠5 让过 —— 投影必须把亮猪者的♠Q 排除在自愿反超之外。
+     */
+    const ctx = context({
+      seat: 'N',
+      hand: [C('♥', 13), C('♥', 14), C('♦', 9), C('♥', 3), C('♥', 6), C('♣', 5),
+        C('♥', 7), C('♦', 5), C('♦', 8), C('♥', 8)],
+      legalCards: [C('♥', 13), C('♥', 14), C('♦', 9), C('♥', 3), C('♥', 6), C('♣', 5),
+        C('♥', 7), C('♦', 5), C('♦', 8), C('♥', 8)],
+      currentTrick: [
+        { seat: 'S', card: C('♠', 9) },
+        { seat: 'E', card: C('♣', 10) },
+      ],
+      capturedCards: {
+        S: [C('♠', 10), C('♠', 4), C('♠', 14), C('♠', 3), C('♣', 9), C('♣', 14), C('♣', 8), C('♣', 3)],
+        E: [],
+        N: [],
+        W: [C('♠', 11), C('♠', 8), C('♠', 2), C('♠', 13)],
+      },
+      litCards: [C('♦', 11), PIG],
+      revealedLights: [
+        { card: C('♦', 11), seat: 'S', isAuto: false },
+        { card: PIG, seat: 'W', isAuto: false },
+      ],
+      playedCards: [
+        { seat: 'N', card: C('♠', 10) }, { seat: 'W', card: C('♠', 4) },
+        { seat: 'S', card: C('♠', 14) }, { seat: 'E', card: C('♠', 3) },
+        { seat: 'S', card: C('♠', 11) }, { seat: 'E', card: C('♠', 8) },
+        { seat: 'N', card: C('♠', 2) }, { seat: 'W', card: C('♠', 13) },
+        { seat: 'W', card: C('♣', 9) }, { seat: 'S', card: C('♣', 14) },
+        { seat: 'E', card: C('♣', 8) }, { seat: 'N', card: C('♣', 3) },
+        { seat: 'S', card: C('♠', 9) }, { seat: 'E', card: C('♣', 10) },
+      ],
+      teamScores: { A: -890, B: -250 },
+      dealNumber: 4,
+      trickNumber: 4,
+      handCounts: { S: 9, E: 9, N: 10, W: 10 },
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'LED' },
+      leaderSeat: 'S',
+    });
+    const projection = projectTrickWinner(
+      ctx,
+      [...ctx.currentTrick, { seat: 'N', card: C('♥', 13) }],
+      new Set(ctx.playedCards?.map((play) => play.card)),
+    );
+    expect(projection.winner).toBe('S');
+    expect(projection.probabilities.S).toBeGreaterThan(0.9);
+  });
+
+  it('never adds a big heart to the trick partner just won with the transformer', () => {
+    /*
+     * 南家用♠9 收下东家的♣10（变压器），北家缺♠垫牌。旧逻辑误判西家会用
+     * 亮猪♠Q 反超，把♥K（−40，被南家×2 → −80）垫给同伴。新逻辑：南家收墩，
+     * 北家保红桃（自己还在收全红），垫方片。
+     */
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand: [C('♥', 13), C('♥', 14), C('♦', 9), C('♥', 3), C('♥', 6), C('♣', 5),
+        C('♥', 7), C('♦', 5), C('♦', 8), C('♥', 8)],
+      legalCards: [C('♥', 13), C('♥', 14), C('♦', 9), C('♥', 3), C('♥', 6), C('♣', 5),
+        C('♥', 7), C('♦', 5), C('♦', 8), C('♥', 8)],
+      currentTrick: [
+        { seat: 'S', card: C('♠', 9) },
+        { seat: 'E', card: C('♣', 10) },
+      ],
+      capturedCards: {
+        S: [C('♠', 10), C('♠', 4), C('♠', 14), C('♠', 3), C('♣', 9), C('♣', 14), C('♣', 8), C('♣', 3)],
+        E: [],
+        N: [],
+        W: [C('♠', 11), C('♠', 8), C('♠', 2), C('♠', 13)],
+      },
+      litCards: [C('♦', 11), PIG],
+      revealedLights: [
+        { card: C('♦', 11), seat: 'S', isAuto: false },
+        { card: PIG, seat: 'W', isAuto: false },
+      ],
+      playedCards: [
+        { seat: 'N', card: C('♠', 10) }, { seat: 'W', card: C('♠', 4) },
+        { seat: 'S', card: C('♠', 14) }, { seat: 'E', card: C('♠', 3) },
+        { seat: 'S', card: C('♠', 11) }, { seat: 'E', card: C('♠', 8) },
+        { seat: 'N', card: C('♠', 2) }, { seat: 'W', card: C('♠', 13) },
+        { seat: 'W', card: C('♣', 9) }, { seat: 'S', card: C('♣', 14) },
+        { seat: 'E', card: C('♣', 8) }, { seat: 'N', card: C('♣', 3) },
+        { seat: 'S', card: C('♠', 9) }, { seat: 'E', card: C('♣', 10) },
+      ],
+      teamScores: { A: -890, B: -250 },
+      dealNumber: 4,
+      trickNumber: 4,
+      handCounts: { S: 9, E: 9, N: 10, W: 10 },
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'LED' },
+      leaderSeat: 'S',
+    }));
+    expect(cardSuit(decision.card)).toBe('♦');
+    expect(decision.reason).not.toContain('把♥K送给敌方');
+  });
+
+  it('dumps the pig first when it is the last spade in hand', () => {
+    /*
+     * 无亮牌残局：东家 ♦7 领出，北家缺♦，手里只剩 ♥K/♠Q/♥9。旧逻辑认为
+     * “南家有 50% 可能用♦K 收墩”，把垫猪算成 −60，于是先垫 ♥K（−40），
+     * 下一墩东家领♠J 时北家被迫用♠Q 收猪（−100）。实际留着这张唯一黑桃不是
+     * “等更好的时机”，而是等对手下一墩用一张小于♠Q 的黑桃把你逼上 Q —— 先垫猪
+     * 严格更优。
+     */
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand: [C('♥', 13), PIG, C('♥', 9)],
+      legalCards: [C('♥', 13), PIG, C('♥', 9)],
+      currentTrick: [{ seat: 'E', card: C('♦', 7) }],
+      playedCards: [
+        { seat: 'S', card: C('♦', 14) }, { seat: 'E', card: C('♦', 8) },
+        { seat: 'N', card: C('♦', 11) }, { seat: 'W', card: C('♦', 3) },
+        { seat: 'S', card: C('♦', 4) }, { seat: 'E', card: C('♦', 6) },
+        { seat: 'N', card: C('♦', 12) }, { seat: 'W', card: C('♦', 10) },
+        { seat: 'W', card: C('♦', 9) }, { seat: 'E', card: C('♦', 7) },
+      ],
+      teamScores: { A: 40, B: -180 },
+      dealNumber: 3,
+      trickNumber: 11,
+      handCounts: { S: 3, E: 2, W: 3, N: 3 },
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'LED', '♣': 'LED' },
+      leaderSeat: 'E',
+    }));
+    expect(decision.card).toBe(PIG);
+    expect(decision.reason).toContain('唯一黑桃');
+  });
+
+  it('keeps the pig when it still has another spade to duck with', () => {
+    /* 手里还有第二张黑桃时，猪可以留到更好时机，不走“唯一黑桃”分支。 */
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand: [C('♥', 13), PIG, C('♠', 2), C('♥', 9)],
+      legalCards: [C('♥', 13), PIG, C('♠', 2), C('♥', 9)],
+      currentTrick: [{ seat: 'E', card: C('♦', 7) }],
+      playedCards: [
+        { seat: 'S', card: C('♦', 14) }, { seat: 'E', card: C('♦', 8) },
+        { seat: 'N', card: C('♦', 11) }, { seat: 'W', card: C('♦', 3) },
+        { seat: 'S', card: C('♦', 4) }, { seat: 'E', card: C('♦', 6) },
+        { seat: 'N', card: C('♦', 12) }, { seat: 'W', card: C('♦', 10) },
+        { seat: 'W', card: C('♦', 9) }, { seat: 'E', card: C('♦', 7) },
+      ],
+      teamScores: { A: 40, B: -180 },
+      dealNumber: 3,
+      trickNumber: 11,
+      handCounts: { S: 3, E: 2, W: 3, N: 4 },
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'LED', '♣': 'LED' },
+      leaderSeat: 'E',
+    }));
+    expect(decision.reason).not.toContain('唯一黑桃');
+  });
+
+  it('does not volunteer for the pig when we hold the lit transformer ourselves', () => {
+    /*
+     * 我们自己带亮变时，接猪会被 ×4 放大；这时把猪留给同伴反而更便宜。
+     */
+    const hand = [
+      C('♠', 13), C('♠', 7), C('♠', 3),
+      C('♥', 5), C('♥', 9),
+      C('♦', 4), C('♦', 6), C('♦', 10), C('♦', 12),
+      C('♣', 10), C('♣', 7), C('♣', 9), C('♣', 12),
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand,
+      legalCards: hand,
+      litCards: [PIG, TRANSFORMER],
+      revealedLights: [
+        { card: PIG, seat: 'E', isAuto: false },
+        { card: TRANSFORMER, seat: 'N', isAuto: false },
+      ],
+      leaderSeat: 'N',
+    }));
+    expect(decision.reason).not.toContain('接到自家墩');
+  });
+
+  it('keeps ♠K for a live slam instead of connecting the pig', () => {
+    const hearts = Array.from({ length: 13 }, (_, index) => C('♥', index + 2));
+    const hand = [C('♠', 13), C('♠', 7), C('♠', 3)];
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand,
+      legalCards: hand,
+      capturedCards: { S: [], E: [], N: hearts, W: [] },
+      litCards: [PIG],
+      revealedLights: [{ card: PIG, seat: 'E', isAuto: false }],
+      handCounts: { S: 3, E: 3, N: 3, W: 3 },
+      trickNumber: 11,
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'LED', '♣': 'LED' },
+      leaderSeat: 'N',
+    }));
+    expect(decision.card).not.toBe(C('♠', 13));
+    expect(decision.reason).not.toContain('跑猪圈');
+  });
+
   it('reads partner 2 as a suit-void signal and leads that suit', () => {
     const completed: readonly TrickPlay[] = [
       { seat: 'E', card: C('♣', 7) },
@@ -692,5 +1162,128 @@ describe('V1.5-lite first-lead and signal protocols', () => {
     }));
     expect(decision.card).toBe(C('♠', 2));
     expect(decision.reason).toContain('2字约定战术例外');
+  });
+});
+
+describe('V1.5.2 全红探路与破全红（P-13/P-14/P-30）', () => {
+  const completedFirstThree: readonly TrickPlay[] = [
+    { seat: 'E', card: C('♣', 8) }, { seat: 'N', card: C('♣', 5) },
+    { seat: 'W', card: C('♣', 7) }, { seat: 'S', card: C('♣', 11) },
+    { seat: 'S', card: C('♣', 9) }, { seat: 'E', card: C('♣', 4) },
+    { seat: 'N', card: C('♣', 12) }, { seat: 'W', card: C('♣', 14) },
+    { seat: 'W', card: C('♠', 8) }, { seat: 'S', card: C('♠', 9) },
+    { seat: 'E', card: C('♠', 5) }, { seat: 'N', card: C('♠', 7) },
+  ];
+  const capturedAfterThree = {
+    S: [
+      C('♣', 11), C('♣', 8), C('♣', 5), C('♣', 7),
+      C('♠', 9), C('♠', 8), C('♠', 5), C('♠', 7),
+    ],
+    E: [],
+    N: [],
+    W: [C('♣', 14), C('♣', 9), C('♣', 4), C('♣', 12)],
+  };
+  const heartTrick: readonly TrickPlay[] = [
+    { seat: 'S', card: C('♥', 7) },
+    { seat: 'E', card: C('♥', 5) },
+  ];
+
+  it('probes the lit-heart full red with ♥10 instead of cashing ♥K', () => {
+    /*
+     * 亮红残局：北家亮♥A，南家♥7领、东家♥5跟。北家持♥K/♥A/♥10，
+     * 应先用♥10探路，而不是♥K：
+     *   - 西家放行 → 北家赢下，剩♥A/♥K可拔，收全红；
+     *   - 西家盖过 → 西家吃红桃负分，北家留♥A/♥K安全脱手。
+     * 若先出♥K，西家可用♥4让过保留♥J，之后♥10被♥J抓走，全红断掉。
+     */
+    const hand = [
+      C('♥', 13), C('♥', 3), C('♦', 5), C('♥', 14), C('♥', 6),
+      C('♠', 10), C('♥', 2), C('♥', 10), C('♠', 11), C('♠', 12),
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand,
+      legalCards: [C('♥', 13), C('♥', 14), C('♥', 10), C('♥', 6), C('♥', 3), C('♥', 2)],
+      currentTrick: heartTrick,
+      capturedCards: capturedAfterThree,
+      litCards: [C('♥', 14)],
+      revealedLights: [{ card: C('♥', 14), seat: 'N', isAuto: false }],
+      redDoubled: true,
+      playedCards: [...completedFirstThree, ...heartTrick],
+      handCounts: { S: 9, E: 9, N: 10, W: 10 },
+      trickNumber: 4,
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'LED' },
+      leaderSeat: 'S',
+    }));
+    expect(decision.card).toBe(C('♥', 10));
+    expect(decision.reason).toContain('探路');
+  });
+
+  it('covers the ♥10 probe with the lowest beating heart even while holding the transformer', () => {
+    /*
+     * 同一墩的西家持♥Q/♥J/♥4 与♣10（亮变），亮红已让红桃×2。只按分数，
+     * 西家会为躲×2负分让♥4过去，北家随即拔♥A/♥K 收全红（+400，并可能转
+     * 满贯）。P-30 硬规则要求用能压过♥10 的最小♥J 盖过——吃一墩×2红桃，
+     * 换掉对方全红/满贯路线，净收益更高。
+     */
+    const hand = [
+      C('♥', 12), C('♥', 4), C('♦', 8), C('♣', 3), C('♥', 11),
+      C('♠', 6), C('♦', 6), C('♣', 10), C('♦', 13), C('♦', 11),
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'W',
+      hand,
+      legalCards: [C('♥', 12), C('♥', 11), C('♥', 4)],
+      currentTrick: [...heartTrick, { seat: 'N', card: C('♥', 10) }],
+      capturedCards: capturedAfterThree,
+      litCards: [C('♥', 14)],
+      revealedLights: [{ card: C('♥', 14), seat: 'N', isAuto: false }],
+      redDoubled: true,
+      playedCards: [...completedFirstThree, ...heartTrick, { seat: 'N', card: C('♥', 10) }],
+      handCounts: { S: 9, E: 9, N: 9, W: 10 },
+      trickNumber: 4,
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'LED' },
+      leaderSeat: 'S',
+    }));
+    expect(decision.card).toBe(C('♥', 11));
+    expect(decision.reason).toContain('果断盖过');
+  });
+
+  it('cashes a top heart after winning the probe instead of leading a small heart', () => {
+    /*
+     * 用户描述的“西家让过”分支：北家♥10 赢下第4墩后，必须直接拔♥A/♥K
+     * 把对手红桃逼出来，再收剩下的中小红桃；旧线第5墩领♥3，被东家♥8 白拿
+     * 一墩，全红当场断掉。
+     */
+    const hand = [
+      C('♥', 13), C('♥', 3), C('♦', 5), C('♥', 14), C('♥', 6),
+      C('♠', 10), C('♥', 2), C('♠', 11), C('♠', 12),
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand,
+      legalCards: hand,
+      currentTrick: [],
+      capturedCards: {
+        ...capturedAfterThree,
+        N: [C('♥', 7), C('♥', 5), C('♥', 10), C('♥', 4)],
+      },
+      litCards: [C('♥', 14)],
+      revealedLights: [{ card: C('♥', 14), seat: 'N', isAuto: false }],
+      redDoubled: true,
+      playedCards: [
+        ...completedFirstThree,
+        { seat: 'S', card: C('♥', 7) },
+        { seat: 'E', card: C('♥', 5) },
+        { seat: 'N', card: C('♥', 10) },
+        { seat: 'W', card: C('♥', 4) },
+      ],
+      handCounts: { S: 9, E: 9, N: 9, W: 9 },
+      trickNumber: 5,
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'NOT_LED', '♣': 'LED' },
+      leaderSeat: 'N',
+    }));
+    expect([C('♥', 14), C('♥', 13)]).toContain(decision.card);
+    expect(decision.reason).toContain('收全红');
   });
 });

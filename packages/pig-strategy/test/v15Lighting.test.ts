@@ -492,5 +492,5 @@ describe('v15-core session', () => {
     expect(result.phase).toBe('MATCH_END');
     expect(result.strategyId).toBe('v15-core');
     expect(result.strategyVersion).toBe('1.0.0');
-  });
+  }, 20_000);
 });

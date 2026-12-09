@@ -38,7 +38,7 @@ function v15Decision(card: CardCode = SPADE_8): PlayDecision {
     card,
     reason:
       'V1.5-lite 出牌：姿态=OWN_SURGE，领出，选择♠8；' +
-      'P-01 分支A：非猪黑桃首引，示 S 无困难；参数版本：V1.5.1-lite',
+      'P-01 分支A：非猪黑桃首引，示 S 无困难；参数版本：V1.5.2-lite',
   };
 }
 
@@ -69,7 +69,7 @@ describe('recommendation explanation', () => {
     expect(context['关键牌判断']).toContain('推荐牌不是关键牌');
     expect(context['关键牌判断']).toContain('手中关键牌：羊');
     expect(context['关键牌判断']).toContain('场上已亮关键牌：猪、红桃A、变压器');
-    expect(context['猪头']).toBe('己方 1 / 敌方 2');
+    expect(context['猪头']).toBeUndefined();
   });
 
   it('keeps the baseline reason readable when it has no V1.5 rules', () => {

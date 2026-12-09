@@ -18,8 +18,11 @@ export default defineConfig({
     },
   },
   server: {
-    host: '0.0.0.0',
+    // '::' 在 Linux 上是双栈通配（net.ipv6.bindv6only=0），同时接受 IPv4 与 IPv6，
+    // 避免浏览器把 localhost 解析成 ::1 时连接被拒；局域网也可直接访问 http://<本机IP>:5173/。
+    host: '::',
     port: 5173,
+    strictPort: true,
   },
   build: {
     outDir: 'dist',

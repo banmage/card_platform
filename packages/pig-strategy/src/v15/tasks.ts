@@ -22,6 +22,7 @@ import {
   originalHandSpadeCount,
   projectTrickWinner,
   suitLength,
+  unseenSuitCards,
 } from './evaluate';
 import { evaluateLightingPosture, type PostureKind } from './posture';
 
@@ -106,6 +107,14 @@ export const TASK_PRIORITY = {
    * control and the voids never get created.
    */
   CLEAR_PIG_EXIT: 610,
+  /**
+   * A lit-pig opponent is provably down to the single pig in spades. Leading
+   * any lower spade forces it to follow with ♠Q and win the trick, scoring the
+   * 窝猪 -400 against the opponent. That is a full scoring swing, so the forced
+   * route must outrank ordinary avoidance/heart tasks and be executed as the
+   * primary plan instead of drifting into an unrelated lead.
+   */
+  PUSH_PIG_FORCE_CAPTURE: 760,
   PUSH_PIG_TO_OPPONENT: 420,
   CAPTURE_OPP_SHEEP: 400,
   AVOID_PIG: 520,
@@ -195,6 +204,37 @@ function selfStuckPigRisk(
   if (!lit.has(PIG) || !context.hand.includes(PIG)) return false;
   if (!lightsBySeat[seat].includes(PIG)) return false;
   return originalHandSpadeCount(context, seat) !== 1;
+}
+
+/**
+ * True when an opponent lit the pig, still owns it, and public card counting
+ * proves that ♠Q is the only spade left outside our hand. In that position any
+ * spade lead below ♠Q forces the pig holder to follow with ♠Q and win the
+ * trick, so the pig goes back to the opponent.
+ *
+ * `stuck` distinguishes 窝猪 (-400) from the single-spade exception (-200):
+ * the target's original spade count is its publicly shown spades plus the
+ * remaining ♠Q. The check uses only our hand, played/captured cards and the
+ * revealed light. If any other spade is still unseen it may be in the holder's
+ * hand, so the self-capture is not forced and the task must not pretend so.
+ */
+function forcedPigSelfCapture(
+  context: PlayDecisionContext,
+  target: Seat,
+  lightsBySeat: Readonly<Record<Seat, readonly CardCode[]>>,
+): { readonly forced: boolean; readonly stuck: boolean } {
+  if (context.currentTrick.length > 0) return { forced: false, stuck: false };
+  if (context.hand.includes(PIG)) return { forced: false, stuck: false };
+  if (!lightsBySeat[target].includes(PIG)) return { forced: false, stuck: false };
+  const known = knownPlayedSet(context.playedCards ?? [], context.capturedCards);
+  const unseenSpades = unseenSuitCards('♠', context.hand, known);
+  if (unseenSpades.length !== 1 || unseenSpades[0] !== PIG) {
+    return { forced: false, stuck: false };
+  }
+  const playedSpades = (context.playedCards ?? []).filter(
+    (play) => play.seat === target && cardSuit(play.card) === '♠',
+  ).length;
+  return { forced: true, stuck: playedSpades + 1 > 1 };
 }
 
 function ownLeadFacts(context: PlayDecisionContext): {
@@ -337,6 +377,45 @@ function makeTask(
   };
 }
 
+/**
+ * 自收全红的硬可行性判据。
+ *
+ * 全红要求把本副剩余的红桃全部收进自己的墩里；一墩红桃由本墩最大的红桃赢下，
+ * 所以我出的每一张红桃都必须压住对手当时剩下的最大红桃，而一墩最多同时带走
+ * 对手三张红桃。按“我的红桃从大到小 + 对手红桃从大到小”做贪心配对即可：
+ *
+ *   H[0] > U[0]，H[1] > U[3]，H[2] > U[6] …
+ *
+ * 配不上且手里红桃用完仍有对手红桃，就永远收不齐。例如手里只剩 ♥A/♥8/♥2，
+ * 而未现红桃里还有 ♥K/♥Q/♥J…，♥8 压不住其中任何一张，就不能把“已收 4 张
+ * 红桃”当成继续收全红的活计划。
+ */
+function canStillSweepHearts(
+  ownRanks: readonly number[],
+  unseenRanks: readonly number[],
+): boolean {
+  const mine = [...ownRanks].sort((left, right) => right - left);
+  const theirs = [...unseenRanks].sort((left, right) => right - left);
+  let cursor = 0;
+  for (const rank of mine) {
+    if (cursor >= theirs.length) return true;
+    if (rank <= theirs[cursor]) return false;
+    cursor += 3;
+  }
+  return cursor >= theirs.length;
+}
+
+/** 仍未出现、也不在自己手里的红桃牌面（队伍人数固定，公开可算）。 */
+function unseenHeartRanks(
+  context: PlayDecisionContext,
+  seat: Seat,
+): number[] {
+  const known = knownPlayedSet(context.playedCards ?? [], context.capturedCards);
+  return HEART_CARDS
+    .filter((card) => !context.hand.includes(card) && !known.has(card))
+    .map((card) => cardRank(card));
+}
+
 function fullRedFacts(
   target: Seat,
   seat: Seat,
@@ -355,6 +434,13 @@ function fullRedFacts(
    */
   readonly blockedByOwnHearts: boolean;
   /**
+   * Our own hand still holds ♥A. An opponent can never capture that card
+   * through normal play: playing it wins the heart trick for us, and only a
+   * voluntary off-suit discard could hand it over. Keeping it is therefore a
+   * hard block on the opponent's full red, not a reason to cash it.
+   */
+  readonly blockedByOurHeartA: boolean;
+  /**
    * Broader credibility gate for a partner full-red. Four captured hearts with
    * seven still in the other hands is not a live plan just because no single
    * high-heart blocker exists.
@@ -372,6 +458,7 @@ function fullRedFacts(
       captured,
       relevant: true,
       blockedByOwnHearts: false,
+      blockedByOurHeartA: false,
       notCredible: false,
     };
   }
@@ -382,6 +469,26 @@ function fullRedFacts(
       captured,
       relevant: true,
       blockedByOwnHearts: false,
+      blockedByOurHeartA: false,
+      notCredible: false,
+    };
+  }
+  /*
+   * An opponent's full red is already impossible while our hand holds ♥A:
+   * only we can win a trick with it, and nothing forces us to discard it
+   * off-suit. The old logic treated "we hold high hearts" as a break resource
+   * and rewarded cashing ♥A onto the target's ♥Q, even though ♥A itself was
+   * the hard block. Do not let BREAK_OPP_FULL_RED justify giving that card
+   * away/self-capturing it while the target is far from 13.
+   */
+  if (target !== seat && !isTeammate(seat, target) && context.hand.includes(HEART_A)) {
+    return {
+      status: 'IMPOSSIBLE',
+      probability: 0,
+      captured,
+      relevant: true,
+      blockedByOwnHearts: false,
+      blockedByOurHeartA: true,
       notCredible: false,
     };
   }
@@ -402,10 +509,15 @@ function fullRedFacts(
    * would still have to win most of the remaining hearts from the opponents.
    * When almost every heart partner still needs is already in our hand, those
    * cards are exactly what we can shed onto partner's winning tricks: holding
-   * them is the resource, not the obstacle. This is the recorded
-   * `gongzhu-1_1_5` position where South has captured seven hearts and North
-   * holds the other five (♥A/♥J/♥10/♥5/♥3); marking the partner plan
-   * impossible made North dump ♥A to East and break the all-red.
+   * them is the resource, not the obstacle. For example, when partner has
+   * captured seven hearts and we hold the other five, marking the partner plan
+   * impossible would make us dump ♥A to an opponent and break the all-red.
+   *
+   * Only a *partner* plan is suppressed this way. For an opponent target our
+   * high hearts are not a blocker but the only way to break the run: when the
+   * opponent probes with ♥10/♥J we can choose to cover and take the trick.
+   * Marking an opponent's full red "impossible" just because we hold ♥Q/♥J
+   * makes us duck ♥10 and lets the target cash ♥A/♥K for the all-red.
    */
   const unseenHearts = 13 - captured - ownHandHearts.length;
   const ownHeartsAreFeedable =
@@ -414,16 +526,16 @@ function fullRedFacts(
     unseenHearts <= ownHandHearts.length;
   const blockedByOwnHearts =
     target !== seat &&
+    isTeammate(seat, target) &&
     ownHighHearts >= 2 &&
     targetHighHearts <= 1 &&
     !ownHeartsAreFeedable;
 
   /*
-   * Counting only already-captured hearts overstates a partner full-red. In
-   * `gongzhu-1_1_3` T7 South had captured four hearts while North still held
-   * ♥A/♥8 and East/West held six more; the old code treated that as a live
-   * plan because North had only one high heart. The bogus task led North to
-   * keep ♥A and later win the trick on which South shed the lit pig.
+   * Counting only already-captured hearts overstates a partner full-red. Four
+   * captured hearts while the other hands still hold most of the suit is not a
+   * live plan just because partner has one high heart. The bogus task makes us
+   * keep ♥A and later win the trick on which partner sheds the lit pig.
    *
    * A partner plan is credible when most hearts are already under our combined
    * control (captured by partner, in our hand to feed, or in the current heart
@@ -457,7 +569,19 @@ function fullRedFacts(
     !litHeartA &&
     targetHighHearts < 2 &&
     !currentTrickHighHeartByTarget;
-  const notCredible = blockedByOwnHearts || partnerFullRedNotCredible;
+  /*
+   * 自收全红不能只看“已经收了几张红桃”。剩余红桃在别人手里时，我必须一张张用更大
+   * 的红桃赢下来；手里没有能压住未现大红桃的牌，全红就永远不会发生。这里用
+   * `canStillSweepHearts` 做硬可行性判断，避免把只有三张红桃、且压不住未现大牌
+   * 的手牌当成活的全红计划（那会连带让它留着 ♥A、最后用 ♠K 收下亮猪）。
+   */
+  const ownFullRedImpossible =
+    target === seat &&
+    !canStillSweepHearts(
+      ownHandHearts.map((card) => cardRank(card)),
+      unseenHeartRanks(context, seat),
+    );
+  const notCredible = blockedByOwnHearts || partnerFullRedNotCredible || ownFullRedImpossible;
 
   const remaining = context.handCounts?.[seat] ?? context.hand.length;
   let probability = 0.03 + captured * 0.07 + controls * 0.05 + (litHeartA ? 0.12 : 0);
@@ -471,7 +595,15 @@ function fullRedFacts(
     litHeartA ||
     (target === seat && ownHandHearts.length >= 4)
   );
-  return { status: 'ACTIVE', probability, captured, relevant, blockedByOwnHearts, notCredible };
+  return {
+    status: 'ACTIVE',
+    probability,
+    captured,
+    relevant,
+    blockedByOwnHearts,
+    blockedByOurHeartA: false,
+    notCredible,
+  };
 }
 
 function slamFacts(
@@ -640,9 +772,11 @@ export function buildTaskPlan(context: PlayDecisionContext): TaskPlan {
         remainingTricks,
         posture,
         'IMPOSSIBLE',
-        fullRed.blockedByOwnHearts
-          ? `${opponent}家收全红概率极低：己方持有高红桃`
-          : `${opponent}家收全红已不可能`,
+        fullRed.blockedByOurHeartA
+          ? `${opponent}家收全红已不可能：♥A 在我方手里，敌方拿不到`
+          : fullRed.blockedByOwnHearts
+            ? `${opponent}家收全红概率极低：己方持有高红桃`
+            : `${opponent}家收全红已不可能`,
       ));
     }
   }
@@ -800,16 +934,23 @@ export function buildTaskPlan(context: PlayDecisionContext): TaskPlan {
   if (pigOwner === null && (opponentLitPig !== undefined || pigInTrick)) {
     const target = opponentLitPig ??
       (pigWinner !== null && opponents.includes(pigWinner) ? pigWinner : opponents[0]);
+    const forceSelfCapture = opponentLitPig !== undefined
+      ? forcedPigSelfCapture(context, opponentLitPig, lightsBySeat)
+      : { forced: false, stuck: false };
     push(makeTask(
       'PUSH_PIG_TO_OPPONENT',
       target,
       seat,
-      TASK_PRIORITY.PUSH_PIG_TO_OPPONENT,
+      forceSelfCapture.forced
+        ? TASK_PRIORITY.PUSH_PIG_FORCE_CAPTURE
+        : TASK_PRIORITY.PUSH_PIG_TO_OPPONENT,
       1,
       remainingTricks,
       posture,
       'ACTIVE',
-      `拱猪给敌方${target}，避免己方收猪`,
+      forceSelfCapture.forced
+        ? `拱猪给敌方${target}：其亮猪为最后一门黑桃，领小♠逼其自收${forceSelfCapture.stuck ? '窝猪（-400）' : '猪（-200，单张例外）'}`
+        : `拱猪给敌方${target}，避免己方收猪`,
       ['♠'],
     ));
   }

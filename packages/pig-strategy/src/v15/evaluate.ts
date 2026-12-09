@@ -372,15 +372,28 @@ export function projectTrickWinner(
   }
 
   const leadSuit = cardSuit(candidateTrick[0].card);
+  const seen = new Set(knownPlayed);
+  for (const play of candidateTrick) seen.add(play.card);
+  const unseenLead = unseenSuitCards(leadSuit, context.hand, seen);
   const winRank = Math.max(
     ...candidateTrick
       .filter((play) => cardSuit(play.card) === leadSuit)
       .map((play) => cardRank(play.card)),
   );
-  const seen = new Set(knownPlayed);
-  for (const play of candidateTrick) seen.add(play.card);
-  const beating = unseenSuitCards(leadSuit, context.hand, seen)
-    .filter((card) => cardRank(card) > winRank);
+  /*
+   * 亮猪者的♠Q 不是“自愿”的可压牌。谁亮猪谁持♠Q，用它在黑桃墩上赢牌就是自己收
+   * 亮猪（−400 窝猪，单张例外除外），公开信息（亮牌者 + 原始黑桃数）足以判断。
+   * 若把它算成 guaranteed beater，投影会认定亮猪者 100% 反超，从而把“本轮赢家”
+   * 从同伴错判成敌方：亮猪者明明可以用更小的同门牌让过，旧投影却让队友以为它
+   * 必胜，于是把大红桃垫给已经收下变压器（×2）的同伴。
+   */
+  const pigLighter = (context.revealedLights ?? []).find((light) => light.card === PIG)?.seat;
+  const pigIsForcedOnly = pigLighter !== undefined &&
+    originalHandSpadeCount(context, pigLighter) !== 1;
+  const beating = unseenLead.filter(
+    (card) => cardRank(card) > winRank && !(card === PIG && pigIsForcedOnly),
+  );
+  const ducking = unseenLead.filter((card) => cardRank(card) < winRank);
 
   const lastSeat = candidateTrick[candidateTrick.length - 1].seat;
   const lastIndex = SEATS.indexOf(lastSeat);
@@ -435,6 +448,62 @@ export function projectTrickWinner(
   );
   const totalSlots = nonVoid.reduce((sum, seat) => sum + counts[seat], 0);
   const beatingCount = hiddenBeating.length;
+
+  /*
+   * The pig changes the incentive to win. When the pig is in the trick and our
+   * side is currently winning, an opponent who overtakes would take the pig
+   * itself, so it will duck unless it is forced to follow with a higher card.
+   * The generic "who can beat the current winner" projection ignores that and
+   * makes our own lit pig look safely sold to an opponent; the pig holder can
+   * then discard the lit ♠Q onto a partner's winning card and self-capture the
+   * 窝猪. Model only the forced-beat branch: a pending opponent stays out
+   * when it is void or holds any lower lead-suit card, and is forced only when
+   * every lead-suit card it holds outranks the current winner.
+   */
+  const pigInTrick = candidateTrick.some(({ card }) => card === PIG);
+  if (pigInTrick && isTeammate(context.seat, currentWinner)) {
+    const forced = new Map<Seat, number>();
+    let staysWithOurSide = 1;
+    for (const seat of pending) {
+      if (isTeammate(context.seat, seat)) continue;
+      let probability = 0;
+      if (
+        !shownVoidIn(context, seat, leadSuit) &&
+        counts[seat] > 0 &&
+        totalSlots > 0
+      ) {
+        const handSize = counts[seat];
+        const denominator = combinations(totalSlots, handSize);
+        if (denominator > 0) {
+          const noDuck = combinations(totalSlots - ducking.length, handSize);
+          const noLead = combinations(
+            totalSlots - ducking.length - beating.length,
+            handSize,
+          );
+          probability = Math.max(0, Math.min(1, (noDuck - noLead) / denominator));
+        }
+      }
+      forced.set(seat, probability);
+      staysWithOurSide *= 1 - probability;
+    }
+    probabilities[currentWinner] = staysWithOurSide;
+    const forcedTotal = [...forced.values()].reduce((sum, value) => sum + value, 0);
+    if (forcedTotal > 0) {
+      for (const [seat, probability] of forced) {
+        probabilities[seat] =
+          (1 - staysWithOurSide) * (probability / forcedTotal);
+      }
+    }
+    const winner = SEATS.reduce(
+      (best, seat) => (probabilities[seat] > probabilities[best] ? seat : best),
+      currentWinner,
+    );
+    return {
+      winner,
+      probability: probabilities[winner],
+      probabilities,
+    };
+  }
 
   let noBeat = 1;
   const beat = new Map<Seat, number>();

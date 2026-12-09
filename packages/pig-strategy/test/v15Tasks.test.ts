@@ -53,8 +53,8 @@ describe('V1.5 task planner', () => {
   it('ranks breaking an opponent full-red above ordinary avoidance', () => {
     const plan = buildTaskPlan(context({
       seat: 'W',
-      hand: [C('♥', 14), C('♥', 2)],
-      legalCards: [C('♥', 14), C('♥', 2)],
+      hand: [C('♥', 13), C('♥', 2)],
+      legalCards: [C('♥', 13), C('♥', 2)],
       capturedCards: { S: [], E: [], N: [C('♥', 8), C('♥', 9)], W: [] },
       handCounts: { S: 3, E: 3, N: 3, W: 2 },
       trickNumber: 4,
@@ -68,24 +68,202 @@ describe('V1.5 task planner', () => {
     );
   });
 
+  it('keeps an opponent full-red live when our high hearts are the cover, not a blocker', () => {
+    /*
+     * 北家亮♥A、西家持♥Q/♥J 时：旧逻辑把“我方有高红桃”当成对方全红
+     * “不可信”的证明，直接不生成 BREAK_OPP_FULL_RED，西家于是用♥4 让过
+     * ♥10，北家连拔♥A/♥K 收全红。对敌方全红来说，高红桃是唯一的盖牌
+     * 资源，不能用来否定威胁。
+     */
+    const plan = buildTaskPlan(context({
+      seat: 'W',
+      hand: [C('♥', 12), C('♥', 11), C('♥', 4), C('♠', 6)],
+      legalCards: [C('♥', 12), C('♥', 11), C('♥', 4)],
+      litCards: [C('♥', 14)],
+      revealedLights: [{ card: C('♥', 14), seat: 'N', isAuto: false }],
+      handCounts: { S: 10, E: 10, N: 10, W: 4 },
+      trickNumber: 4,
+    }));
+    const breakTask = plan.tasks.find(
+      (task) => task.kind === 'BREAK_OPP_FULL_RED' && task.target === 'N',
+    );
+    expect(breakTask).toBeDefined();
+    expect(plan.top?.kind).toBe('BREAK_OPP_FULL_RED');
+  });
+
   it('wins a heart trick to break an opponent full-red instead of avoiding the negative', () => {
+    /*
+     * West does not hold ♥A (that card is already in North's pile), so this is
+     * a genuine "win now or North keeps collecting" spot. North has eight
+     * hearts; ducking lets the ♥10 trick become eleven.
+     */
     const trick: readonly TrickPlay[] = [
       { seat: 'S', card: C('♥', 5) },
       { seat: 'E', card: C('♥', 3) },
-      { seat: 'N', card: C('♥', 6) },
+      { seat: 'N', card: C('♥', 10) },
+    ];
+    const northHearts = [
+      C('♥', 14), C('♥', 12), C('♥', 11), C('♥', 9),
+      C('♥', 8), C('♥', 7), C('♥', 6), C('♥', 4),
     ];
     const decision = choosePlayV15(context({
       seat: 'W',
-      hand: [C('♥', 14), C('♥', 2)],
-      legalCards: [C('♥', 14), C('♥', 2)],
+      hand: [C('♥', 13), C('♥', 2)],
+      legalCards: [C('♥', 13), C('♥', 2)],
       currentTrick: trick,
-      capturedCards: { S: [], E: [], N: [C('♥', 8), C('♥', 9)], W: [] },
+      capturedCards: { S: [], E: [], N: northHearts, W: [] },
       handCounts: { S: 3, E: 3, N: 3, W: 2 },
       trickNumber: 4,
       firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'LED', '♦': 'NOT_LED', '♣': 'NOT_LED' },
     }));
-    expect(decision.card).toBe(C('♥', 14));
+    expect(decision.card).toBe(C('♥', 13));
     expect(decision.reason).toContain('破坏N家收全红');
+  });
+
+  it('treats our own ♥A as a hard block instead of cashing it to break a distant full red', () => {
+    /*
+     * The acting seat lit ♥A and still holds it; the target has captured four
+     * hearts. Cashing ♥A would eat -180 while ♥A already makes the target's
+     * full red impossible. Duck with ♥8 and keep the blocker.
+     */
+    const trick: readonly TrickPlay[] = [
+      { seat: 'W', card: C('♥', 4) },
+      { seat: 'S', card: C('♥', 9) },
+    ];
+    const hand = [
+      HEART_A, C('♥', 3), C('♦', 4), C('♥', 8), C('♦', 11), C('♠', 2), C('♥', 2),
+    ];
+    const base = context({
+      seat: 'E',
+      hand,
+      legalCards: [HEART_A, C('♥', 3), C('♥', 8), C('♥', 2)],
+      currentTrick: trick,
+      capturedCards: {
+        S: [],
+        E: [],
+        N: [C('♥', 7), C('♥', 10), C('♥', 11), C('♥', 6)],
+        W: [],
+      },
+      litCards: [HEART_A],
+      revealedLights: [{ card: HEART_A, seat: 'E', isAuto: false }],
+      trickNumber: 7,
+      handCounts: { S: 7, E: 7, N: 7, W: 7 },
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'LED', '♣': 'LED' },
+      leaderSeat: 'W',
+    });
+    const plan = buildTaskPlan(base);
+    expect(plan.tasks.some(
+      (task) => task.kind === 'BREAK_OPP_FULL_RED' && task.target === 'N',
+    )).toBe(false);
+    const resolved = plan.resolved.find(
+      (task) => task.kind === 'BREAK_OPP_FULL_RED' && task.target === 'N',
+    );
+    expect(resolved?.status).toBe('IMPOSSIBLE');
+    expect(resolved?.reason).toContain('♥A');
+    const decision = choosePlayV15(base);
+    expect(decision.card).not.toBe(HEART_A);
+    expect(decision.card).toBe(C('♥', 8));
+  });
+
+  it('prefers a small spade waiting lead over cashing the opponents last club', () => {
+    /*
+     * Clubs have gone around once, so East and West each hold one club. Cashing
+     * ♣J would void both opponents; East later used that void to dump ♥8 onto
+     * South's ♣A. North holds the pig plus four spades, so a low spade is a
+     * safe waiting move.
+     */
+    const firstTrick: readonly TrickPlay[] = [
+      { seat: 'N', card: C('♣', 9) },
+      { seat: 'W', card: C('♣', 7) },
+      { seat: 'S', card: C('♣', 12) },
+      { seat: 'E', card: C('♣', 4) },
+    ];
+    const secondTrick: readonly TrickPlay[] = [
+      { seat: 'S', card: C('♥', 7) },
+      { seat: 'E', card: C('♥', 10) },
+      { seat: 'N', card: C('♥', 11) },
+      { seat: 'W', card: C('♥', 6) },
+    ];
+    const hand = [
+      C('♣', 11), C('♦', 7), C('♠', 12), C('♠', 4), C('♥', 12),
+      C('♠', 3), C('♦', 3), C('♣', 2), C('♦', 13), C('♠', 9), C('♣', 13),
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand,
+      legalCards: hand,
+      capturedCards: {
+        S: firstTrick.map(({ card }) => card),
+        E: [],
+        N: secondTrick.map(({ card }) => card),
+        W: [],
+      },
+      playedCards: [...firstTrick, ...secondTrick],
+      litCards: [TRANSFORMER, HEART_A],
+      revealedLights: [
+        { card: TRANSFORMER, seat: 'S', isAuto: false },
+        { card: HEART_A, seat: 'E', isAuto: false },
+      ],
+      trickNumber: 3,
+      handCounts: { S: 11, E: 11, N: 11, W: 11 },
+      firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'LED', '♦': 'NOT_LED', '♣': 'LED' },
+      leaderSeat: 'N',
+    }));
+    expect([C('♠', 4), C('♠', 3)]).toContain(decision.card);
+    expect(decision.reason).toContain('等待');
+  });
+
+  it('prefers a small spade wait over a low diamond while the sheep is unresolved', () => {
+    /*
+     * North still holds ♦7/♦K and an unresolved sheep. The old lead score
+     * picked ♦7 into South's ♦A; the new waiting small spade keeps the diamond
+     * control and avoids spending partner's sheep-capture cards.
+     */
+    const firstTrick: readonly TrickPlay[] = [
+      { seat: 'N', card: C('♣', 9) },
+      { seat: 'W', card: C('♣', 7) },
+      { seat: 'S', card: C('♣', 12) },
+      { seat: 'E', card: C('♣', 4) },
+    ];
+    const secondTrick: readonly TrickPlay[] = [
+      { seat: 'S', card: C('♥', 7) },
+      { seat: 'E', card: C('♥', 10) },
+      { seat: 'N', card: C('♥', 11) },
+      { seat: 'W', card: C('♥', 6) },
+    ];
+    const thirdTrick: readonly TrickPlay[] = [
+      { seat: 'N', card: C('♣', 11) },
+      { seat: 'W', card: C('♣', 8) },
+      { seat: 'S', card: C('♣', 5) },
+      { seat: 'E', card: C('♣', 6) },
+    ];
+    const hand = [
+      C('♦', 7), C('♠', 12), C('♠', 4), C('♥', 12), C('♠', 3),
+      C('♦', 3), C('♣', 2), C('♦', 13), C('♠', 9), C('♣', 13),
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand,
+      legalCards: hand,
+      capturedCards: {
+        S: firstTrick.map(({ card }) => card),
+        E: [],
+        N: [...secondTrick, ...thirdTrick].map(({ card }) => card),
+        W: [],
+      },
+      playedCards: [...firstTrick, ...secondTrick, ...thirdTrick],
+      litCards: [TRANSFORMER, HEART_A],
+      revealedLights: [
+        { card: TRANSFORMER, seat: 'S', isAuto: false },
+        { card: HEART_A, seat: 'E', isAuto: false },
+      ],
+      trickNumber: 4,
+      handCounts: { S: 10, E: 10, N: 10, W: 10 },
+      firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'LED', '♦': 'NOT_LED', '♣': 'LED' },
+      leaderSeat: 'N',
+    }));
+    expect([C('♠', 4), C('♠', 3)]).toContain(decision.card);
+    expect(decision.reason).toContain('等待');
   });
 
   it('drops the full-red task once another seat has captured a heart', () => {
@@ -118,8 +296,8 @@ describe('V1.5 task planner', () => {
 
   it('feeds the highest heart to a partner who is collecting all red', () => {
     /*
-     * Regression from `gongzhu-round-1-deal-2.json`: South already holds four
-     * hearts and overtakes West's ♥K with the lit ♥A, making the full-red plan
+     * South already holds four hearts and overtakes West's ♥K with the lit
+     * ♥A, making the full-red plan
      * public. North still holds ♥8 and ♥Q. Feeding ♥8 strands ♥Q and slows the
      * plan down, so North must hand over the highest heart immediately.
      */
@@ -179,8 +357,8 @@ describe('V1.5 task planner', () => {
 
   it('keeps hearts when a partner has already captured most of the suit', () => {
     /*
-     * Regression from `gongzhu-1_1_5`: South has won two heart tricks and
-     * captured seven hearts; North holds the other five. The old
+     * South has won two heart tricks and captured seven hearts; North holds
+     * the other five. The old
      * `blockedByOwnHearts` guard treated North's ♥A/♥J/♥10 as proof that the
      * partner full-red was impossible, so North sold its lit ♥A to East and
      * destroyed the all-red. With most remaining hearts in our own hand they
@@ -261,7 +439,7 @@ describe('V1.5 task planner', () => {
     expect(decision.reason).toContain('配合同伴S收全红');
   });
 
-  it('runs the deal-4 clear-short-suit pig exit route', () => {
+  it('cashes short-suit controls before switching to the pig exit', () => {
     /*
      * North holds the pig in six spades, plus ♣AK and ♦A8 in two-card suits.
      * After South leads a club, North must keep cashing the short-suit control
@@ -354,8 +532,8 @@ describe('V1.5 task planner', () => {
 
   it('sells the pig when partner leads the lowest heart into our void', () => {
     /*
-     * Regression from `gongzhu-round-2-deal-2.json` T7. South leads ♥3 (the
-     * smallest remaining heart) into North's heart void. West is still to act
+     * South leads ♥3 (the smallest remaining heart) into North's heart void.
+     * West is still to act
      * and holds four of the five unseen hearts (North is void, East discarded
      * ♠4). The old core treated South as the final winner because it only
      * looked at the partial trick, so it scored ♠Q as "our side captures the
@@ -425,18 +603,60 @@ describe('V1.5 task planner', () => {
     expect(plan.top?.kind).toBe('BREAK_OPP_SLAM');
   });
 
-  it('raises own full-red as a top task when hearts are already collected', () => {
+  it('raises own full-red as a top task when the hand can still sweep the hearts', () => {
     const plan = buildTaskPlan(context({
       seat: 'S',
-      hand: [C('♥', 14), C('♥', 13), C('♠', 2)],
-      legalCards: [C('♥', 14), C('♥', 13), C('♠', 2)],
+      hand: [C('♥', 14), C('♥', 13), C('♥', 12), C('♥', 11), C('♥', 10), C('♠', 2)],
+      legalCards: [C('♥', 14), C('♥', 13), C('♥', 12), C('♥', 11), C('♥', 10), C('♠', 2)],
       capturedCards: { S: [C('♥', 8), C('♥', 9)], E: [], N: [], W: [] },
-      handCounts: { S: 3, E: 3, N: 3, W: 3 },
+      handCounts: { S: 6, E: 6, N: 6, W: 6 },
       trickNumber: 4,
     }));
     expect(plan.top?.kind).toBe('OWN_FULL_RED');
     expect(plan.top?.target).toBe('S');
     expect(formatTaskPlan(plan)).toContain('收全红');
+  });
+
+  it('drops own full-red once the hand can no longer win the remaining hearts', () => {
+    /*
+     * 北家已收 ♥A/♥7/♥6/♥4，手里只剩 ♥8/♥2，未现红桃还有
+     * ♥K/♥Q/♥J/♥10/♥9/♥5/♥3。♥8 压不住任何一张，全红永远收不齐；旧逻辑只看
+     * “已收 4 张红桃”就把它当成活计划，于是北家留着大牌、最后用 ♠K 收下亮猪。
+     */
+    const plan = buildTaskPlan(context({
+      seat: 'N',
+      hand: [C('♠', 13), C('♦', 10), C('♥', 8), C('♣', 11), C('♠', 10),
+        C('♦', 9), C('♠', 2), C('♦', 2), C('♥', 2), C('♦', 12)],
+      legalCards: [C('♠', 13), C('♦', 10), C('♥', 8), C('♣', 11), C('♠', 10),
+        C('♦', 9), C('♠', 2), C('♦', 2), C('♥', 2), C('♦', 12)],
+      capturedCards: {
+        S: [C('♣', 12), C('♣', 6), C('♣', 4), C('♣', 7)],
+        E: [],
+        N: [C('♥', 14), C('♥', 7), C('♥', 6), C('♥', 4)],
+        W: [C('♠', 7), C('♠', 6), C('♠', 4), C('♠', 11)],
+      },
+      playedCards: [
+        { seat: 'W', card: C('♣', 6) }, { seat: 'S', card: C('♣', 12) },
+        { seat: 'E', card: C('♣', 4) }, { seat: 'N', card: C('♣', 7) },
+        { seat: 'S', card: C('♠', 7) }, { seat: 'E', card: C('♠', 6) },
+        { seat: 'N', card: C('♠', 4) }, { seat: 'W', card: C('♠', 11) },
+        { seat: 'W', card: C('♥', 4) }, { seat: 'S', card: C('♥', 7) },
+        { seat: 'E', card: C('♥', 6) }, { seat: 'N', card: C('♥', 14) },
+      ],
+      litCards: [C('♣', 10), PIG],
+      revealedLights: [
+        { card: C('♣', 10), seat: 'S', isAuto: false },
+        { card: PIG, seat: 'W', isAuto: false },
+      ],
+      teamScores: { A: -880, B: -200 },
+      dealNumber: 3,
+      trickNumber: 4,
+      handCounts: { S: 10, E: 10, N: 10, W: 10 },
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'NOT_LED', '♣': 'LED' },
+      leaderSeat: 'N',
+    }));
+    expect(plan.tasks.some((task) => task.kind === 'OWN_FULL_RED')).toBe(false);
+    expect(plan.tasks.some((task) => task.kind === 'OWN_SLAM')).toBe(false);
   });
 
   it('opens a diamond to show DA when partner lit the sheep', () => {
@@ -665,8 +885,8 @@ describe('V1.5 task planner', () => {
 
   it('does not overtake a partner loose lit transformer with a winning high club', () => {
     /*
-     * `gongzhu-1_1_3`: South lit ♣10, East leads ♣J, North is second with
-     * ♣Q ♣4 ♣5 ♣2. ♣Q currently wins, but South still holds the lit
+     * Partner lit ♣10, an opponent leads ♣J, and we are second with
+     * ♣Q ♣4 ♣5 ♣2. ♣Q currently wins, but partner still holds the lit
      * transformer and will dump it behind; the multiplier would move onto
      * North's negative hearts. North must duck with a small club instead.
      */

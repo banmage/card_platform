@@ -252,8 +252,8 @@ export function collectSignalLogsV15(
      * The declaration is only valid on the seat's very first lead of the deal,
      * and only before any diamond has appeared. A small diamond led after the
      * seat already led another suit (or after someone else played a diamond) is
-     * an ordinary play, not "I kept ♦A". This is `gongzhu-1_1_2`: South led ♠A
-     * and ♠6 first, then later ♦9, which must not emit S-11/S-02.
+     * an ordinary play, not "I kept ♦A": for example, leading ♠A and ♠6 first
+     * and ♦9 later must not emit S-11/S-02.
      */
     const diamondSeen =
       (context.playedCards ?? []).some((play) => cardSuit(play.card) === '♦') ||

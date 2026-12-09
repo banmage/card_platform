@@ -342,8 +342,8 @@ function gradePig(
   /*
    * Long-spade workbench with two short, controlled minor suits.
    *
-   * This is the deal-4 shape: six spades including the pig, plus ♣AK and ♦A in
-   * two-card suits and enough low side cards to ditch. The simple long-suit
+   * Typical shape: six spades including the pig, plus ♣AK and ♦A in two-card
+   * suits and enough low side cards to ditch. The simple long-suit
    * template above requires five low protected exits, which incorrectly vetoes
    * this hand. Here the side controls are not exits but tempo: cash them,
    * empty the two-card suits, then use the resulting voids to shed the pig (or
@@ -392,8 +392,8 @@ function gradePig(
   /*
    * Five-spade pig with two controlled two-card side suits.
    *
-   * This is the deal-2 shape: ♠QT532 + ♥K7 + ♦AJ + ♣A982. The hand cannot use
-   * the six-spade S template, and its low protected-exit count misses the
+   * Typical shape: ♠QT532 + ♥K7 + ♦AJ + ♣A982. The hand cannot use the
+   * six-spade S template, and its low protected-exit count misses the
    * classic A template, yet it has a concrete sell route: cash the side
    * controls, empty the two short suits to create voids, then ditch the pig.
    * Grading it A lets a structural route light in an even score window while
