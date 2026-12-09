@@ -906,6 +906,96 @@ describe('V1.5-lite first-lead and signal protocols', () => {
     expect(decision.reason).not.toContain('争取自己收全红');
   });
 
+  it('sheds ♠K under partner ♠A instead of keeping the pen to take the lit pig (1_2_5)', () => {
+    /*
+     * 复盘 1_2_5 第 3 墩：西家亮猪，南家已用♠A 赢着本墩，北家手里还有♠K。
+     * 旧逻辑只在“猪圈能压过当前赢牌”时硬接猪，♠K 压不过♠A，于是按中间张先跟
+     * ♠10；下一墩南家领♠5 时，♠K 正好压过，北家就把西家的亮猪♠Q 接进自己堆
+     * （−200）。正确做法是在第一次黑桃机会就把♠K 垫在同伴的♠A 下，卸掉猪圈；
+     * 之后♠Q 成为剩余最大黑桃，亮猪者自己赢墩就是窝猪 −400。
+     */
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand: [
+        C('♠', 10), C('♠', 13), C('♣', 9), C('♦', 6), C('♦', 7), C('♦', 13),
+        C('♣', 4), C('♣', 12), C('♠', 7), C('♠', 6), C('♣', 5),
+      ],
+      legalCards: [C('♠', 10), C('♠', 13), C('♠', 7), C('♠', 6)],
+      currentTrick: [
+        { seat: 'S', card: C('♠', 14) },
+        { seat: 'E', card: C('♠', 11) },
+      ],
+      capturedCards: {
+        S: [C('♦', 4), C('♦', 10), C('♦', 9), C('♦', 8)],
+        E: [],
+        N: [],
+        W: [C('♥', 6), C('♥', 3), C('♥', 12), C('♥', 9)],
+      },
+      litCards: [PIG],
+      revealedLights: [{ card: PIG, seat: 'W', isAuto: false }],
+      teamScores: { A: -100, B: -270 },
+      trickNumber: 3,
+      handCounts: { S: 10, E: 10, N: 11, W: 11 },
+      firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'LED', '♦': 'LED', '♣': 'NOT_LED' },
+      leaderSeat: 'S',
+      playedCards: [
+        { seat: 'E', card: C('♥', 6) }, { seat: 'N', card: C('♥', 3) },
+        { seat: 'W', card: C('♥', 12) }, { seat: 'S', card: C('♥', 9) },
+        { seat: 'W', card: C('♦', 4) }, { seat: 'S', card: C('♦', 10) },
+        { seat: 'E', card: C('♦', 9) }, { seat: 'N', card: C('♦', 8) },
+        { seat: 'S', card: C('♠', 14) }, { seat: 'E', card: C('♠', 11) },
+      ],
+    }));
+    expect(decision.card).toBe(C('♠', 13));
+    expect(decision.reason).toContain('卸♠K猪圈');
+  });
+
+  it('does not use ♠K to take the lit pig over a partner-won spade trick (1_2_5)', () => {
+    /*
+     * 同一副牌第 4 墩（实际线北家第 3 墩跟了♠10、♠K 仍在手）：南家领♠5，东家
+     * 垫♦5，北家若用♠K 反超就把西家的亮猪♠Q 接进自家堆。新规则在同伴已经
+     * 赢着黑桃墩、且同伴没有亮变×4 风险时，不再给猪圈接猪加分，也不硬锁接猪；
+     * 北家跟小♠，让西家自己用♠Q 赢墩（窝猪 −400）或继续持猪。
+     */
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand: [
+        C('♠', 13), C('♣', 9), C('♦', 6), C('♦', 7), C('♦', 13), C('♣', 4),
+        C('♣', 12), C('♠', 7), C('♠', 6), C('♣', 5),
+      ],
+      legalCards: [C('♠', 13), C('♠', 7), C('♠', 6)],
+      currentTrick: [
+        { seat: 'S', card: C('♠', 5) },
+        { seat: 'E', card: C('♦', 5) },
+      ],
+      capturedCards: {
+        S: [C('♦', 4), C('♦', 10), C('♦', 9), C('♦', 8),
+          C('♠', 14), C('♠', 11), C('♠', 10), C('♠', 9)],
+        E: [],
+        N: [],
+        W: [C('♥', 6), C('♥', 3), C('♥', 12), C('♥', 9)],
+      },
+      litCards: [PIG],
+      revealedLights: [{ card: PIG, seat: 'W', isAuto: false }],
+      teamScores: { A: -100, B: -270 },
+      trickNumber: 4,
+      handCounts: { S: 9, E: 9, N: 10, W: 10 },
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'LED', '♣': 'NOT_LED' },
+      leaderSeat: 'S',
+      playedCards: [
+        { seat: 'E', card: C('♥', 6) }, { seat: 'N', card: C('♥', 3) },
+        { seat: 'W', card: C('♥', 12) }, { seat: 'S', card: C('♥', 9) },
+        { seat: 'W', card: C('♦', 4) }, { seat: 'S', card: C('♦', 10) },
+        { seat: 'E', card: C('♦', 9) }, { seat: 'N', card: C('♦', 8) },
+        { seat: 'S', card: C('♠', 14) }, { seat: 'E', card: C('♠', 11) },
+        { seat: 'N', card: C('♠', 10) }, { seat: 'W', card: C('♠', 9) },
+        { seat: 'S', card: C('♠', 5) }, { seat: 'E', card: C('♦', 5) },
+      ],
+    }));
+    expect(decision.card).not.toBe(C('♠', 13));
+    expect(decision.reason).not.toContain('接到自家墩');
+  });
+
   it('projects partner as winner when the only beating card is the opponent\u2019s lit pig', () => {
     /*
      * 西家亮了猪，所以西家手里必有♠Q；南家♠9 领出、东家垫♣10，北家缺♠。旧投影把

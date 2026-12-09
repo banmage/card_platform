@@ -926,10 +926,18 @@ function scoreFollow(
       .filter((play) => cardSuit(play.card) === leadSuit)
       .map((play) => cardRank(play.card)),
   );
+  /*
+   * 同伴已经赢着这墩黑桃、且同伴没有亮变×4 风险时，不要用猪圈反超同伴
+   * 去接猪：让同伴把这一墩拿走，猪仍然留在亮猪者手里；等它只剩♠Q 时
+   * 再领小♠逼其自收窝猪（−400），比我们现在用♠K/♠A 接 −200 更划算。
+   */
+  const partnerCanKeepSpadeTrick =
+    partnerWinning && !partnerHasLitTransformer(context);
   if (
     followEnemyPigLive &&
     !preserveBigForSlam &&
     !hand.includes(TRANSFORMER) &&
+    !partnerCanKeepSpadeTrick &&
     leadSuit === '♠' &&
     cardSuit(card) === '♠' &&
     rank >= 13 &&
@@ -1209,6 +1217,25 @@ function buildCandidates(
     (task) => task.kind === 'OWN_SLAM' || task.kind === 'HELP_PARTNER_SLAM',
   );
   /*
+   * Hard rule: when an opponent lit the pig and our partner has already won
+   * the spade trick with ♠A, shed the ♠K pig pen under partner instead of
+   * keeping it. Keeping K would let a later spade trick force us to overtake
+   * partner and take the lit pig ourselves; without K the pig lighter must
+   * win with ♠Q when it runs out of smaller spades (窝猪 −400).
+   */
+  const forcedShed = preserveBigForSlam
+    ? null
+    : forcedPigPenShedCard(context, taskPlan, knownPlayed);
+  if (forcedShed !== null) {
+    return [{
+      card: forcedShed,
+      score: Number.MAX_SAFE_INTEGER,
+      reasons: [
+        `P-04/P-57 敌方亮猪未落：同伴已用♠A赢墩，先卸${cardLabel(forcedShed)}猪圈，避免下一手被逼接猪`,
+      ],
+    }];
+  }
+  /*
    * Hard rule: once an opponent has lit the pig and we hold a spade pen, the
    * first spade opportunity must connect the pig.
    * Additive scores alone let ♦AK entries, long-suit setup and the first-lead
@@ -1320,6 +1347,63 @@ const choosePolicyCard: PolicyChooser = (context) => {
 };
 
 /**
+ * 同伴是否亮着变压器。亮变同伴吃猪会按 ×4 放大，P-04/P-57 才值得
+ * 主动用猪圈把猪接过来；否则接猪只是把 −200 从敌方手里搬到自己队，
+ * 不如让亮猪者继续持猪、等其只剩♠Q 时逼其自收窝猪（−400）。
+ */
+function partnerHasLitTransformer(context: PlayDecisionContext): boolean {
+  const lighter = context.revealedLights?.find((light) => light.card === TRANSFORMER)?.seat;
+  return lighter !== undefined && isTeammate(context.seat, lighter);
+}
+
+/**
+ * P-04/P-57 猪圈卸牌：敌方亮猪未落，同伴已经用♠A赢下当前黑桃墩，
+ * 我们手里还有♠K。把♠K垫在同伴的♠A下不会改变本墩归属，却能避免
+ * 下一手被逼用♠K反超同伴接猪；没有♠K 后，亮猪者用完小♠就只能用
+ * ♠Q 赢墩，触发窝猪 −400。
+ *
+ * 只在同伴没有亮变×4风险、我们没有全红/满贯任务时锁定；否则大牌
+ * 仍有别的用途，不能为了卸猪圈牺牲完整路线。
+ */
+function forcedPigPenShedCard(
+  context: PlayDecisionContext,
+  taskPlan: ReturnType<typeof buildTaskPlan>,
+  knownPlayed: ReadonlySet<CardCode>,
+): CardCode | null {
+  if (context.hand.includes(PIG)) return null;
+  if (!new Set(context.litCards).has(PIG) || knownPlayed.has(PIG)) return null;
+  const lighter = context.revealedLights?.find((light) => light.card === PIG)?.seat ?? null;
+  if (lighter === null || isTeammate(context.seat, lighter)) return null;
+  if (partnerHasLitTransformer(context)) return null;
+  if (taskPlan.tasks.some((task) =>
+    task.kind === 'OWN_FULL_RED' ||
+    task.kind === 'OWN_SLAM' ||
+    task.kind === 'HELP_PARTNER_SLAM'
+  )) {
+    return null;
+  }
+  if (context.currentTrick.length === 0) return null;
+  if (cardSuit(context.currentTrick[0].card) !== '♠') return null;
+  if (context.currentTrick.some((play) => play.card === PIG)) return null;
+  const winner = knownTrickWinner(context.currentTrick);
+  if (winner === context.seat || !isTeammate(context.seat, winner)) return null;
+  const winningRank = Math.max(
+    ...context.currentTrick
+      .filter((play) => cardSuit(play.card) === '♠')
+      .map((play) => cardRank(play.card)),
+  );
+  const shed = context.hand
+    .filter((held) =>
+      cardSuit(held) === '♠' &&
+      cardRank(held) >= 13 &&
+      cardRank(held) < winningRank &&
+      context.legalCards.includes(held),
+    )
+    .sort((left, right) => cardRank(left) - cardRank(right));
+  return shed[0] ?? null;
+}
+
+/**
  * 敌方亮猪未落、我们手里还有♠K/♠A：这是一个“主动挑谁收猪”的宣示时刻。
  *
  * 两墩推演（LOOKAHEAD）只会看到“我这墩把 −200 接进自己堆”，看不到“不接的话，两墩
@@ -1351,6 +1435,21 @@ function forcedPigPenCaptureCard(
   }
   const leading = context.currentTrick.length === 0;
   if (!leading && cardSuit(context.currentTrick[0].card) !== '♠') return null;
+  /*
+   * 同伴已经赢着这墩黑桃、且同伴没有亮变×4风险时，不要用猪圈反超同伴
+   * 去接猪。让同伴拿走本墩，亮猪者仍持猪；等它只剩♠Q 时再用小♠逼其
+   * 自收窝猪 −400，比现在自己接 −200 更划算。
+   */
+  if (!leading) {
+    const currentWinner = knownTrickWinner(context.currentTrick);
+    if (
+      currentWinner !== context.seat &&
+      isTeammate(context.seat, currentWinner) &&
+      !partnerHasLitTransformer(context)
+    ) {
+      return null;
+    }
+  }
   /* 自己亮的♠K/♠A 在该门首次领出时不可用；只锁定规则引擎给出的合法牌。 */
   const penCards = context.hand
     .filter((held) =>
