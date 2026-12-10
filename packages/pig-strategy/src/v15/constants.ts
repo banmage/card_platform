@@ -126,6 +126,13 @@ export const PLAY_SCORE = {
   PROTECT_SHEEP_WIN: 50,
   FIRST_HEART_COVER: 120,
   ENDGAME_SHED: 10,
+  /**
+   * P-69 敌方全红已被同伴红桃破解后，公开最大的黑桃（♠K/♠A）不再有“控全红”
+   * 价值，只是一张会被迫收墩的顶张。本墩已经确定不归我们时，趁现在垫掉它，
+   * 避免下一墩被领出黑桃时被迫用顶张收下对手垫来的♥A/猪。经验：`1_1_2` 第3/4墩
+   * 北家持♠K 却跟/垫小牌，第5墩被迫用♠K 收下西家垫的♥A。
+   */
+  DEAD_SPADE_BOSS_SHED: 34,
   /** Do not throw away a live diamond control under a trick already lost. */
   SHEEP_CONTROL_WASTE: -80,
   /**

@@ -1151,6 +1151,49 @@ function scoreFollow(
     }
   }
 
+  /*
+   * P-69: once our side has captured any heart, no opponent can still score
+   * an all-red. A publicly boss spade (♠K/♠A) then has no full-red control
+   * value left; it is just the card that will be forced to win a later spade
+   * trick and swallow whatever negative card an opponent dumps on it. When
+   * this trick is already decided against us, shed that boss now instead of
+   * keeping it as a phantom control.
+   *
+   * The lit-pig exception is deliberate: with an enemy lit pig still loose the
+   * pen is needed to choose who takes −200 (P-04/P-57), so this rule does not
+   * interfere there. Any active positive plan (full red, slam, sheep capture,
+   * selling goods) also keeps the boss: only purely defensive task lists
+   * (avoid pig/hearts, dump negative) qualify.
+   */
+  const ourTeamCapturedHeart = SEATS.some(
+    (other) =>
+      isTeammate(seat, other) &&
+      capturedCards[other].some((held) => cardSuit(held) === '♥'),
+  );
+  const liveLitPig = lit.has(PIG) && !knownPlayed.has(PIG);
+  const onlyPassiveTasks = taskPlan.tasks.every((task) =>
+    task.kind === 'AVOID_PIG' ||
+    task.kind === 'AVOID_HEARTS' ||
+    task.kind === 'DUMP_NEGATIVE',
+  );
+  const deadSpadeBoss =
+    !isEndgame(context) &&
+    !isScoringCard(card) &&
+    cardSuit(card) === '♠' &&
+    cardRank(card) >= 13 &&
+    !hand.includes(PIG) &&
+    !liveLitPig &&
+    isPubliclyHighestRemaining(card, knownPlayed) &&
+    ourTeamCapturedHeart &&
+    winner !== seat &&
+    onlyPassiveTasks;
+  if (deadSpadeBoss) {
+    score += PLAY_SCORE.DEAD_SPADE_BOSS_SHED;
+    reasons.push(
+      `P-69 同伴已收红桃、敌方全红已破：公开最大${cardLabel(card)}不再有控全红价值，趁本墩已失先卸掉，避免后续被迫收墩吃负分`,
+    );
+  }
+
   return score * POSTURE_WEIGHT[posture.kind];
 }
 

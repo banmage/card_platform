@@ -205,6 +205,115 @@ describe('reviewed deal regressions', () => {
     expect(projection.winner).toBe('E');
   });
 
+  it('sheds a dead ♠K once partner has captured hearts (deal 1_1_2)', () => {
+    /*
+     * South captured a heart trick at trick 2, so no opponent can still score
+     * an all-red. North's ♠K is the publicly highest remaining spade but has
+     * no full-red control value left; keeping it only forces North to win the
+     * next spade trick, where West dumps ♥A. At trick 3 East's ♠A already wins
+     * the trick and at trick 4 North is void in hearts, so both are safe
+     * moments to shed the dead boss instead of keeping ♠2.
+     */
+    const heartsWonBySouth = [C('♥', 6), C('♥', 8), C('♥', 5), C('♥', 12)];
+    const eastWonTrickOne = [C('♠', 8), C('♠', 6), C('♠', 10), C('♠', 11)];
+    const trick1And2 = plays([
+      ['N', C('♠', 8)], ['W', C('♠', 6)], ['S', C('♠', 10)], ['E', C('♠', 11)],
+      ['E', C('♥', 6)], ['N', C('♥', 8)], ['W', C('♥', 5)], ['S', C('♥', 12)],
+    ]);
+
+    const trick3 = context({
+      seat: 'N',
+      hand: [
+        C('♠', 4), C('♠', 2), C('♠', 13), C('♣', 9), C('♦', 4),
+        C('♦', 5), C('♣', 5), C('♦', 6), C('♣', 7), C('♣', 11), C('♦', 11),
+      ],
+      legalCards: [C('♠', 4), C('♠', 2), C('♠', 13)],
+      currentTrick: [
+        { seat: 'S', card: C('♠', 9) },
+        { seat: 'E', card: C('♠', 14) },
+      ],
+      capturedCards: {
+        S: heartsWonBySouth,
+        E: eastWonTrickOne,
+        N: [],
+        W: [],
+      },
+      teamScores: { A: 0, B: -390 },
+      roundNumber: 1,
+      dealNumber: 2,
+      trickNumber: 3,
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'NOT_LED', '♣': 'NOT_LED' },
+      playedCards: [
+        ...trick1And2,
+        { seat: 'S', card: C('♠', 9) },
+        { seat: 'E', card: C('♠', 14) },
+      ],
+      handCounts: { S: 10, E: 10, N: 11, W: 11 },
+      leaderSeat: 'S',
+    });
+    const shedAtTrick3 = choosePlayV15(trick3);
+    expect(shedAtTrick3.card).toBe(C('♠', 13));
+    expect(shedAtTrick3.reason).toContain('P-69');
+
+    const trick4 = context({
+      seat: 'N',
+      hand: [
+        C('♠', 2), C('♠', 13), C('♣', 9), C('♦', 4), C('♦', 5),
+        C('♣', 5), C('♦', 6), C('♣', 7), C('♣', 11), C('♦', 11),
+      ],
+      legalCards: [
+        C('♠', 2), C('♠', 13), C('♣', 9), C('♦', 4), C('♦', 5),
+        C('♣', 5), C('♦', 6), C('♣', 7), C('♣', 11), C('♦', 11),
+      ],
+      currentTrick: [{ seat: 'E', card: C('♥', 7) }],
+      capturedCards: {
+        S: heartsWonBySouth,
+        E: [
+          ...eastWonTrickOne,
+          C('♠', 9), C('♠', 14), C('♠', 4), C('♥', 4),
+        ],
+        N: [],
+        W: [],
+      },
+      teamScores: { A: 0, B: -390 },
+      roundNumber: 1,
+      dealNumber: 2,
+      trickNumber: 4,
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'NOT_LED', '♣': 'NOT_LED' },
+      playedCards: [
+        ...trick1And2,
+        { seat: 'S', card: C('♠', 9) },
+        { seat: 'E', card: C('♠', 14) },
+        { seat: 'N', card: C('♠', 4) },
+        { seat: 'W', card: C('♥', 4) },
+        { seat: 'E', card: C('♥', 7) },
+      ],
+      handCounts: { S: 10, E: 9, N: 10, W: 10 },
+      leaderSeat: 'E',
+    });
+    const shedAtTrick4 = choosePlayV15(trick4);
+    expect(shedAtTrick4.card).toBe(C('♠', 13));
+    expect(shedAtTrick4.reason).toContain('P-69');
+
+    /*
+     * Guard the gate: with no captured heart the opponents may still be on an
+     * all-red, so P-69 must not be the reason to throw the boss away.
+     */
+    const noHeartCaptured = choosePlayV15({
+      ...trick4,
+      capturedCards: {
+        S: [],
+        E: [
+          ...eastWonTrickOne,
+          C('♠', 9), C('♠', 14), C('♠', 4), C('♥', 4),
+        ],
+        N: [],
+        W: [],
+      },
+    });
+    expect(noHeartCaptured.reason).not.toContain('P-69');
+  });
+
   it('does not donate the lit transformer to South’s forced pig (deal 1_3_1-2)', () => {
     /*
      * East leads ♠J. South lit the pig and public counting leaves ♠Q as the
