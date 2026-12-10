@@ -1,0 +1,690 @@
+{
+  "seats": {
+    "E": {
+      "name": "东家（AI）",
+      "team": "B队"
+    },
+    "S": {
+      "name": "南家（真人）",
+      "team": "A队"
+    },
+    "W": {
+      "name": "西家（AI）",
+      "team": "B队"
+    },
+    "N": {
+      "name": "北家（AI）",
+      "team": "A队"
+    }
+  },
+  "scope": "match",
+  "matchNumber": 7,
+  "deals": [
+    {
+      "dealId": "7_1_1",
+      "matchNumber": 7,
+      "roundNumber": 1,
+      "dealNumber": 1,
+      "scoresBefore": {
+        "A": 0,
+        "B": 0
+      },
+      "litCards": [],
+      "playedCards": [
+        {
+          "seat": "S",
+          "card": 4
+        },
+        {
+          "seat": "E",
+          "card": 11
+        },
+        {
+          "seat": "N",
+          "card": 0
+        },
+        {
+          "seat": "W",
+          "card": 7
+        },
+        {
+          "seat": "E",
+          "card": 22
+        },
+        {
+          "seat": "N",
+          "card": 21
+        },
+        {
+          "seat": "W",
+          "card": 14
+        },
+        {
+          "seat": "S",
+          "card": 19
+        },
+        {
+          "seat": "E",
+          "card": 24
+        },
+        {
+          "seat": "N",
+          "card": 20
+        },
+        {
+          "seat": "W",
+          "card": 17
+        },
+        {
+          "seat": "S",
+          "card": 49
+        },
+        {
+          "seat": "E",
+          "card": 33
+        },
+        {
+          "seat": "N",
+          "card": 28
+        },
+        {
+          "seat": "W",
+          "card": 32
+        },
+        {
+          "seat": "S",
+          "card": 31
+        },
+        {
+          "seat": "E",
+          "card": 13
+        },
+        {
+          "seat": "N",
+          "card": 15
+        },
+        {
+          "seat": "W",
+          "card": 45
+        },
+        {
+          "seat": "S",
+          "card": 5
+        },
+        {
+          "seat": "N",
+          "card": 50
+        },
+        {
+          "seat": "W",
+          "card": 41
+        },
+        {
+          "seat": "S",
+          "card": 47
+        },
+        {
+          "seat": "E",
+          "card": 48
+        },
+        {
+          "seat": "N",
+          "card": 40
+        },
+        {
+          "seat": "W",
+          "card": 43
+        },
+        {
+          "seat": "S",
+          "card": 46
+        },
+        {
+          "seat": "E",
+          "card": 51
+        },
+        {
+          "seat": "E",
+          "card": 26
+        },
+        {
+          "seat": "N",
+          "card": 37
+        },
+        {
+          "seat": "W",
+          "card": 29
+        },
+        {
+          "seat": "S",
+          "card": 35
+        },
+        {
+          "seat": "N",
+          "card": 16
+        },
+        {
+          "seat": "W",
+          "card": 42
+        },
+        {
+          "seat": "S",
+          "card": 8
+        },
+        {
+          "seat": "E",
+          "card": 27
+        },
+        {
+          "seat": "N",
+          "card": 23
+        },
+        {
+          "seat": "W",
+          "card": 30
+        },
+        {
+          "seat": "S",
+          "card": 9
+        },
+        {
+          "seat": "E",
+          "card": 3
+        },
+        {
+          "seat": "N",
+          "card": 25
+        },
+        {
+          "seat": "W",
+          "card": 44
+        },
+        {
+          "seat": "S",
+          "card": 1
+        },
+        {
+          "seat": "E",
+          "card": 36
+        },
+        {
+          "seat": "N",
+          "card": 18
+        },
+        {
+          "seat": "W",
+          "card": 2
+        },
+        {
+          "seat": "S",
+          "card": 12
+        },
+        {
+          "seat": "E",
+          "card": 38
+        },
+        {
+          "seat": "N",
+          "card": 10
+        },
+        {
+          "seat": "W",
+          "card": 34
+        },
+        {
+          "seat": "S",
+          "card": 6
+        },
+        {
+          "seat": "E",
+          "card": 39
+        }
+      ],
+      "corrections": []
+    },
+    {
+      "dealId": "7_1_2",
+      "matchNumber": 7,
+      "roundNumber": 1,
+      "dealNumber": 2,
+      "scoresBefore": {
+        "A": -200,
+        "B": -100
+      },
+      "litCards": [],
+      "playedCards": [
+        {
+          "seat": "N",
+          "card": 13
+        },
+        {
+          "seat": "W",
+          "card": 16
+        },
+        {
+          "seat": "S",
+          "card": 17
+        },
+        {
+          "seat": "E",
+          "card": 20
+        },
+        {
+          "seat": "E",
+          "card": 11
+        },
+        {
+          "seat": "N",
+          "card": 4
+        },
+        {
+          "seat": "W",
+          "card": 1
+        },
+        {
+          "seat": "S",
+          "card": 7
+        },
+        {
+          "seat": "E",
+          "card": 38
+        },
+        {
+          "seat": "N",
+          "card": 31
+        },
+        {
+          "seat": "W",
+          "card": 27
+        },
+        {
+          "seat": "S",
+          "card": 29
+        },
+        {
+          "seat": "E",
+          "card": 5
+        },
+        {
+          "seat": "N",
+          "card": 10
+        },
+        {
+          "seat": "W",
+          "card": 9
+        },
+        {
+          "seat": "S",
+          "card": 12
+        },
+        {
+          "seat": "S",
+          "card": 48
+        },
+        {
+          "seat": "E",
+          "card": 45
+        },
+        {
+          "seat": "N",
+          "card": 46
+        },
+        {
+          "seat": "W",
+          "card": 51
+        },
+        {
+          "seat": "W",
+          "card": 24
+        },
+        {
+          "seat": "S",
+          "card": 25
+        },
+        {
+          "seat": "E",
+          "card": 22
+        },
+        {
+          "seat": "N",
+          "card": 37
+        },
+        {
+          "seat": "S",
+          "card": 50
+        },
+        {
+          "seat": "E",
+          "card": 2
+        },
+        {
+          "seat": "N",
+          "card": 40
+        },
+        {
+          "seat": "W",
+          "card": 43
+        },
+        {
+          "seat": "S",
+          "card": 49
+        },
+        {
+          "seat": "E",
+          "card": 0
+        },
+        {
+          "seat": "N",
+          "card": 42
+        },
+        {
+          "seat": "W",
+          "card": 33
+        },
+        {
+          "seat": "S",
+          "card": 47
+        },
+        {
+          "seat": "E",
+          "card": 3
+        },
+        {
+          "seat": "N",
+          "card": 44
+        },
+        {
+          "seat": "W",
+          "card": 21
+        },
+        {
+          "seat": "S",
+          "card": 39
+        },
+        {
+          "seat": "E",
+          "card": 30
+        },
+        {
+          "seat": "N",
+          "card": 32
+        },
+        {
+          "seat": "W",
+          "card": 18
+        },
+        {
+          "seat": "S",
+          "card": 14
+        },
+        {
+          "seat": "E",
+          "card": 23
+        },
+        {
+          "seat": "N",
+          "card": 6
+        },
+        {
+          "seat": "W",
+          "card": 19
+        },
+        {
+          "seat": "E",
+          "card": 8
+        },
+        {
+          "seat": "N",
+          "card": 35
+        },
+        {
+          "seat": "W",
+          "card": 34
+        },
+        {
+          "seat": "S",
+          "card": 41
+        },
+        {
+          "seat": "E",
+          "card": 28
+        },
+        {
+          "seat": "N",
+          "card": 36
+        },
+        {
+          "seat": "W",
+          "card": 26
+        },
+        {
+          "seat": "S",
+          "card": 15
+        }
+      ],
+      "corrections": []
+    },
+    {
+      "dealId": "7_1_3",
+      "matchNumber": 7,
+      "roundNumber": 1,
+      "dealNumber": 3,
+      "scoresBefore": {
+        "A": -660,
+        "B": -70
+      },
+      "litCards": [],
+      "playedCards": [
+        {
+          "seat": "S",
+          "card": 19
+        },
+        {
+          "seat": "E",
+          "card": 24
+        },
+        {
+          "seat": "N",
+          "card": 17
+        },
+        {
+          "seat": "W",
+          "card": 15
+        },
+        {
+          "seat": "E",
+          "card": 48
+        },
+        {
+          "seat": "N",
+          "card": 41
+        },
+        {
+          "seat": "W",
+          "card": 42
+        },
+        {
+          "seat": "S",
+          "card": 51
+        },
+        {
+          "seat": "S",
+          "card": 46
+        },
+        {
+          "seat": "E",
+          "card": 49
+        },
+        {
+          "seat": "N",
+          "card": 50
+        },
+        {
+          "seat": "W",
+          "card": 9
+        },
+        {
+          "seat": "N",
+          "card": 29
+        },
+        {
+          "seat": "W",
+          "card": 30
+        },
+        {
+          "seat": "S",
+          "card": 33
+        },
+        {
+          "seat": "E",
+          "card": 27
+        },
+        {
+          "seat": "S",
+          "card": 23
+        },
+        {
+          "seat": "E",
+          "card": 13
+        },
+        {
+          "seat": "N",
+          "card": 22
+        },
+        {
+          "seat": "W",
+          "card": 18
+        },
+        {
+          "seat": "S",
+          "card": 12
+        },
+        {
+          "seat": "E",
+          "card": 10
+        },
+        {
+          "seat": "N",
+          "card": 5
+        },
+        {
+          "seat": "W",
+          "card": 2
+        },
+        {
+          "seat": "S",
+          "card": 34
+        },
+        {
+          "seat": "E",
+          "card": 45
+        },
+        {
+          "seat": "N",
+          "card": 31
+        },
+        {
+          "seat": "W",
+          "card": 37
+        },
+        {
+          "seat": "W",
+          "card": 36
+        },
+        {
+          "seat": "S",
+          "card": 26
+        },
+        {
+          "seat": "E",
+          "card": 43
+        },
+        {
+          "seat": "N",
+          "card": 38
+        },
+        {
+          "seat": "N",
+          "card": 3
+        },
+        {
+          "seat": "W",
+          "card": 6
+        },
+        {
+          "seat": "S",
+          "card": 0
+        },
+        {
+          "seat": "E",
+          "card": 7
+        },
+        {
+          "seat": "E",
+          "card": 44
+        },
+        {
+          "seat": "N",
+          "card": 47
+        },
+        {
+          "seat": "W",
+          "card": 8
+        },
+        {
+          "seat": "S",
+          "card": 39
+        },
+        {
+          "seat": "N",
+          "card": 21
+        },
+        {
+          "seat": "W",
+          "card": 16
+        },
+        {
+          "seat": "S",
+          "card": 28
+        },
+        {
+          "seat": "E",
+          "card": 20
+        },
+        {
+          "seat": "N",
+          "card": 14
+        },
+        {
+          "seat": "W",
+          "card": 35
+        },
+        {
+          "seat": "S",
+          "card": 32
+        },
+        {
+          "seat": "E",
+          "card": 25
+        },
+        {
+          "seat": "E",
+          "card": 40
+        },
+        {
+          "seat": "N",
+          "card": 11
+        },
+        {
+          "seat": "W",
+          "card": 4
+        },
+        {
+          "seat": "S",
+          "card": 1
+        }
+      ],
+      "corrections": []
+    }
+  ]
+}

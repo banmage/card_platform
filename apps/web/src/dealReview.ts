@@ -81,6 +81,8 @@ export function buildPlayRows(deal: PlayedCardsSource | null | undefined): PlayR
 export interface DealRoundScoreSource {
   readonly roundNumber: number;
   readonly dealNumber: number;
+  /** 本副开始前的累计小分；有值时作为该副的真实起点。 */
+  readonly scoresBefore?: TeamValues;
   readonly score: {
     readonly teams: TeamValues;
     readonly isSlam: boolean;
@@ -112,8 +114,10 @@ function applyDealScore(before: TeamValues, deal: DealRoundScoreSource): TeamVal
 /**
  * Rebuild the round-total progression for one deal.
  *
- * `DealRecord` only stores the settled deal itself, so replay the earlier deals
- * of the same round (from zero) to recover the before/after totals.
+ * `DealRecord` stores each deal's pre-deal total, so a single imported trial
+ * deal keeps its own starting score instead of assuming the round began at 0.
+ * Older callers without `scoresBefore` still fall back to the original
+ * "replay from zero" behaviour.
  */
 export function buildDealRoundScore(
   deals: readonly DealRoundScoreSource[] | null | undefined,
@@ -123,7 +127,10 @@ export function buildDealRoundScore(
   const roundDeals = [...(deals ?? [])]
     .filter((deal) => deal.roundNumber === target.roundNumber)
     .sort((left, right) => left.dealNumber - right.dealNumber);
-  let before: TeamValues = { A: 0, B: 0 };
+  const first = roundDeals[0];
+  let before: TeamValues = first?.scoresBefore
+    ? { ...first.scoresBefore }
+    : { A: 0, B: 0 };
   for (const deal of roundDeals) {
     const after = applyDealScore(before, deal);
     if (deal.dealNumber === target.dealNumber) {
@@ -144,6 +151,8 @@ export function buildDealRoundScore(
 }
 
 export interface DealExportSource extends DealRoundScoreSource {
+  /** 本副开始前的累计小分；试打牌副直接沿用导入值。 */
+  readonly scoresBefore?: TeamValues;
   readonly litCards: readonly RevealedLight[];
   readonly playedCards: readonly TrickPlay[];
 }
@@ -299,7 +308,9 @@ export function buildDealExportData(
         matchNumber,
         roundNumber: deal.roundNumber,
         dealNumber: deal.dealNumber,
-        scoresBefore: { ...(roundScore?.before ?? { A: 0, B: 0 }) },
+        scoresBefore: {
+          ...(deal.scoresBefore ?? roundScore?.before ?? { A: 0, B: 0 }),
+        },
         litCards: deal.litCards.map(({ seat, card, isAuto }) => ({ seat, card, isAuto })),
         playedCards: deal.playedCards.map(({ seat, card }) => ({ seat, card })),
         corrections: corrections

@@ -145,6 +145,18 @@ describe('deal round score progression', () => {
     });
   });
 
+  it('keeps an imported trial deal anchored to its recorded pre-deal score', () => {
+    const trialDeal = {
+      ...deal1,
+      scoresBefore: { A: 250, B: -250 },
+    };
+    expect(buildDealRoundScore([trialDeal], trialDeal)).toEqual({
+      before: { A: 250, B: -250 },
+      deal: { A: 100, B: -100 },
+      after: { A: 350, B: -350 },
+    });
+  });
+
   it('starts a new round from zero', () => {
     expect(buildDealRoundScore([deal1, deal2, round2Deal1], round2Deal1)).toEqual({
       before: { A: 0, B: 0 },
@@ -270,6 +282,21 @@ describe('deal play-data export', () => {
       'playedCards',
       'corrections',
     ]);
+  });
+
+  it('keeps the recorded pre-deal score when a trial deal is exported again', () => {
+    const trialDeal: DealExportSource = {
+      ...deal1,
+      scoresBefore: { A: 250, B: -250 },
+    };
+    const data = buildDealExportData([trialDeal], {
+      kind: 'deal',
+      matchNumber: 4,
+      roundNumber: 1,
+      dealNumber: 1,
+    });
+
+    expect(data.deals[0]?.scoresBefore).toEqual({ A: 250, B: -250 });
   });
 
   it('exports human corrections with the selected deal only', () => {

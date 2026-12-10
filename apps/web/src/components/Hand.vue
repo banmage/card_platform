@@ -12,6 +12,10 @@ const props = withDefaults(
     faceDown?: boolean;
     /** 牌背数量；未提供时使用 cards.length */
     count?: number;
+    /** 牌背尺寸；四 AI 观察模式会放大 */
+    backSize?: 'xs' | 'sm' | 'md' | 'lg' | 'xl' | 'xxl';
+    /** 四 AI 观察模式：使用统一的自适应牌面尺寸 */
+    fourAi?: boolean;
     position?: Seat;
     clickable?: boolean;
     /** 当前可点击的牌；为空表示没有可点击的牌 */
@@ -34,6 +38,8 @@ const props = withDefaults(
   {
     faceDown: false,
     count: undefined,
+    backSize: 'xs',
+    fourAi: false,
     position: 'S',
     clickable: false,
     selectable: () => [],
@@ -172,10 +178,13 @@ function cardTitle(card: CardCode): string {
 </script>
 
 <template>
-  <div class="hand" :class="[`pos-${position}`, { 'face-down': faceDown }]">
+  <div
+    class="hand"
+    :class="[`pos-${position}`, { 'face-down': faceDown, 'is-four-ai': fourAi }]"
+  >
     <div v-if="faceDown" class="backs" :aria-label="`${downCount} 张牌`">
       <span v-for="index in downCount" :key="index" class="back-slot">
-        <PlayingCard back size="xs" />
+        <PlayingCard back :size="backSize" />
       </span>
       <span v-if="downCount === 0" class="empty-hand">无牌</span>
     </div>
@@ -271,11 +280,52 @@ function cardTitle(card: CardCode): string {
   --hand-card-h: 223px;
   --hand-card-step: 54px;
   --card-overlap: calc(var(--hand-card-step) - var(--hand-card-w));
+  position: relative;
   display: flex;
   justify-content: center;
   min-width: 0;
   max-width: 100%;
   padding-top: 18px;
+}
+
+/* 四 AI 观察模式：四家共用同一套牌面尺寸，随视口宽高自适应，避免出现滚动条 */
+.hand.is-four-ai {
+  --hand-card-w: clamp(52px, min(8vw, 13.2vh), 118px);
+  --hand-card-h: calc(var(--hand-card-w) * 1.4);
+  --hand-card-step: clamp(17px, min(2.25vw, 3.8vh), 32px);
+  padding-top: 30px;
+}
+
+/* 牌背与牌面占用相同尺寸，开牌/闭牌切换不会改变牌桌布局 */
+.hand.is-four-ai :deep(.backs .pc) {
+  --pc-w: var(--hand-card-w);
+  --pc-h: var(--hand-card-h);
+  --pc-radius: clamp(8px, calc(var(--hand-card-w) * 0.1), 14px);
+}
+
+.hand.is-four-ai .backs {
+  min-height: var(--hand-card-h);
+  padding-left: 6px;
+}
+
+.hand.is-four-ai .hand-row {
+  padding-left: 6px;
+}
+
+.hand.is-four-ai .back-slot + .back-slot {
+  margin-left: var(--card-overlap);
+}
+
+/* 四家手牌总宽一致：观察模式不再为花色组额外加间距 */
+.hand.is-four-ai .suit-group + .suit-group {
+  margin-left: var(--card-overlap);
+}
+
+.hand.is-four-ai :deep(.pc.size-xxl) {
+  --pc-radius: clamp(8px, calc(var(--hand-card-w) * 0.1), 14px);
+  --pc-rank: clamp(20px, calc(var(--hand-card-w) * 0.22), 32px);
+  --pc-suit: clamp(15px, calc(var(--hand-card-w) * 0.16), 23px);
+  --pc-center: clamp(32px, calc(var(--hand-card-w) * 0.35), 50px);
 }
 
 .hand-row {

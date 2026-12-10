@@ -56,6 +56,8 @@ export type GamePhase = 'LIGHTING' | 'PLAYING' | 'DEAL_END' | 'MATCH_END';
 export interface DealRecord {
   readonly roundNumber: number;
   readonly dealNumber: number;
+  /** 本副亮牌前的本局累计小分；试打导入时保留原始副前总分。 */
+  readonly scoresBefore: TeamValues;
   readonly score: DealScore;
   readonly roundSettlement: RoundSettlement | null;
   /** 本副发牌后四家原始手牌，供结算后的详情/复盘使用。 */
@@ -183,6 +185,35 @@ export interface NewMatchOptions {
   readonly humanSeats?: readonly Seat[];
   /** Optional per-seat strategy override. Missing seats use `strategy` or fallback. */
   readonly strategies?: Readonly<Partial<Record<Seat, StrategySession>>>;
+  /**
+   * Trial-play mode: start from imported deals instead of a shuffled deck.
+   * Every deal keeps its own `scoresBefore`; trial results never carry into the
+   * next deal. When omitted the controller runs a normal match.
+   */
+  readonly trial?: TrialMatchOptions;
+}
+
+/**
+ * One imported deal prepared for trial play. The hands are reconstructed from
+ * the exported `playedCards`; `litCards` keeps the original lighting choices so
+ * AI seats can reproduce the reviewed deal.
+ */
+export interface TrialDealSetup {
+  readonly roundNumber: number;
+  readonly dealNumber: number;
+  readonly hands: Readonly<Record<Seat, readonly CardCode[]>>;
+  readonly leaderSeat: Seat;
+  readonly litCards: readonly RevealedLight[];
+  /** Original pre-deal round score imported with this deal. */
+  readonly scoresBefore: TeamValues;
+  /** Original play order, used by the table's「回放」action. */
+  readonly playedCards?: readonly TrickPlay[];
+}
+
+export interface TrialMatchOptions {
+  readonly deals: readonly TrialDealSetup[];
+  /** Zero-based index of the first deal to play. Defaults to 0. */
+  readonly startIndex?: number;
 }
 
 const EMPTY_TEAM_VALUES = (): TeamValues => ({ A: 0, B: 0 });
@@ -434,6 +465,7 @@ export class MatchController {
   private readonly autoCompleteFastFinish: boolean;
   private fastFinishInProgress = false;
   private lightingState: LightingState;
+  private trial: { readonly deals: readonly TrialDealSetup[]; index: number } | null;
 
   private constructor(
     state: InternalGameState,
@@ -441,6 +473,7 @@ export class MatchController {
     humanSeats: ReadonlySet<Seat>,
     lightingState: LightingState,
     autoCompleteFastFinish: boolean,
+    trial: { readonly deals: readonly TrialDealSetup[]; index: number } | null = null,
   ) {
     this.currentState = state;
     this.strategies = strategies;
@@ -448,6 +481,7 @@ export class MatchController {
     this.primaryStrategy = strategies.S;
     this.lightingState = lightingState;
     this.autoCompleteFastFinish = autoCompleteFastFinish;
+    this.trial = trial;
   }
 
   static async create(options: NewMatchOptions): Promise<MatchController> {
@@ -459,6 +493,33 @@ export class MatchController {
     if (!isValidSeed(seed)) throw new TypeError('Match seed must contain 64 hexadecimal characters');
     const humanSeats = resolveHumanSeats(options);
     const strategies = resolveStrategies(options);
+    if (options.trial) {
+      const { deals } = options.trial;
+      if (deals.length === 0) throw new RangeError('Trial mode requires at least one deal');
+      const startIndex = options.trial.startIndex ?? 0;
+      if (!Number.isInteger(startIndex) || startIndex < 0 || startIndex >= deals.length) {
+        throw new RangeError('Trial startIndex must point at an imported deal');
+      }
+      const { state, lightingState } = MatchController.createTrialDealState({
+        mode: options.mode,
+        dealLimit,
+        fastFinishEnabled: options.fastFinish ?? true,
+        primaryStrategy: strategies.S,
+        setup: deals[startIndex] as TrialDealSetup,
+        seed,
+      });
+      const controller = new MatchController(
+        state,
+        strategies,
+        humanSeats,
+        lightingState,
+        options.autoCompleteFastFinish ?? true,
+        { deals, index: startIndex },
+      );
+      controller.submitTrialAiLighting();
+      controller.maybeRevealLighting();
+      return controller;
+    }
     const { state, lightingState } = await MatchController.createDealState({
       mode: options.mode,
       dealLimit,
@@ -561,6 +622,164 @@ export class MatchController {
 
   get humanSeatList(): readonly Seat[] {
     return SEATS.filter((seat) => this.humanSeats.has(seat));
+  }
+
+  /** True when this controller replays imported deals without score continuity. */
+  get trialMode(): boolean {
+    return this.trial !== null;
+  }
+
+  /** Zero-based index of the current imported deal in trial mode. */
+  get trialDealIndex(): number | null {
+    return this.trial?.index ?? null;
+  }
+
+  /** Original lighting choice for one seat in the current trial deal. */
+  trialLightingCards(seat: Seat): readonly CardCode[] {
+    const setup = this.trial?.deals[this.trial.index];
+    if (!setup) return [];
+    return setup.litCards.filter((light) => light.seat === seat).map(({ card }) => card);
+  }
+
+  /** Whether the current imported deal has a complete original play order. */
+  get trialReplayAvailable(): boolean {
+    const setup = this.trial?.deals[this.trial.index];
+    return (setup?.playedCards?.length ?? 0) > 0;
+  }
+
+  /** Total number of recorded plays in the current trial deal. */
+  get trialReplayPlayCount(): number {
+    return this.trial?.deals[this.trial.index]?.playedCards?.length ?? 0;
+  }
+
+  /**
+   * Move the current trial deal to a recorded playback position.
+   *
+   * `position` counts cards from the start of the deal (0 = after original
+   * lighting, 52 = settled deal). The state is rebuilt from the imported setup
+   * so backward seeking is deterministic and never requires an undo log.
+   */
+  async seekTrialReplay(position: number): Promise<MatchGameState> {
+    const trial = this.trial;
+    if (!trial) throw new Error('Trial replay is only available for imported deals');
+    const setup = trial.deals[trial.index];
+    if (!setup) throw new Error('The current trial deal is missing from the import');
+    const plays = setup.playedCards ?? [];
+    if (!Number.isInteger(position) || position < 0 || position > plays.length) {
+      throw new RangeError(`Trial replay position must be between 0 and ${plays.length}`);
+    }
+
+    const state = this.currentState;
+    this.fastFinishInProgress = false;
+    const { state: nextState, lightingState } = MatchController.createTrialDealState({
+      mode: state.mode,
+      dealLimit: state.dealLimit,
+      fastFinishEnabled: state.fastFinishEnabled,
+      primaryStrategy: this.primaryStrategy,
+      setup,
+      seed: state.dealSeeds[0] as string,
+    });
+    this.lightingState = lightingState;
+    this.currentState = {
+      ...nextState,
+      // Earlier imported deals stay available while seeking this deal.
+      deals: state.deals.filter(
+        (deal) =>
+          deal.roundNumber !== setup.roundNumber || deal.dealNumber !== setup.dealNumber,
+      ),
+    };
+    this.submitTrialOriginalLighting();
+    this.maybeRevealLighting();
+
+    for (let index = 0; index < position; index += 1) {
+      const play = plays[index] as TrickPlay;
+      if (this.currentState.turnSeat !== play.seat) {
+        throw new Error(
+          `Trial replay expected seat ${this.currentState.turnSeat} but imported play is ${play.seat}`,
+        );
+      }
+      await this.commitPlay(play.seat, play.card, null);
+      if (this.currentState.currentTrick.length === 4) {
+        const settled = buildSettledTrickState(this.currentState);
+        if (settled.playedCards.length === plays.length) {
+          await this.finishDeal(settled);
+        } else {
+          this.currentState = settled;
+        }
+      }
+    }
+    return this.state;
+  }
+
+  /**
+   * Reset the current trial deal to its imported initial state and restart
+   * lighting. Completed deals before this one stay available for review.
+   */
+  restartTrialDeal(): MatchGameState {
+    const trial = this.trial;
+    if (!trial) throw new Error('Trial restart is only available for imported deals');
+    const setup = trial.deals[trial.index];
+    if (!setup) throw new Error('The current trial deal is missing from the import');
+    const state = this.currentState;
+    this.fastFinishInProgress = false;
+    const { state: nextState, lightingState } = MatchController.createTrialDealState({
+      mode: state.mode,
+      dealLimit: state.dealLimit,
+      fastFinishEnabled: state.fastFinishEnabled,
+      primaryStrategy: this.primaryStrategy,
+      setup,
+      seed: state.dealSeeds[0] as string,
+    });
+    this.lightingState = lightingState;
+    this.currentState = {
+      ...nextState,
+      // Keep earlier imported deals so 重打 only rolls back this deal.
+      deals: state.deals.filter(
+        (deal) =>
+          deal.roundNumber !== setup.roundNumber || deal.dealNumber !== setup.dealNumber,
+      ),
+    };
+    this.submitTrialAiLighting();
+    this.maybeRevealLighting();
+    return this.state;
+  }
+
+  /**
+   * Play the next card from the imported deal's original play order.
+   *
+   * Replay deliberately bypasses strategies: every seat, including the human
+   * seat, performs the recorded action so the deal can be watched exactly as it
+   * was played.
+   */
+  async replayTrialNextPlay(): Promise<MatchGameState> {
+    const setup = this.trial?.deals[this.trial.index];
+    if (!setup) throw new Error('Trial replay is only available for imported deals');
+    const state = this.currentState;
+    if (state.phase !== 'PLAYING') {
+      throw new Error('Trial replay can only advance while a deal is being played');
+    }
+    const expected = setup.playedCards?.[state.playedCards.length];
+    // A setup without play data simply cannot advance; callers should check
+    // `trialReplayAvailable` before offering the replay action.
+    if (!expected) return this.state;
+    if (state.turnSeat !== expected.seat) {
+      throw new Error(
+        `Trial replay expected seat ${state.turnSeat} but imported play is ${expected.seat}`,
+      );
+    }
+    await this.commitPlay(expected.seat, expected.card, null);
+    return this.state;
+  }
+
+  /**
+   * Whether the table can move past the current deal. Normal matches always
+   * have a pending next deal at DEAL_END; trial mode stops at the last imported
+   * deal instead of fabricating a shuffled continuation.
+   */
+  canAdvanceDeal(): boolean {
+    if (this.currentState.phase !== 'DEAL_END') return false;
+    if (this.trial) return this.trial.index + 1 < this.trial.deals.length;
+    return this.currentState.pendingDeal !== null;
   }
 
   /**
@@ -811,8 +1030,30 @@ export class MatchController {
    */
   async advanceToNextDeal(): Promise<MatchGameState> {
     const state = this.currentState;
+    if (state.phase !== 'DEAL_END') {
+      throw new Error('Next deal can only be started after a deal has ended');
+    }
+    if (this.trial) {
+      const nextIndex = this.trial.index + 1;
+      if (nextIndex >= this.trial.deals.length) return this.state;
+      this.fastFinishInProgress = false;
+      this.trial = { ...this.trial, index: nextIndex };
+      const { state: nextState, lightingState } = MatchController.createTrialDealState({
+        mode: state.mode,
+        dealLimit: state.dealLimit,
+        fastFinishEnabled: state.fastFinishEnabled,
+        primaryStrategy: this.primaryStrategy,
+        setup: this.trial.deals[nextIndex] as TrialDealSetup,
+        seed: state.dealSeeds[0] as string,
+      });
+      this.lightingState = lightingState;
+      this.currentState = nextState;
+      this.submitTrialAiLighting();
+      this.maybeRevealLighting();
+      return this.state;
+    }
     const pending = state.pendingDeal;
-    if (state.phase !== 'DEAL_END' || !pending) {
+    if (!pending) {
       throw new Error('Next deal can only be started after a deal has ended');
     }
     this.fastFinishInProgress = false;
@@ -846,6 +1087,7 @@ export class MatchController {
     }
     while (this.currentState.phase !== 'MATCH_END') {
       if (this.currentState.phase === 'DEAL_END') {
+        if (!this.canAdvanceDeal()) break;
         await this.advanceToNextDeal();
         continue;
       }
@@ -865,6 +1107,62 @@ export class MatchController {
     if (this.currentState.phase !== phase) {
       throw new Error(`Action requires phase ${phase}; current phase is ${this.currentState.phase}`);
     }
+  }
+
+  private static createTrialDealState(args: {
+    readonly mode: ControlMode;
+    readonly dealLimit: number;
+    readonly fastFinishEnabled: boolean;
+    readonly primaryStrategy: StrategySession;
+    readonly setup: TrialDealSetup;
+    readonly seed: string;
+  }): { state: InternalGameState; lightingState: LightingState } {
+    const hands = {
+      S: [...args.setup.hands.S],
+      E: [...args.setup.hands.E],
+      N: [...args.setup.hands.N],
+      W: [...args.setup.hands.W],
+    } as Record<Seat, CardCode[]>;
+    const lightingState = createLightingState(hands);
+    const state: InternalGameState = {
+      phase: 'LIGHTING',
+      mode: args.mode,
+      roundNumber: args.setup.roundNumber,
+      dealNumber: args.setup.dealNumber,
+      dealLimit: args.dealLimit,
+      fastFinishEnabled: args.fastFinishEnabled,
+      hands,
+      originalHands: {
+        S: [...hands.S],
+        E: [...hands.E],
+        N: [...hands.N],
+        W: [...hands.W],
+      },
+      capturedCards: emptyCaptured(),
+      playedCards: [],
+      currentTrick: [],
+      litCards: [],
+      firstLedSuitStatus: { ...EMPTY_FIRST_LED_STATUS },
+      leaderSeat: args.setup.leaderSeat,
+      turnSeat: args.setup.leaderSeat,
+      trickNumber: 1,
+      teamScores: { ...args.setup.scoresBefore },
+      totalPigHeads: EMPTY_TEAM_VALUES(),
+      wins: EMPTY_TEAM_VALUES(),
+      lastRound: null,
+      rounds: [],
+      deals: [],
+      dealSeeds: [args.seed],
+      pendingDeal: null,
+      strategyId: args.primaryStrategy.strategyId,
+      strategyVersion: args.primaryStrategy.strategyVersion,
+      strategyConfigurationHash: args.primaryStrategy.configurationHash,
+      lightingStatus: getPublicLightingStatus(lightingState),
+      lastDecision: null,
+      message: `试打：第 ${args.setup.roundNumber} 局 · 第 ${args.setup.dealNumber} 副：提交亮牌`,
+      matchResult: null,
+    };
+    return { state, lightingState };
   }
 
   private static async createDealState(args: {
@@ -957,6 +1255,44 @@ export class MatchController {
     }
   }
 
+  /**
+   * In trial mode non-human seats keep the imported lighting choices instead of
+   * asking their strategy. The human seat still receives the original cards as
+   * a prefilled selection so the reviewed deal can be reproduced exactly.
+   */
+  private submitTrialAiLighting(): void {
+    const setup = this.trial?.deals[this.trial.index];
+    if (!setup) return;
+    const seats = SEATS.filter((seat) => !this.humanSeats.has(seat));
+    for (const seat of seats) {
+      if (this.lightingState.submissions[seat]) continue;
+      const cards = setup.litCards
+        .filter((light) => light.seat === seat)
+        .map(({ card }) => card);
+      this.lightingState = submitLighting(this.lightingState, seat, cards);
+      this.currentState = {
+        ...this.currentState,
+        lightingStatus: getPublicLightingStatus(this.lightingState),
+      };
+    }
+  }
+
+  /** Replay applies every imported lighting choice, including the human seat's. */
+  private submitTrialOriginalLighting(): void {
+    const setup = this.trial?.deals[this.trial.index];
+    if (!setup) return;
+    for (const seat of SEATS) {
+      const cards = setup.litCards
+        .filter((light) => light.seat === seat)
+        .map(({ card }) => card);
+      this.lightingState = submitLighting(this.lightingState, seat, cards);
+      this.currentState = {
+        ...this.currentState,
+        lightingStatus: getPublicLightingStatus(this.lightingState),
+      };
+    }
+  }
+
   private maybeRevealLighting(): void {
     if (!SEATS.every((seat) => this.lightingState.submissions[seat] !== undefined)) return;
     this.lightingState = revealLighting(this.lightingState, true);
@@ -1013,6 +1349,7 @@ export class MatchController {
     const dealRecord: DealRecord = {
       roundNumber: state.roundNumber,
       dealNumber: state.dealNumber,
+      scoresBefore: { ...state.teamScores },
       score,
       roundSettlement,
       originalHands: {
@@ -1031,6 +1368,26 @@ export class MatchController {
       },
     };
     const deals = [...state.deals, dealRecord];
+    if (this.trial) {
+      /*
+       * Trial deals are independent. Show the result of this deal, but stop at
+       * DEAL_END without writing a round record or carrying the score forward.
+       * `advanceToNextDeal` rebuilds the next imported deal from its own
+       * `scoresBefore`, so trial results never influence later pre-deal scores.
+       */
+      const isLastTrialDeal = this.trial.index + 1 >= this.trial.deals.length;
+      this.currentState = {
+        ...state,
+        phase: 'DEAL_END',
+        deals,
+        teamScores: nextTeamScores,
+        pendingDeal: null,
+        message: isLastTrialDeal
+          ? `试打：第 ${state.roundNumber} 局 · 第 ${state.dealNumber} 副结束（导入牌副已全部打完）`
+          : `试打：第 ${state.roundNumber} 局 · 第 ${state.dealNumber} 副结束；下一副仍使用导入的副前总分`,
+      };
+      return;
+    }
     if (!roundSettlement) {
       const pigOwner = SEATS.find((seat) => state.capturedCards[seat].includes(encodeCard('♠', 12)));
       if (!pigOwner) throw new Error('Completed deal has no owner for the spade queen');

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
 import { HEART_A, PIG, SHEEP, TRANSFORMER, cardSuit, type CardCode, type Seat } from '@card-platform/pig-domain';
 import { MatchController, type ControlMode, type MatchGameState, type TrickPlay } from '@card-platform/pig-domain';
 import { getLegalCards } from '@card-platform/pig-domain';
@@ -16,6 +16,7 @@ import SeatLitCards from './components/SeatLitCards.vue';
 import TurnArrow from './components/TurnArrow.vue';
 import DealDetailsDialog from './components/DealDetailsDialog.vue';
 import DealSummary from './components/DealSummary.vue';
+import MatchScoreBoard from './components/MatchScoreBoard.vue';
 import PreviousTrickPreview from './components/PreviousTrickPreview.vue';
 import DynamicAnalysisDialog from './components/DynamicAnalysisDialog.vue';
 import StrategyPanel from './components/StrategyPanel.vue';
@@ -23,6 +24,7 @@ import { buildRecommendationDetail } from './recommendation';
 import { buildDealRoundScore, type CompletedMatchExport } from './dealReview';
 import { loadDealCorrections } from './dealAnnotations';
 import { nextMatchNumber } from './matchReview';
+import { parseTrialFile, type ImportedTrialFile } from './trialImport';
 
 const keyCards = [PIG, SHEEP, TRANSFORMER, HEART_A];
 const requestedSeed = new URLSearchParams(window.location.search).get('seed') ?? undefined;
@@ -50,6 +52,19 @@ const matchKey = ref<string | null>(null);
 const completedMatches = ref<CompletedMatchExport[]>([]);
 /** 当前盘的盘号；未打完时先占用“下一个盘号”。 */
 const activeMatchNumber = ref<number | null>(null);
+const matchMenuOpen = ref(false);
+const importInput = ref<HTMLInputElement | null>(null);
+const pendingTrialImport = shallowRef<ImportedTrialFile | null>(null);
+const importPickerVisible = ref(false);
+const importError = ref('');
+/** 回放控制是否接管牌桌（暂停时仍为 true，避免 AI/人工插入动作）。 */
+const trialReplayRunning = ref(false);
+/** 回放是否正在自动推进。 */
+const trialReplayPlaying = ref(false);
+/** 当前回放位置：从本副第 0 手到第 52 手。 */
+const trialReplayPosition = ref(0);
+let trialReplayToken = 0;
+let trialSeeking = false;
 let advancingCpu = false;
 let advancePending = false;
 const AI_PLAY_DELAY_MS = 500;
@@ -92,19 +107,10 @@ const previousTrickNumber = computed(() => {
   if (!state) return 0;
   return Math.floor((state.playedCards.length - state.currentTrick.length) / 4);
 });
-const roundRows = computed(() =>
-  Array.from({ length: 5 }, (_, index) => {
-    const roundNumber = index + 1;
-    return {
-      roundNumber,
-      record: gameState.value?.rounds.find((round) => round.roundNumber === roundNumber) ?? null,
-    };
-  }),
-);
 
 /** True when the table advances from DEAL_END without waiting for a click. */
 const autoAdvanceDeal = computed(
-  () => autoContinue.value || autoPilot.value || gameState.value?.mode === 'FOUR_AI',
+  () => autoContinue.value || autoPilot.value,
 );
 
 function onAutoPilotChange(event: Event): void {
@@ -137,11 +143,6 @@ function formatSignedScore(value: number): string {
   return value > 0 ? `+${value}` : String(value);
 }
 
-function scoreSignClass(value: number): string {
-  if (value > 0) return 'score-positive';
-  if (value < 0) return 'score-negative';
-  return 'score-zero';
-}
 const legalHumanCards = computed(() => {
   const state = gameState.value;
   if (
@@ -184,6 +185,7 @@ const humanHandInteractive = computed(() => {
     dealing.value ||
     gameBusy.value ||
     autoPilot.value ||
+    trialReplayRunning.value ||
     fastFinishRunning.value ||
     state.fastFinish !== null ||
     state.mode !== 'HUMAN_SOUTH'
@@ -235,6 +237,51 @@ const visibleSouthHand = computed(() => {
   if (!state || state.mode !== 'HUMAN_SOUTH') return [];
   if (!dealing.value) return state.hand;
   return state.hand.slice(0, dealtCountFor('S'));
+});
+/**
+ * 四 AI 观察模式：四家手牌可分别开牌/闭牌。
+ * 默认只翻开南家，其他三家保持牌背；点按钮可单独观察。
+ */
+const fourAiSeatOpen = ref<Record<Seat, boolean>>({ S: true, E: false, N: false, W: false });
+const fourAiActive = computed(() => gameState.value?.mode === 'FOUR_AI');
+/** 当前牌桌是否来自导入文件的独立试打。 */
+const trialMode = computed(() => matchController.value?.trialMode === true);
+/** 导入牌副是否带有可供「回放」使用的完整出牌顺序。 */
+const trialReplayAvailable = computed(
+  () => trialMode.value && (matchController.value?.trialReplayAvailable ?? false),
+);
+/** 当前导入牌副的总出牌数（通常为 52）。 */
+const trialReplayPlayCount = computed(
+  () => matchController.value?.trialReplayPlayCount ?? 0,
+);
+/** 回放控制条显示的当前位置；未进入回放时跟随当前已出牌数。 */
+const trialReplayCursor = computed(() =>
+  trialReplayRunning.value
+    ? trialReplayPosition.value
+    : (gameState.value?.playedCards.length ?? 0),
+);
+/** 当前副结束后是否还有可进入的下一副（试打到最后一副即为 false）。 */
+const canAdvanceDeal = computed(() => {
+  const phase = gameState.value?.phase;
+  if (!phase) return false;
+  return matchController.value?.canAdvanceDeal() ?? false;
+});
+function toggleSeatHand(seat: Seat): void {
+  fourAiSeatOpen.value = {
+    ...fourAiSeatOpen.value,
+    [seat]: !fourAiSeatOpen.value[seat],
+  };
+}
+const fourAiSeatHands = computed<Record<Seat, readonly CardCode[]>>(() => {
+  const state = gameState.value;
+  const controller = matchController.value;
+  const read = (seat: Seat): readonly CardCode[] => {
+    if (!state) return [];
+    if (seat === 'S' && state.mode === 'HUMAN_SOUTH') return state.hand;
+    const hand = controller?.handFor(seat) ?? [];
+    return dealing.value ? hand.slice(0, dealtCountFor(seat)) : hand;
+  };
+  return { S: read('S'), E: read('E'), N: read('N'), W: read('W') };
 });
 const phaseLabel = computed(
   () =>
@@ -303,6 +350,25 @@ function wait(milliseconds: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, milliseconds));
 }
 
+/** Invalidate any in-flight trial replay loop and let AI drivers stop. */
+function cancelTrialReplay(): void {
+  trialReplayToken += 1;
+  trialReplayRunning.value = false;
+  trialReplayPlaying.value = false;
+}
+
+async function waitForAiDriverToStop(): Promise<void> {
+  while (advancingCpu) {
+    await wait(20);
+  }
+}
+
+async function waitForTrialSeekToFinish(): Promise<void> {
+  while (trialSeeking) {
+    await wait(10);
+  }
+}
+
 async function settleDisplayedTrick(controller: MatchController): Promise<void> {
   if (matchController.value !== controller) return;
   if (gameState.value?.currentTrick.length !== 4) return;
@@ -316,20 +382,36 @@ async function settleDisplayedTrick(controller: MatchController): Promise<void> 
 async function playFastFinishTrick(controller: MatchController): Promise<void> {
   fastFinishRunning.value = true;
   for (let index = 0; index < 4; index += 1) {
-    if (matchController.value !== controller) return;
+    if (matchController.value !== controller || trialReplayRunning.value) {
+      fastFinishRunning.value = false;
+      return;
+    }
     const state = gameState.value;
-    if (!state || state.phase !== 'PLAYING' || state.currentTrick.length >= 4) return;
+    if (!state || state.phase !== 'PLAYING' || state.currentTrick.length >= 4) {
+      fastFinishRunning.value = false;
+      return;
+    }
     await wait(prefersReducedMotion() ? 80 : FAST_FINISH_CARD_DELAY_MS);
-    if (matchController.value !== controller) return;
+    if (matchController.value !== controller || trialReplayRunning.value) {
+      fastFinishRunning.value = false;
+      return;
+    }
     await controller.advanceFastFinishCard();
     refreshGameState();
   }
   // Keep the fourth card visible for the same duration as a normal trick.
   await wait(prefersReducedMotion() ? 120 : TRICK_DISPLAY_MS);
-  if (matchController.value !== controller) return;
+  if (matchController.value !== controller || trialReplayRunning.value) {
+    fastFinishRunning.value = false;
+    return;
+  }
   const state = gameState.value;
-  if (!state || state.phase !== 'PLAYING' || state.currentTrick.length !== 4) return;
+  if (!state || state.phase !== 'PLAYING' || state.currentTrick.length !== 4) {
+    fastFinishRunning.value = false;
+    return;
+  }
   await controller.settleCurrentTrick();
+  fastFinishRunning.value = false;
   refreshGameState();
 }
 
@@ -341,9 +423,11 @@ async function advanceCpuUntilHuman(controller: MatchController): Promise<void> 
   advancingCpu = true;
   try {
     while (matchController.value === controller) {
+      if (trialReplayRunning.value) break;
       while (dealing.value && matchController.value === controller) {
         await wait(80);
       }
+      if (trialReplayRunning.value) break;
 
       const state = gameState.value;
       if (!state) break;
@@ -351,7 +435,10 @@ async function advanceCpuUntilHuman(controller: MatchController): Promise<void> 
         // Four-AI, auto-pilot and the explicit「自动续开」switch keep flowing;
         // a human table otherwise pauses here for the「下一副」button.
         if (!autoAdvanceDeal.value) break;
+        // Imported trial play stops after the last file deal instead of looping.
+        if (!controller.canAdvanceDeal()) break;
         await wait(AI_PLAY_DELAY_MS);
+        if (trialReplayRunning.value) break;
         if (matchController.value !== controller) break;
         // The switch may have been turned off during the short display delay.
         if (gameState.value?.phase === 'DEAL_END' && !autoAdvanceDeal.value) break;
@@ -371,6 +458,7 @@ async function advanceCpuUntilHuman(controller: MatchController): Promise<void> 
       if (state.mode === 'HUMAN_SOUTH' && state.turnSeat === 'S' && !autoPilot.value) break;
 
       await wait(AI_PLAY_DELAY_MS);
+      if (trialReplayRunning.value) break;
       if (matchController.value !== controller) break;
       const current = gameState.value;
       if (!current || current.phase !== 'PLAYING' || current.currentTrick.length >= 4) break;
@@ -516,6 +604,14 @@ watch(
     if (!pending || isDealing || busy || pilot || lightable === 0) return;
     if (prefilledLightingDeal.value === key) return;
     prefilledLightingDeal.value = key;
+    const controller = matchController.value;
+    if (controller?.trialMode) {
+      // Trial play reproduces the imported lighting choice for the human seat.
+      selectedLighting.value = controller
+        .trialLightingCards('S')
+        .filter((card) => humanLightableCards.value.includes(card));
+      return;
+    }
     const recommendation = recommendedLighting.value;
     selectedLighting.value = recommendation
       ? recommendation.cards.filter((card) => humanLightableCards.value.includes(card))
@@ -548,7 +644,19 @@ watch(autoContinue, (enabled) => {
 onBeforeUnmount(() => {
   stopDealAnimation();
   stopSingleCardAutoPlay();
+  document.removeEventListener('click', handleDocumentClick);
 });
+
+onMounted(() => {
+  document.addEventListener('click', handleDocumentClick);
+});
+
+function handleDocumentClick(event: MouseEvent): void {
+  if (!matchMenuOpen.value) return;
+  const target = event.target;
+  if (target instanceof Element && target.closest('.match-action-menu')) return;
+  matchMenuOpen.value = false;
+}
 
 function refreshGameState(): void {
   gameState.value = matchController.value?.state ?? null;
@@ -581,6 +689,18 @@ watch(
 
 /** The current match keeps its archived 盘号 after it finishes. */
 const currentMatchNumber = computed(() => activeMatchNumber.value);
+/** 整盘胜负文案：A/B 队获胜，无胜者时显示战平。 */
+const matchWinnerText = computed(() => {
+  const winner = gameState.value?.matchResult?.winner;
+  if (winner === 'A') return 'A 队获胜！';
+  if (winner === 'B') return 'B 队获胜！';
+  return '双方战平';
+});
+const matchWinnerEmoji = computed(() =>
+  gameState.value?.matchResult?.winner === 'A' || gameState.value?.matchResult?.winner === 'B'
+    ? '🏆'
+    : '🤝',
+);
 /** 下一盘号：当前盘归档后（或已归档的最后一盘之后）继续递增。 */
 const nextMatch = computed(() => nextMatchNumber(completedMatches.value));
 
@@ -604,6 +724,9 @@ async function startMatch(): Promise<void> {
   gameError.value = '';
   gameBusy.value = true;
   fastFinishRunning.value = false;
+  cancelTrialReplay();
+  stopDealAnimation();
+  stopSingleCardAutoPlay();
   let controller: MatchController | null = null;
   try {
     const strategy = activeBinding.value
@@ -621,6 +744,8 @@ async function startMatch(): Promise<void> {
     selectedLighting.value = [];
     prefilledLightingDeal.value = null;
     selectedPlayCard.value = null;
+    fourAiSeatOpen.value = { S: true, E: false, N: false, W: false };
+    autoContinue.value = gameMode.value === 'FOUR_AI';
     refreshGameState();
     if (gameState.value) startDealAnimation();
   } catch (error) {
@@ -637,6 +762,7 @@ async function startMatch(): Promise<void> {
 }
 
 function returnToStart(): void {
+  cancelTrialReplay();
   stopDealAnimation();
   stopSingleCardAutoPlay();
   matchController.value = null;
@@ -652,6 +778,290 @@ function returnToStart(): void {
   fastFinishRunning.value = false;
   detailsVisible.value = false;
   previousPreviewOpen.value = false;
+  matchMenuOpen.value = false;
+  importPickerVisible.value = false;
+  pendingTrialImport.value = null;
+  importError.value = '';
+}
+
+function startNewMatchFromMenu(): void {
+  matchMenuOpen.value = false;
+  void startMatch();
+}
+
+function chooseImportFile(): void {
+  matchMenuOpen.value = false;
+  importInput.value?.click();
+}
+
+function closeImportPicker(): void {
+  importPickerVisible.value = false;
+  pendingTrialImport.value = null;
+  importError.value = '';
+}
+
+async function onImportFileChange(event: Event): Promise<void> {
+  const input = event.target;
+  if (!(input instanceof HTMLInputElement)) return;
+  const file = input.files?.[0];
+  input.value = '';
+  if (!file) return;
+  importError.value = '';
+  pendingTrialImport.value = null;
+  try {
+    const parsed = parseTrialFile(await file.text());
+    if (parsed.deals.length === 1) {
+      pendingTrialImport.value = parsed;
+      await startTrial(0);
+      return;
+    }
+    pendingTrialImport.value = parsed;
+    importPickerVisible.value = true;
+  } catch (error) {
+    importError.value = error instanceof Error ? error.message : String(error);
+    importPickerVisible.value = true;
+  }
+}
+
+/**
+ * Start independent trial play from one imported deal. Choosing an index plays
+ * that deal and then continues in file order; each deal is rebuilt from its own
+ * `scoresBefore`, so results never accumulate across deals.
+ */
+async function startTrial(startIndex: number): Promise<void> {
+  const imported = pendingTrialImport.value;
+  if (!imported || startIndex < 0 || startIndex >= imported.deals.length) return;
+  const state = gameState.value;
+  if (state && state.phase !== 'MATCH_END') {
+    const confirmed = window.confirm(
+      '当前牌桌尚未结束，导入试打会放弃当前进度。确定继续吗？',
+    );
+    if (!confirmed) return;
+  }
+  gameError.value = '';
+  importError.value = '';
+  importPickerVisible.value = false;
+  gameBusy.value = true;
+  fastFinishRunning.value = false;
+  cancelTrialReplay();
+  stopDealAnimation();
+  stopSingleCardAutoPlay();
+  let controller: MatchController | null = null;
+  try {
+    const strategy = activeBinding.value
+      ? await createSessionFromResolvedStrategy(activeBinding.value)
+      : await createStrategySession(null, requestedImplementation);
+    controller = await MatchController.create({
+      mode: gameMode.value,
+      strategy,
+      autoCompleteFastFinish: false,
+      ...(requestedSeed ? { seed: requestedSeed } : {}),
+      trial: { deals: imported.deals, startIndex },
+    });
+    matchController.value = controller;
+    matchKey.value = `trial:${imported.matchNumber}:${Date.now().toString(36)}`;
+    activeMatchNumber.value = null;
+    selectedLighting.value = [];
+    prefilledLightingDeal.value = null;
+    selectedPlayCard.value = null;
+    fourAiSeatOpen.value = { S: true, E: false, N: false, W: false };
+    autoContinue.value = gameMode.value === 'FOUR_AI';
+    autoPilot.value = false;
+    refreshGameState();
+    if (gameState.value) startDealAnimation();
+    pendingTrialImport.value = null;
+  } catch (error) {
+    matchController.value = null;
+    gameState.value = null;
+    activeMatchNumber.value = null;
+    gameError.value = error instanceof Error ? error.message : String(error);
+  } finally {
+    gameBusy.value = false;
+  }
+  if (controller && matchController.value === controller && gameState.value?.phase === 'PLAYING') {
+    void advanceCpuUntilHuman(controller);
+  }
+}
+
+function prepareTrialDealRestart(): void {
+  stopSingleCardAutoPlay();
+  selectedLighting.value = [];
+  prefilledLightingDeal.value = null;
+  selectedPlayCard.value = null;
+  fastFinishRunning.value = false;
+  gameError.value = '';
+}
+
+/** 重打：把当前导入牌副恢复到亮牌前，其他已完成牌副保持可复盘。 */
+async function restartTrialDeal(): Promise<void> {
+  const controller = matchController.value;
+  if (!controller?.trialMode || dealing.value) return;
+  cancelTrialReplay();
+  await waitForAiDriverToStop();
+  await waitForTrialSeekToFinish();
+  if (matchController.value !== controller) return;
+  prepareTrialDealRestart();
+  trialReplayPosition.value = 0;
+  gameBusy.value = true;
+  try {
+    controller.restartTrialDeal();
+    refreshGameState();
+  } catch (error) {
+    gameError.value = error instanceof Error ? error.message : String(error);
+    return;
+  } finally {
+    gameBusy.value = false;
+  }
+  if (matchController.value !== controller || !gameState.value) return;
+  startDealAnimation();
+  if (gameState.value.phase === 'PLAYING') {
+    void advanceCpuUntilHuman(controller);
+  }
+}
+
+/**
+ * 回放控制：把当前导入牌副定位到第 `position` 手。
+ *
+ * 每次定位都由控制器从导入初始状态重建，因此后退同样是确定性的。
+ * `shouldPlay` 为 true 时定位完成后自动开始推进。
+ */
+async function seekTrialPlayback(position: number, shouldPlay = false): Promise<boolean> {
+  const controller = matchController.value;
+  if (
+    !controller?.trialMode ||
+    !controller.trialReplayAvailable ||
+    dealing.value ||
+    trialSeeking
+  ) {
+    return false;
+  }
+  const total = controller.trialReplayPlayCount;
+  const target = Math.max(0, Math.min(total, Math.trunc(position)));
+  const token = ++trialReplayToken;
+  trialSeeking = true;
+  trialReplayPlaying.value = false;
+  trialReplayRunning.value = true;
+  // 回放拥有全部出牌权，停掉可能正在进行的托管自动出牌。
+  autoPilot.value = false;
+  await waitForAiDriverToStop();
+  if (token !== trialReplayToken || matchController.value !== controller) {
+    trialSeeking = false;
+    return false;
+  }
+
+  prepareTrialDealRestart();
+  try {
+    await controller.seekTrialReplay(target);
+    trialReplayPosition.value = target;
+    refreshGameState();
+    // At the settled end there is nothing left to control; release the table
+    // so the normal「自动续开」/DEAL_END flow can resume.
+    if (target >= total) trialReplayRunning.value = false;
+  } catch (error) {
+    gameError.value = error instanceof Error ? error.message : String(error);
+    if (token === trialReplayToken) trialReplayRunning.value = false;
+    return false;
+  } finally {
+    trialSeeking = false;
+  }
+  if (token !== trialReplayToken || matchController.value !== controller) return false;
+
+  if (shouldPlay) {
+    trialReplayPlaying.value = true;
+    void runTrialPlaybackLoop(controller, token);
+  }
+  return true;
+}
+
+async function runTrialPlaybackLoop(
+  controller: MatchController,
+  token: number,
+): Promise<void> {
+  try {
+    while (
+      matchController.value === controller &&
+      token === trialReplayToken &&
+      trialReplayPlaying.value
+    ) {
+      const total = controller.trialReplayPlayCount;
+      if (trialReplayPosition.value >= total) break;
+      await wait(prefersReducedMotion() ? 80 : AI_PLAY_DELAY_MS);
+      if (
+        token !== trialReplayToken ||
+        matchController.value !== controller ||
+        !trialReplayPlaying.value
+      ) {
+        return;
+      }
+      const target = trialReplayPosition.value + 1;
+      trialSeeking = true;
+      try {
+        await controller.seekTrialReplay(target);
+        trialReplayPosition.value = target;
+        refreshGameState();
+      } finally {
+        trialSeeking = false;
+      }
+    }
+  } catch (error) {
+    gameError.value = error instanceof Error ? error.message : String(error);
+  } finally {
+    if (token === trialReplayToken) {
+      trialReplayPlaying.value = false;
+      if (trialReplayPosition.value >= controller.trialReplayPlayCount) {
+        trialReplayRunning.value = false;
+      }
+    }
+  }
+}
+
+/** ⏮ 回到本副开头（亮牌已按原结果应用，停在第一手）。 */
+async function restartTrialPlayback(): Promise<void> {
+  await seekTrialPlayback(0);
+}
+
+/** ◀ 后退一手并暂停。 */
+async function stepTrialPlaybackBack(): Promise<void> {
+  const current = trialReplayRunning.value
+    ? trialReplayPosition.value
+    : (gameState.value?.playedCards.length ?? 0);
+  await seekTrialPlayback(current - 1);
+}
+
+/** ⏭ 前进一手并暂停。 */
+async function stepTrialPlaybackForward(): Promise<void> {
+  const current = trialReplayRunning.value
+    ? trialReplayPosition.value
+    : (gameState.value?.playedCards.length ?? 0);
+  await seekTrialPlayback(current + 1);
+}
+
+/** ▶ / ⏸ 播放或暂停自动回放。 */
+async function toggleTrialPlayback(): Promise<void> {
+  const controller = matchController.value;
+  if (
+    !controller?.trialMode ||
+    !controller.trialReplayAvailable ||
+    dealing.value
+  ) {
+    return;
+  }
+  if (trialReplayPlaying.value) {
+    trialReplayPlaying.value = false;
+    return;
+  }
+  if (trialSeeking) return;
+  const total = controller.trialReplayPlayCount;
+  const current = trialReplayRunning.value
+    ? trialReplayPosition.value
+    : (gameState.value?.playedCards.length ?? 0);
+  // 首次播放、播到结尾或尚未进入回放时，都从本副开头开始。
+  if (!trialReplayRunning.value || current >= total) {
+    await seekTrialPlayback(0, true);
+    return;
+  }
+  trialReplayPlaying.value = true;
+  void runTrialPlaybackLoop(controller, trialReplayToken);
 }
 
 function toggleLighting(card: CardCode): void {
@@ -664,6 +1074,7 @@ async function submitAutoLighting(): Promise<void> {
   const controller = matchController.value;
   const state = gameState.value;
   if (!controller || !state || !humanLightingPending.value || dealing.value || gameBusy.value) return;
+  if (trialReplayRunning.value) return;
   gameError.value = '';
   gameBusy.value = true;
   try {
@@ -683,7 +1094,7 @@ async function submitAutoLighting(): Promise<void> {
 
 async function submitLighting(cards: readonly CardCode[] = selectedLighting.value): Promise<void> {
   const controller = matchController.value;
-  if (!controller) return;
+  if (!controller || trialReplayRunning.value) return;
   gameError.value = '';
   gameBusy.value = true;
   try {
@@ -702,7 +1113,7 @@ async function submitLighting(cards: readonly CardCode[] = selectedLighting.valu
 
 async function playCard(card: CardCode): Promise<void> {
   const controller = matchController.value;
-  if (!controller) return;
+  if (!controller || trialReplayRunning.value) return;
   gameError.value = '';
   gameBusy.value = true;
   selectedPlayCard.value = null;
@@ -726,6 +1137,8 @@ async function continueToNextDeal(): Promise<void> {
   const controller = matchController.value;
   const state = gameState.value;
   if (!controller || !state || state.phase !== 'DEAL_END' || gameBusy.value) return;
+  if (!controller.canAdvanceDeal()) return;
+  cancelTrialReplay();
   gameError.value = '';
   gameBusy.value = true;
   selectedPlayCard.value = null;
@@ -759,6 +1172,7 @@ const singleLegalCardKey = computed(() => {
     gameBusy.value,
     dealing.value,
     autoPilot.value,
+    trialReplayRunning.value,
   ].join(':');
 });
 
@@ -774,7 +1188,8 @@ watch(singleLegalCardKey, () => {
     legal.length !== 1 ||
     gameBusy.value ||
     dealing.value ||
-    autoPilot.value
+    autoPilot.value ||
+    trialReplayRunning.value
   ) {
     return;
   }
@@ -791,7 +1206,8 @@ watch(singleLegalCardKey, () => {
       currentLegal[0] === card &&
       !gameBusy.value &&
       !dealing.value &&
-      !autoPilot.value
+      !autoPilot.value &&
+      !trialReplayRunning.value
     ) {
       void playCard(card);
     }
@@ -801,17 +1217,34 @@ watch(singleLegalCardKey, () => {
 </script>
 
 <template>
-  <main class="page-shell">
+  <main class="page-shell" :class="{ 'has-four-ai': fourAiActive }">
     <header class="page-header" :class="{ 'has-game': gameState }">
       <div class="brand">
         <p class="eyebrow">GONGZHU · SINGLE PLAYER</p>
-        <h1>拱猪单机版</h1>
+        <h1>
+          <button
+            class="brand-home-button"
+            type="button"
+            title="返回开始的设置页面"
+            @click="returnToStart"
+          >
+            拱猪游戏
+          </button>
+        </h1>
       </div>
       <div v-if="gameState" class="header-match-info" aria-live="polite">
-        <strong class="header-match-number">第 {{ currentMatchNumber ?? 1 }} 盘</strong>
+        <strong class="header-match-number" :class="{ 'is-trial': trialMode }">
+          {{ trialMode ? '试打' : `第 ${currentMatchNumber ?? 1} 盘` }}
+        </strong>
         <span class="header-info-divider" aria-hidden="true">·</span>
-        <strong>第 {{ gameState.roundNumber }} / 5 局</strong>
-        <span>第 {{ gameState.dealNumber }} / {{ gameState.dealLimit }} 副</span>
+        <template v-if="trialMode">
+          <strong>第 {{ gameState.roundNumber }} 局</strong>
+          <span>第 {{ gameState.dealNumber }} 副</span>
+        </template>
+        <template v-else>
+          <strong>第 {{ gameState.roundNumber }} / 5 局</strong>
+          <span>第 {{ gameState.dealNumber }} / {{ gameState.dealLimit }} 副</span>
+        </template>
         <span class="header-phase">{{ phaseLabel }}</span>
         <span class="header-message">{{ gameState.message }}</span>
       </div>
@@ -820,15 +1253,13 @@ watch(singleLegalCardKey, () => {
         <label
           class="pilot-switch"
           :class="{
-            on: autoContinue || gameState.mode === 'FOUR_AI',
-            disabled: gameState.mode === 'FOUR_AI',
+            on: autoContinue,
           }"
-          title="开启后本副结束不显示「下一副」，自动发下一副"
+          title="开启后本副结束不显示「下一副」，自动发下一副；四 AI 模式也可关闭后手动进入下一副"
         >
           <input
             type="checkbox"
-            :checked="autoContinue || gameState.mode === 'FOUR_AI'"
-            :disabled="gameState.mode === 'FOUR_AI'"
+            :checked="autoContinue"
             @change="onAutoContinueChange"
           >
           <span class="pilot-track" aria-hidden="true"><i /></span>
@@ -874,9 +1305,28 @@ watch(singleLegalCardKey, () => {
         >
           打牌详情
         </button>
-        <button class="primary-button" type="button" :disabled="gameBusy" @click="startMatch">
-          {{ gameBusy ? '准备中' : '新建对局' }}
-        </button>
+        <div class="match-action-menu">
+          <button
+            class="primary-button match-menu-trigger"
+            type="button"
+            :disabled="gameBusy"
+            aria-haspopup="menu"
+            :aria-expanded="matchMenuOpen"
+            title="新建对局，或导入导出的牌局数据进行试打"
+            @click.stop="matchMenuOpen = !matchMenuOpen"
+          >
+            {{ gameBusy ? '准备中' : '新建对局' }}
+            <span class="match-menu-caret" aria-hidden="true">▾</span>
+          </button>
+          <div v-if="matchMenuOpen" class="match-menu-list" role="menu">
+            <button type="button" role="menuitem" @click="startNewMatchFromMenu">
+              新建对局
+            </button>
+            <button type="button" role="menuitem" @click="chooseImportFile">
+              导入牌局
+            </button>
+          </div>
+        </div>
       </div>
     </header>
 
@@ -915,85 +1365,47 @@ watch(singleLegalCardKey, () => {
                 : '新建对局'
           }}
         </button>
+        <button
+          class="header-tool-button welcome-import-button"
+          type="button"
+          :disabled="gameBusy"
+          title="选择导出的牌局 JSON，进行亮牌与出牌试打"
+          @click="chooseImportFile"
+        >
+          导入牌局试打
+        </button>
       </div>
     </section>
 
     <section v-if="gameState" class="game-panel" aria-label="拱猪牌桌">
-      <div class="card-table" :class="{ 'is-dealing': dealing }" aria-label="牌桌座位">
+      <div
+        class="card-table"
+        :class="{ 'is-dealing': dealing, 'is-four-ai': fourAiActive }"
+        aria-label="牌桌座位"
+      >
         <aside class="table-info" aria-label="对局比分与局数">
-          <div class="score-board">
-            <div class="score-board-row score-board-current">
-              <span class="score-row-label score-row-label-empty" aria-hidden="true"></span>
-              <span class="score-column-divider is-major" aria-hidden="true"></span>
-              <div class="score-team team-a">
-                <span class="score-team-name">A 队</span>
-                <strong class="score-value" :class="scoreSignClass(gameState.teamScores.A)">
-                  {{ formatSignedScore(gameState.teamScores.A) }}
-                </strong>
-              </div>
-              <span class="score-column-divider" aria-hidden="true"></span>
-              <div class="score-team team-b">
-                <span class="score-team-name">B 队</span>
-                <strong class="score-value" :class="scoreSignClass(gameState.teamScores.B)">
-                  {{ formatSignedScore(gameState.teamScores.B) }}
-                </strong>
-              </div>
-            </div>
-            <div
-              v-for="row in roundRows"
-              :key="row.roundNumber"
-              class="score-board-row score-board-round"
-              :class="{ current: gameState.phase !== 'MATCH_END' && gameState.roundNumber === row.roundNumber }"
-            >
-              <span class="score-row-label">{{ row.roundNumber }}局</span>
-              <span class="score-column-divider is-major" aria-hidden="true"></span>
-              <div class="round-cell">
-                <strong
-                  v-if="row.record"
-                  class="round-cell-score"
-                  :class="scoreSignClass(row.record.scores.A)"
-                >{{ formatSignedScore(row.record.scores.A) }}</strong>
-                <strong v-else class="round-cell-score score-zero">—</strong>
-                <span
-                  v-if="row.record"
-                  class="pig-icons"
-                  :aria-label="`A 队第 ${row.roundNumber} 局 ${row.record.pigHeads.A} 个猪头`"
-                >
-                  <span
-                    v-for="head in row.record.pigHeads.A"
-                    :key="`a-${row.roundNumber}-${head}`"
-                    aria-hidden="true"
-                  >🐷</span>
-                </span>
-              </div>
-              <span class="score-column-divider" aria-hidden="true"></span>
-              <div class="round-cell">
-                <strong
-                  v-if="row.record"
-                  class="round-cell-score"
-                  :class="scoreSignClass(row.record.scores.B)"
-                >{{ formatSignedScore(row.record.scores.B) }}</strong>
-                <strong v-else class="round-cell-score score-zero">—</strong>
-                <span
-                  v-if="row.record"
-                  class="pig-icons"
-                  :aria-label="`B 队第 ${row.roundNumber} 局 ${row.record.pigHeads.B} 个猪头`"
-                >
-                  <span
-                    v-for="head in row.record.pigHeads.B"
-                    :key="`b-${row.roundNumber}-${head}`"
-                    aria-hidden="true"
-                  >🐷</span>
-                </span>
-              </div>
-            </div>
-          </div>
+          <MatchScoreBoard
+            :team-scores="gameState.teamScores"
+            :rounds="gameState.rounds"
+            :round-number="gameState.roundNumber"
+            :phase="gameState.phase"
+          />
         </aside>
 
         <div class="table-seat seat-north">
           <div class="seat-plate">
             <strong>北</strong>
             <span>A 队 · AI</span>
+            <button
+              v-if="fourAiActive"
+              class="seat-reveal-toggle"
+              type="button"
+              :aria-pressed="fourAiSeatOpen.N"
+              :title="fourAiSeatOpen.N ? '收起北家手牌，改为只看牌背' : '翻开北家手牌，观察具体持牌'"
+              @click="toggleSeatHand('N')"
+            >
+              {{ fourAiSeatOpen.N ? '闭牌' : '开牌' }}
+            </button>
             <span class="seat-count">{{ dealtCountFor('N') }} 张</span>
           </div>
           <div class="seat-hand-row">
@@ -1002,7 +1414,14 @@ watch(singleLegalCardKey, () => {
               seat="N"
               :played-cards="gameState.playedCards.map(({ card }) => card)"
             />
-            <Hand :cards="[]" :count="dealtCountFor('N')" face-down position="N" />
+            <Hand
+              :cards="fourAiActive && fourAiSeatOpen.N ? fourAiSeatHands.N : []"
+              :count="dealtCountFor('N')"
+              :face-down="!fourAiActive || !fourAiSeatOpen.N"
+              :back-size="fourAiActive ? 'xxl' : 'xs'"
+              position="N"
+              :four-ai="fourAiActive"
+            />
             <CapturedCards :cards="gameState.capturedCards.N" :auto-lit-cards="autoLitCardCodes" :lit-cards="litCardCodes" />
           </div>
           <TurnArrow v-if="isSeatTurn('N')" position="N" />
@@ -1012,6 +1431,16 @@ watch(singleLegalCardKey, () => {
           <div class="seat-plate">
             <strong>西</strong>
             <span>B 队 · AI</span>
+            <button
+              v-if="fourAiActive"
+              class="seat-reveal-toggle"
+              type="button"
+              :aria-pressed="fourAiSeatOpen.W"
+              :title="fourAiSeatOpen.W ? '收起西家手牌，改为只看牌背' : '翻开西家手牌，观察具体持牌'"
+              @click="toggleSeatHand('W')"
+            >
+              {{ fourAiSeatOpen.W ? '闭牌' : '开牌' }}
+            </button>
             <span class="seat-count">{{ dealtCountFor('W') }} 张</span>
           </div>
           <SeatLitCards
@@ -1020,7 +1449,14 @@ watch(singleLegalCardKey, () => {
             :played-cards="gameState.playedCards.map(({ card }) => card)"
           />
           <div class="seat-hand-row">
-            <Hand :cards="[]" :count="dealtCountFor('W')" face-down position="W" />
+            <Hand
+              :cards="fourAiActive && fourAiSeatOpen.W ? fourAiSeatHands.W : []"
+              :count="dealtCountFor('W')"
+              :face-down="!fourAiActive || !fourAiSeatOpen.W"
+              :back-size="fourAiActive ? 'xxl' : 'xs'"
+              position="W"
+              :four-ai="fourAiActive"
+            />
             <TurnArrow v-if="isSeatTurn('W')" position="W" />
           </div>
           <CapturedCards :cards="gameState.capturedCards.W" :auto-lit-cards="autoLitCardCodes" :lit-cards="litCardCodes" />
@@ -1103,6 +1539,16 @@ watch(singleLegalCardKey, () => {
           <div class="seat-plate">
             <strong>东</strong>
             <span>B 队 · AI</span>
+            <button
+              v-if="fourAiActive"
+              class="seat-reveal-toggle"
+              type="button"
+              :aria-pressed="fourAiSeatOpen.E"
+              :title="fourAiSeatOpen.E ? '收起东家手牌，改为只看牌背' : '翻开东家手牌，观察具体持牌'"
+              @click="toggleSeatHand('E')"
+            >
+              {{ fourAiSeatOpen.E ? '闭牌' : '开牌' }}
+            </button>
             <span class="seat-count">{{ dealtCountFor('E') }} 张</span>
           </div>
           <SeatLitCards
@@ -1111,7 +1557,14 @@ watch(singleLegalCardKey, () => {
             :played-cards="gameState.playedCards.map(({ card }) => card)"
           />
           <div class="seat-hand-row">
-            <Hand :cards="[]" :count="dealtCountFor('E')" face-down position="E" />
+            <Hand
+              :cards="fourAiActive && fourAiSeatOpen.E ? fourAiSeatHands.E : []"
+              :count="dealtCountFor('E')"
+              :face-down="!fourAiActive || !fourAiSeatOpen.E"
+              :back-size="fourAiActive ? 'xxl' : 'xs'"
+              position="E"
+              :four-ai="fourAiActive"
+            />
             <TurnArrow v-if="isSeatTurn('E')" position="E" />
           </div>
           <CapturedCards :cards="gameState.capturedCards.E" :auto-lit-cards="autoLitCardCodes" :lit-cards="litCardCodes" />
@@ -1125,10 +1578,18 @@ watch(singleLegalCardKey, () => {
               :played-cards="gameState.playedCards.map(({ card }) => card)"
             />
             <Hand
-              :cards="gameState.mode === 'HUMAN_SOUTH' ? visibleSouthHand : []"
-              :count="gameState.mode === 'FOUR_AI' ? dealtCountFor('S') : undefined"
-              :face-down="gameState.mode === 'FOUR_AI'"
+              :cards="
+                gameState.mode === 'HUMAN_SOUTH'
+                  ? visibleSouthHand
+                  : fourAiSeatOpen.S
+                    ? fourAiSeatHands.S
+                    : []
+              "
+              :count="fourAiActive ? dealtCountFor('S') : undefined"
+              :face-down="fourAiActive && !fourAiSeatOpen.S"
+              :back-size="fourAiActive ? 'xxl' : 'xs'"
               position="S"
+              :four-ai="fourAiActive"
               :clickable="humanHandInteractive"
               :selectable="handSelectableCards"
               :selected="handSelectedCards"
@@ -1149,13 +1610,23 @@ watch(singleLegalCardKey, () => {
               <span class="seat-plate south-plate">
                 <strong>南</strong>
                 <span>{{ gameState.mode === 'FOUR_AI' ? 'A 队 · AI' : 'A 队 · 你' }}</span>
+                <button
+                  v-if="fourAiActive"
+                  class="seat-reveal-toggle"
+                  type="button"
+                  :aria-pressed="fourAiSeatOpen.S"
+                  :title="fourAiSeatOpen.S ? '收起南家手牌，改为只看牌背' : '翻开南家手牌，观察具体持牌'"
+                  @click="toggleSeatHand('S')"
+                >
+                  {{ fourAiSeatOpen.S ? '闭牌' : '开牌' }}
+                </button>
               </span>
               <span class="seat-count">{{ dealtCountFor('S') }} 张</span>
               <button
                 v-if="humanLightingPending && humanLightableCards.length > 0"
                 class="lighting-submit"
                 type="button"
-                :disabled="gameBusy || dealing"
+                :disabled="gameBusy || dealing || trialReplayRunning"
                 @click="submitLighting()"
               >
                 {{ selectedLighting.length > 0 ? '提交亮牌' : '不亮' }}
@@ -1164,7 +1635,7 @@ watch(singleLegalCardKey, () => {
                 v-if="humanLightingPending && humanLightableCards.length > 0 && selectedLighting.length > 0"
                 class="lighting-skip"
                 type="button"
-                :disabled="gameBusy || dealing"
+                :disabled="gameBusy || dealing || trialReplayRunning"
                 @click="submitLighting([])"
               >
                 不亮
@@ -1176,26 +1647,41 @@ watch(singleLegalCardKey, () => {
                     : '点击可亮的关键牌'
                 }}
               </span>
-              <span v-else-if="gameState.phase === 'PLAYING' && gameState.turnSeat === 'S'" class="turn-hint">
+              <span
+                v-else-if="
+                  gameState.mode === 'HUMAN_SOUTH' &&
+                  gameState.phase === 'PLAYING' &&
+                  gameState.turnSeat === 'S'
+                "
+                class="turn-hint"
+              >
                 轮到你出牌 · 点击选中后右键打出，或双击直接出牌
               </span>
-              <span v-else-if="gameState.phase === 'PLAYING'" class="muted-light">
+              <span
+                v-else-if="gameState.phase === 'PLAYING' && gameState.mode !== 'FOUR_AI'"
+                class="muted-light"
+              >
                 等待 {{ gameState.turnSeat }} 家行动
               </span>
-              <span v-else-if="gameState.phase === 'DEAL_END'" class="turn-hint">
+              <span
+                v-else-if="gameState.phase === 'DEAL_END' && gameState.mode !== 'FOUR_AI'"
+                class="turn-hint"
+              >
                 {{
-                  autoAdvanceDeal
-                    ? '本副结束，正在自动续开下一副…'
-                    : '本副结束，点击右下方「下一副」继续'
+                  !canAdvanceDeal
+                    ? '导入试打结束：文件中的牌副已全部打完'
+                    : autoAdvanceDeal
+                      ? '本副结束，正在自动续开下一副…'
+                      : '本副结束，点击右下方「下一副」继续'
                 }}
               </span>
             </div>
             <div class="south-meta-actions">
               <button
-                v-if="gameState.phase === 'DEAL_END' && !autoAdvanceDeal"
+                v-if="gameState.phase === 'DEAL_END' && !autoAdvanceDeal && canAdvanceDeal"
                 class="next-deal-button"
                 type="button"
-                :disabled="gameBusy || dealing"
+                :disabled="gameBusy || dealing || trialReplayRunning"
                 @click="continueToNextDeal"
               >
                 下一副
@@ -1232,31 +1718,93 @@ watch(singleLegalCardKey, () => {
                   />
                 </div>
               </div>
+              <template v-if="trialMode">
+                <div class="trial-playback" role="group" aria-label="导入牌副回放控制">
+                  <span class="trial-playback-position" aria-live="polite">
+                    {{ trialReplayCursor }} / {{ trialReplayPlayCount }}
+                  </span>
+                  <button
+                    class="previous-deal-button trial-playback-button"
+                    type="button"
+                    :disabled="!trialReplayAvailable || gameBusy || dealing"
+                    title="回到本副开头（单步定位）"
+                    aria-label="回到本副开头"
+                    @click="restartTrialPlayback"
+                  >
+                    ⏮
+                  </button>
+                  <button
+                    class="previous-deal-button trial-playback-button"
+                    type="button"
+                    :disabled="
+                      !trialReplayAvailable ||
+                      gameBusy ||
+                      dealing ||
+                      trialReplayCursor <= 0
+                    "
+                    title="后退一手（单步）"
+                    aria-label="后退一手"
+                    @click="stepTrialPlaybackBack"
+                  >
+                    ◀
+                  </button>
+                  <button
+                    class="previous-deal-button trial-playback-button trial-playback-toggle"
+                    :class="{ 'is-playing': trialReplayPlaying }"
+                    type="button"
+                    :disabled="!trialReplayAvailable || gameBusy || dealing"
+                    :aria-pressed="trialReplayPlaying"
+                    :title="trialReplayPlaying ? '暂停连续回放' : '连续回放'"
+                    :aria-label="trialReplayPlaying ? '暂停回放' : '播放回放'"
+                    @click="toggleTrialPlayback"
+                  >
+                    {{ trialReplayPlaying ? '⏸' : '▶' }}
+                  </button>
+                  <button
+                    class="previous-deal-button trial-playback-button"
+                    type="button"
+                    :disabled="
+                      !trialReplayAvailable ||
+                      gameBusy ||
+                      dealing ||
+                      trialReplayCursor >= trialReplayPlayCount
+                    "
+                    title="前进一手（单步）"
+                    aria-label="前进一手"
+                    @click="stepTrialPlaybackForward"
+                  >
+                    ⏭
+                  </button>
+                </div>
+                <button
+                  class="previous-deal-button trial-restart-button"
+                  type="button"
+                  :disabled="gameBusy || dealing"
+                  title="把本副恢复到导入时的初始手牌并重新开始亮牌"
+                  @click="restartTrialDeal"
+                >
+                  重打
+                </button>
+              </template>
             </div>
           </div>
         </div>
 
         <div v-if="gameState.phase === 'MATCH_END'" class="match-result-overlay">
           <div class="match-result-card">
-            <p class="match-result-kicker">
-              MATCH RESULT · 第 {{ currentMatchNumber ?? 1 }} 盘结束
-            </p>
-            <h3>{{ gameState.message }}</h3>
-            <p>胜局：A 队 {{ gameState.wins.A }} · B 队 {{ gameState.wins.B }}</p>
-            <p>最终猪头：A 队 {{ gameState.totalPigHeads.A }} · B 队 {{ gameState.totalPigHeads.B }}</p>
-            <p v-if="gameState.lastRound">
-              最后一局新增猪头：A 队 {{ gameState.lastRound.pigHeads.A }} · B 队 {{ gameState.lastRound.pigHeads.B }}；
-              最后一局小分：A 队 {{ gameState.lastRound.scores.A }} · B 队 {{ gameState.lastRound.scores.B }}
-            </p>
-            <p v-if="gameState.matchResult">裁决依据：{{ gameState.matchResult.basis }}</p>
-            <ol>
-              <li v-for="round in gameState.rounds" :key="round.roundNumber">
-                第 {{ round.roundNumber }} 局：{{ round.result }} · 猪头 {{ round.pigHeads.A }} : {{ round.pigHeads.B }} · 小分 {{ round.scores.A }} : {{ round.scores.B }}
-                <span v-if="round.status.A || round.status.B">
-                  · 状态 A {{ round.status.A ?? '-' }} / B {{ round.status.B ?? '-' }}
-                </span>
-              </li>
-            </ol>
+            <p class="match-result-kicker">MATCH RESULT · 五局制</p>
+            <h3 class="match-result-title">
+              <span class="match-result-trophy" aria-hidden="true">{{ matchWinnerEmoji }}</span>
+              <span>第 {{ currentMatchNumber ?? 1 }} 盘：{{ matchWinnerText }}</span>
+            </h3>
+            <div class="match-result-scoreboard">
+              <MatchScoreBoard
+                :team-scores="gameState.teamScores"
+                :rounds="gameState.rounds"
+                :round-number="gameState.roundNumber"
+                :phase="gameState.phase"
+              />
+            </div>
             <div class="match-result-actions">
               <button class="primary-button" type="button" :disabled="gameBusy" @click="startMatch">
                 开新盘（第 {{ nextMatch }} 盘）
@@ -1281,6 +1829,85 @@ watch(singleLegalCardKey, () => {
       <span>单机规则基线 · 固定五局</span>
       <span>单用户对局与四 AI 自动对弈共用规则核心</span>
     </footer>
+
+    <input
+      ref="importInput"
+      class="visually-hidden"
+      type="file"
+      accept="application/json,.json"
+      @change="onImportFileChange"
+    >
+
+    <div
+      v-if="importPickerVisible"
+      class="trial-import-backdrop"
+      @click.self="closeImportPicker"
+    >
+      <section
+        class="trial-import-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="trial-import-title"
+      >
+        <header class="trial-import-header">
+          <p class="deal-dialog-kicker">导入试打</p>
+          <h2 id="trial-import-title">
+            {{ pendingTrialImport ? '选择起始牌副' : '无法读取文件' }}
+          </h2>
+        </header>
+
+        <p v-if="importError" class="trial-import-error" role="alert">{{ importError }}</p>
+
+        <template v-else-if="pendingTrialImport">
+          <p class="trial-import-hint">
+            每副牌都使用文件里记录的副前总分独立试打，试打结果不会累加到下一副，也不会修改导入数据。
+          </p>
+          <p class="trial-import-meta">
+            范围：
+            {{
+              pendingTrialImport.scope === 'match'
+                ? '整盘牌局'
+                : pendingTrialImport.scope === 'round'
+                  ? '整局（多副）'
+                  : '单副牌'
+            }}
+            · 共 {{ pendingTrialImport.deals.length }} 副
+          </p>
+          <ul class="trial-deal-list">
+            <li
+              v-for="(deal, index) in pendingTrialImport.deals"
+              :key="`${deal.roundNumber}-${deal.dealNumber}-${index}`"
+              class="trial-deal-row"
+            >
+              <div class="trial-deal-copy">
+                <strong>第 {{ deal.roundNumber }} 局 · 第 {{ deal.dealNumber }} 副</strong>
+                <span>
+                  副前总分 A {{ formatSignedScore(deal.scoresBefore.A) }} ·
+                  B {{ formatSignedScore(deal.scoresBefore.B) }}
+                </span>
+              </div>
+              <button
+                class="primary-button"
+                type="button"
+                :disabled="gameBusy"
+                @click="startTrial(index)"
+              >
+                {{ index === 0 ? '从头开始' : '从这副开始' }}
+              </button>
+            </li>
+          </ul>
+        </template>
+
+        <footer class="trial-import-actions">
+          <button class="header-tool-button" type="button" @click="chooseImportFile">
+            重新选择文件
+          </button>
+          <button class="ghost-button" type="button" @click="closeImportPicker">
+            取消
+          </button>
+        </footer>
+      </section>
+    </div>
 
     <DealDetailsDialog
       v-model="detailsVisible"
