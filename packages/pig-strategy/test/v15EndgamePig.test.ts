@@ -459,10 +459,17 @@ describe('V1.5 endgame pig avoidance', () => {
      * all red any more. East lit the pig; North does not need to remove ♥A to
      * dodge a partner pig discard. Cashing ♥A would overtake South's winning
      * ♥6 and drag a doubled ♥A plus ♥6 into North's own pile.
+     *
+     * South also lit an unplayed transformer, so P-20 must not default to
+     * "let partner keep the trick": keeping South's pile clean for the
+     * transformer matters more than ducking one small heart. North overtakes
+     * with the smallest winning heart (♥7), leaves the doubled ♥A in hand,
+     * and concentrates the heart negatives on the non-transformer side.
      */
     const ctx = opponentLitPigHeartContext();
     const decision = choosePlayV15(ctx);
-    expect(decision.card).toBe(C('♥', 5));
+    expect(decision.card).toBe(C('♥', 7));
+    expect(decision.card).not.toBe(C('♥', 14));
     expect(decision.reason).not.toContain('避免末家被逼收猪');
     expect(decision.reason).toContain('己方不收红心负分');
   });

@@ -517,6 +517,18 @@ function partnerBossShedsHighHeart(
   )) {
     return false;
   }
+  /*
+   * P-60 的前提是“负分只在队内转移、不会被倍率放大”。如果同伴已经收下
+   * 变压器，或同伴亮着未落的变压器，再往他的堆里垫♥A/K 会被 ×2/×4：
+   * 这不是中性转移，而是把一张本来可以留着自己接红桃、保护同伴负分堆的
+   * 控制张，变成同伴倍率堆里的额外负分。此时应保留♥A/K，等下一墩自己
+   * 反超红桃，把红桃收进没有变压器的自家堆。
+   */
+  const partnerTransformerRisk =
+    plan.transformerOwner === plan.partner ||
+    (plan.lightsBySeat[plan.partner].includes(TRANSFORMER) &&
+      !knownPlayed.has(TRANSFORMER));
+  if (partnerTransformerRisk) return false;
   return !plan.tasks.some((task) =>
     task.kind === 'OWN_FULL_RED' ||
     task.kind === 'OWN_SLAM' ||
@@ -1945,7 +1957,22 @@ function transformerBias(
   }
 
   if (context.hand.includes(TRANSFORMER) && !facts.trickHasTransformer) {
-    if (!facts.leading && facts.ourTeamWins && facts.raw < 0) {
+    /*
+     * 自己正在收全红时，红桃负分最终会翻成全红正分，持变只会把正分再放大
+     * （全红 200/400 × 变压器 2/4）。此时再用“持变不收负分墩”压住红桃，
+     * 会逼 AI 跟小红桃放弃全红。只对红桃墩豁免，猪等非红桃负分仍照常计罚。
+     */
+    const ownFullRedHeartGain =
+      plan.tasks.some((task) => task.kind === 'OWN_FULL_RED') &&
+      cardSuit(card) === '♥' &&
+      facts.trickHasHeart &&
+      !facts.trickHasPig;
+    if (
+      !facts.leading &&
+      facts.ourTeamWins &&
+      facts.raw < 0 &&
+      !ownFullRedHeartGain
+    ) {
       return {
         score: TASK_SCORE.TRANSFORMER_TEAM_NEGATIVE,
         reason: '任务：变压器管理，自己持变时不收负分墩',
@@ -1958,6 +1985,57 @@ function transformerBias(
   const collectingFullRed = (
     winnerSeat: Seat,
     trick: readonly TrickPlay[],
+  ): boolean => {
+    if (!plan.opponents.includes(winnerSeat)) return false;
+    const activeBreak = plan.tasks.some(
+      (task) =>
+        task.kind === 'BREAK_OPP_FULL_RED' &&
+        task.target === winnerSeat &&
+        task.status === 'ACTIVE',
+    );
+    if (!activeBreak) return false;
+    /*
+     * The active break task is public-fact proof that every heart captured so
+     * far belongs to this opponent: `fullRedFacts` flips the task to
+     * IMPOSSIBLE as soon as any other seat owns a heart. While that remains
+     * true, the current pile sign is not evidence about the final sign — the
+     * pile flips from negative to +200/+400 the moment the thirteenth heart
+     * lands. Do not price the transformer as amplifying a negative pile until
+     * another seat actually holds a heart (full red is dead), or the target
+     * can no longer collect the remaining hearts (our ♥A hard-block).
+     *
+     * The old >=6-heart threshold turned this into guesswork: in 1_1_4 East
+     * had four captured hearts plus the current ♥J (five < six), so North
+     * donated ♣10 into a pile that was still on the all-red track. That is
+     * exactly the speculative accounting this guard must reject.
+     */
+    const otherCapturedHearts = SEATS
+      .filter((seat) => seat !== winnerSeat)
+      .reduce(
+        (total, seat) => total + plan.heartsBySeat[seat].length,
+        0,
+      );
+    if (otherCapturedHearts > 0) return false;
+    const trickHearts = trick.filter(
+      (play) => cardSuit(play.card) === '♥',
+    ).length;
+    return plan.heartsBySeat[winnerSeat].length > 0 ||
+      trickHearts > 0 ||
+      plan.lightsBySeat[winnerSeat].includes(HEART_A);
+  };
+  /*
+   * Stealing an *already captured* transformer from a negative opponent is a
+   * different decision from donating one. There the old lock-in threshold is
+   * still the right guard: only a nearly complete full red (or a lit ♥A)
+   * makes the opponent's pile likely positive enough that taking the
+   * multiplier away is clearly good. Keep that narrower predicate here so a
+   * three-heart opponent is still treated as a negative pile for the
+   * "don't steal" branch, while the donation guards above use the stricter
+   * fact-based "full red still possible" test.
+   */
+  const fullRedLockedIn = (
+    winnerSeat: Seat,
+    trick: readonly TrickPlay[],
   ): boolean =>
     plan.opponents.includes(winnerSeat) &&
     plan.tasks.some(
@@ -1967,12 +2045,30 @@ function transformerBias(
         task.status === 'ACTIVE',
     ) && (
       plan.lightsBySeat[winnerSeat].includes(HEART_A) ||
-      context.capturedCards[winnerSeat].filter(
-        (held) => cardSuit(held) === '♥',
-      ).length + trick.filter(
+      plan.heartsBySeat[winnerSeat].length + trick.filter(
         (play) => cardSuit(play.card) === '♥',
       ).length >= 6
     );
+  /*
+   * P-61 事实口径：本墩当前赢家（不是点估计的最终赢家）仍在收全红时，不能
+   * 先把变压器垫进这墩。投影可能把最终赢家判给队友或另一个敌方，但只要
+   * 当前全红目标仍可能赢下本墩，变压器就有机会落进那条会翻正的全红堆。
+   * 1_1_4 第5墩就是这种情况：东家♥J 当前领跑且已收4张红桃，北家却因为
+   * 投影把南家判成最可能赢家而把♣10垫了进去。等公开事实确认别家已经拿到
+   * 红桃（全红断掉）再定价，才不是猜测。
+   */
+  if (
+    !facts.leading &&
+    card === TRANSFORMER &&
+    facts.existingWinner !== null &&
+    collectingFullRed(facts.existingWinner, context.currentTrick)
+  ) {
+    return {
+      score: TASK_SCORE.TRANSFORMER_ENEMY_FULL_RED,
+      reason: '任务：变压器管理，当前赢家仍在收全红，不能把变压器垫进可能翻正的正分堆',
+    };
+  }
+
   const captured = context.capturedCards[facts.winner];
   const pile = [...captured, ...facts.candidateTrick.map((play) => play.card)];
   const before = projectedSeatScore(captured, lit, context.redDoubled);
@@ -1989,10 +2085,20 @@ function transformerBias(
      * amplification of +200/+400 once the thirteenth heart lands. The current
      * pile sign is therefore not enough evidence; the active plan is.
      */
-    const winnerCollectingFullRed = collectingFullRed(
-      facts.winner,
-      facts.candidateTrick,
-    );
+    /*
+     * Only a transformer we are introducing into this trick can be a donation.
+     * If ♣10 is already on the table, the decision is whether to overtake it,
+     * not whether to hand it over; the P-61 reverse branch below handles that
+     * separately. Without this guard a candidate that leaves an opponent's
+     * already-played transformer with a full-red winner inherited a flat
+     * −300 and distorted the choice (1_1_3 trick 6).
+     */
+    const donatesTransformer =
+      card === TRANSFORMER &&
+      !context.currentTrick.some((play) => play.card === TRANSFORMER);
+    const winnerCollectingFullRed =
+      donatesTransformer &&
+      collectingFullRed(facts.winner, facts.candidateTrick);
     if (winnerCollectingFullRed) {
       return {
         score: TASK_SCORE.TRANSFORMER_ENEMY_FULL_RED,
@@ -2065,7 +2171,7 @@ function transformerBias(
       if (
         plan.opponents.includes(previousWinner) &&
         previousPile < 0 &&
-        !collectingFullRed(previousWinner, context.currentTrick)
+        !fullRedLockedIn(previousWinner, context.currentTrick)
       ) {
         /*
          * Do not add a positive "solo capture" bonus here. The base

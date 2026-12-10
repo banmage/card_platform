@@ -787,6 +787,51 @@ function scoreFollow(
   const weWin = isTeammate(seat, winner);
   const projectedOpponentWins = !isTeammate(seat, winner);
   const takesPartnerLead = partnerWinning && weWin && winner !== existingWinner;
+  /*
+   * P-20 不是“永远不反超同伴”的基本策略，只在少数确有理由的场合让墩：
+   *   1. 自己收全红仍活着（OWN_FULL_RED 活跃）：红桃墩必须自己拿，P-20 不适用。
+   *      否则南家一张♥8 暂时领先，就会把北家♥A/K/Q/9/7 的绝对全红压死。
+   *   2. 同伴已经实际收过红桃：同伴是负分集中方，继续让他收，自己保持干净。
+   *   3. 同伴亮着未落的变压器：让同伴保持干净，红桃负分由自己吸收。
+   *   4. 自己亮着未落的变压器：自己要保持干净，红桃负分让同伴吸收。
+   *   5. 普通红桃墩：若自己后续还能躲开同伴的大红桃，可以让；若躲不开（红桃
+   *      已占手牌多数，后面每轮都被迫跟红桃），现在不接手也迟早会在后面吃进
+   *      红桃，两家一起变负，不如从本墩开始把负分集中到一家，另一家负责领
+   *      变压器。非红桃的安全墩仍按普通让墩处理，避免用♠A/♣A 白盖同伴的赢张。
+   */
+  const partnerSeat = taskPlan.partner;
+  const partnerCapturedHearts = capturedCards[partnerSeat]
+    .filter((held) => cardSuit(held) === '♥').length;
+  const ownFullRedLive = taskPlan.tasks.some((task) => task.kind === 'OWN_FULL_RED');
+  const partnerAlreadyCollectingHearts = partnerCapturedHearts > 0;
+  const ownHearts = hand.filter((held) => cardSuit(held) === '♥');
+  const nonHeartCount = hand.length - ownHearts.length;
+  /*
+   * 手里只剩一两张♥A/K 并不等于“躲不开”：只要还有足够的非红桃脱手张，就
+   * 可以一直用小牌跟过同伴的大红桃，把♥A 留到自己选定的时机。真正躲不开的
+   * 是红桃已经占手牌多数、后续每一轮都被迫跟红桃的情况。这时再不接手，红桃
+   * 会轮流落到两家，两堆都变负；不如现在把负分集中到自己一家。
+   */
+  const cannotAvoidFutureHearts =
+    ownHearts.length > 0 && ownHearts.length > nonHeartCount;
+  const transformerStillLoose =
+    !knownPlayed.has(TRANSFORMER) &&
+    !currentTrick.some((play) => play.card === TRANSFORMER);
+  const partnerHasLooseLitTransformer =
+    transformerStillLoose &&
+    taskPlan.lightsBySeat[partnerSeat].includes(TRANSFORMER);
+  const ownHasLooseLitTransformer =
+    transformerStillLoose &&
+    hand.includes(TRANSFORMER) &&
+    taskPlan.lightsBySeat[seat].includes(TRANSFORMER);
+  const yieldsTrickToPartner =
+    takesPartnerLead &&
+    !ownFullRedLive &&
+    (leadSuit === '♥'
+      ? partnerAlreadyCollectingHearts ||
+        ownHasLooseLitTransformer ||
+        (!partnerHasLooseLitTransformer && !cannotAvoidFutureHearts)
+      : true);
   const followingSuit = cardSuit(card) === leadSuit;
   const ownsLeadSuit = hand.some((candidate) => cardSuit(candidate) === leadSuit);
   const holdsSheep = hand.includes(SHEEP);
@@ -876,17 +921,25 @@ function scoreFollow(
    * the same ×4 multiplies a positive pile. Treat the active plan as the
    * signal, not the current pile sign.
    */
-  const recipientCollectingFullRed =
-    taskPlan.opponents.includes(winner) &&
-    (taskPlan.lightsBySeat[winner].includes(HEART_A) ||
-      capturedCards[winner].filter((held) => cardSuit(held) === '♥').length +
-        candidateTrick.filter((play) => cardSuit(play.card) === '♥').length >= 6) &&
+  const fullRedStillPossible = (target: Seat): boolean =>
+    taskPlan.opponents.includes(target) &&
     taskPlan.tasks.some(
       (task) =>
         task.kind === 'BREAK_OPP_FULL_RED' &&
-        task.target === winner &&
+        task.target === target &&
         task.status === 'ACTIVE',
-    );
+    ) &&
+    SEATS
+      .filter((other) => other !== target)
+      .every((other) => taskPlan.heartsBySeat[other].length === 0);
+  /*
+   * 全红未断时，已收红桃不是确认负分。投影赢家可能被队友/另一个敌方拿走，
+   * 但当前赢家仍可能赢下本墩继续全红；捐赠判断必须同时覆盖这两个事实，
+   * 不能等收够6张才承认全红活着。
+   */
+  const recipientCollectingFullRed =
+    fullRedStillPossible(winner) ||
+    fullRedStillPossible(existingWinner);
   const litTransformerFullRedDonation =
     card === TRANSFORMER &&
     lit.has(TRANSFORMER) &&
@@ -898,7 +951,7 @@ function scoreFollow(
     reasons.push('P-25 末家确定：按本墩实际收益选择');
   }
 
-  if (takesPartnerLead) {
+  if (yieldsTrickToPartner) {
     if (finalPlayer && immediate > baselineValue + 10) {
       score += 10;
       reasons.push('P-20 同伴赢墩，但本墩收益明确更高时抢回');
@@ -908,6 +961,27 @@ function scoreFollow(
         : PLAY_SCORE.PARTNER_TAKE_SOFT_PENALTY;
       reasons.push('P-20 同伴当前赢墩，让墩');
     }
+  }
+  /*
+   * P-20 的反向场景：红桃已经躲不开（手里红桃占多数），同伴当前这张红桃
+   * 仍让给他只会让两家轮流吃负分。现在用最小的赢张接手，把负分集中到自家
+   * 非变压器堆，同伴保持干净去领变压器。注意三点：
+   *   - 自己亮着未落的变压器时不集中，否则 ×4 会放大自家负分；
+   *   - 同伴已经在收红时不抢，避免拆掉同伴的全红/收红路线；
+   *   - 不为了集中去兑现自己的亮货（例如亮♥A），那会把整墩红桃翻倍。
+   */
+  if (
+    takesPartnerLead &&
+    !ownFullRedLive &&
+    leadSuit === '♥' &&
+    cardSuit(card) === '♥' &&
+    cannotAvoidFutureHearts &&
+    !partnerAlreadyCollectingHearts &&
+    !ownHasLooseLitTransformer &&
+    !lit.has(card)
+  ) {
+    score += PLAY_SCORE.CONCENTRATE_HEART_NEGATIVE;
+    reasons.push('P-20 反向：红桃已躲不开，用最小赢张把负分集中到自己一家，同伴保持干净领变压器');
   }
 
   /*

@@ -2053,3 +2053,35 @@ describe('V1.5.2 全红探路与破全红（P-13/P-14/P-30）', () => {
     expect(decision.reason).toContain('清♠2');
   });
 });
+
+describe('V1.5.6 同伴让墩窄口径（P-20 负分集中）', () => {
+  it('overtakes a partner heart when the hand cannot dodge future hearts', () => {
+    /*
+     * 西家♥3 领、同伴南家♥6 暂时赢墩、东家♥2 已跟，北家末家。北家红桃
+     * 4 张、非红桃只剩 2 张，后面几轮必然被红桃追着走。若继续用♥5 让南家
+     * 收，两家会轮流吃红桃；此时应主动用最小的赢张♥7 接过来，把负分集中
+     * 到北家，让南家保持干净去领变压器。旧 P-20 会把所有反超牌一起罚，
+     * 反而逼北家跟♥5。
+     */
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand: [
+        C('♥', 9), C('♥', 8), C('♥', 7), C('♥', 5),
+        C('♠', 2), C('♠', 3),
+      ],
+      legalCards: [C('♥', 9), C('♥', 8), C('♥', 7), C('♥', 5)],
+      currentTrick: [
+        { seat: 'W', card: C('♥', 3) },
+        { seat: 'S', card: C('♥', 6) },
+        { seat: 'E', card: C('♥', 2) },
+      ],
+      trickNumber: 8,
+      handCounts: { S: 6, E: 6, N: 6, W: 6 },
+      firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'LED', '♦': 'NOT_LED', '♣': 'NOT_LED' },
+      leaderSeat: 'W',
+    }));
+    expect(decision.card).toBe(C('♥', 7));
+    expect(decision.reason).toContain('P-20 反向');
+    expect(decision.reason).not.toContain('P-20 同伴当前赢墩，让墩');
+  });
+});

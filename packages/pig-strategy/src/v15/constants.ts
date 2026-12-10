@@ -112,6 +112,12 @@ export const PLAY_SCORE = {
   OWN_DANGER_SHEEP: 20,
   PARTNER_TAKE_PENALTY: -80,
   PARTNER_TAKE_SOFT_PENALTY: -40,
+  /**
+   * P-20 的镜像：手里红桃已占多数、后面几轮必然被红桃追着走时，继续让同伴
+   * 收只会把负分摊到两家；不如现在用最小的赢张接过本墩，把负分集中到自己
+   * 这堆，让同伴保持干净去领变压器。
+   */
+  CONCENTRATE_HEART_NEGATIVE: 60,
   WIN_NEGATIVE_PENALTY: -60,
   WIN_POSITIVE_BONUS: 40,
   DISCARD_SHEEP_TO_OPPONENT: -200,

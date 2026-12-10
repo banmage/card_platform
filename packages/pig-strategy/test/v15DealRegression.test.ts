@@ -54,6 +54,46 @@ function plays(entries: readonly (readonly [Seat, CardCode])[]): TrickPlay[] {
 }
 
 describe('reviewed deal regressions', () => {
+  it('wins partner’s opening heart with the full-red probe instead of ducking (deal 1_2_1)', () => {
+    /*
+     * 复盘 1_2_1 第1墩：南家♥8 领、东家♥5 跟，北家亮♥A 且持♥A/K/Q/9/7。
+     * 这是绝对收全红的牌：北家只要用♥Q（外面只剩♥J/10/6/4/3/2，压不过Q）
+     * 赢下本墩，再连拔♥A/♥K，13张红桃就能全部收进北家。
+     *
+     * 旧逻辑却跟了♥7，把首墩让给南家的♥8，全红当场断掉。根因是两条普通防守
+     * 规则盖过了OWN_FULL_RED：
+     *   1. P-20“同伴当前赢墩，让墩”把反超同伴的♥Q/♥K 重罚；
+     *   2. 北家手里有♣10变压器，红桃负分被当作“自己持变不收负分墩”。
+     * 全红后红桃会翻正，变压器只会放大正分；这两条都不应压过全红主线。
+     */
+    const hand = [
+      C('♥', 7), C('♣', 8), C('♣', 10), C('♠', 7), C('♦', 13),
+      C('♥', 14), C('♠', 4), C('♣', 12), C('♠', 11), C('♥', 9),
+      C('♥', 12), C('♣', 13), C('♥', 13),
+    ];
+    const currentTrick = plays([
+      ['S', C('♥', 8)],
+      ['E', C('♥', 5)],
+    ]);
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand,
+      legalCards: [C('♥', 7), C('♥', 9), C('♥', 12), C('♥', 13), C('♥', 14)],
+      currentTrick,
+      litCards: [HEART_A],
+      revealedLights: [{ card: HEART_A, seat: 'N', isAuto: false }],
+      redDoubled: true,
+      playedCards: currentTrick,
+      trickNumber: 1,
+      handCounts: { S: 12, E: 12, N: 13, W: 13 },
+      leaderSeat: 'S',
+    }));
+    expect(decision.card).toBe(C('♥', 12));
+    expect(decision.reason).toContain('探路');
+    expect(decision.reason).not.toContain('自己持变时不收负分墩');
+    expect(decision.reason).not.toContain('P-20');
+  });
+
   it('sheds ♣Q on the first club lead when an opponent lit the transformer (deal 1_2_2)', () => {
     /*
      * East lit ♣10 and still holds it. North cannot collect all red and is not
@@ -429,6 +469,127 @@ describe('reviewed deal regressions', () => {
 
     const decision = choosePlayV15(ctx);
     expect(decision.card).not.toBe(TRANSFORMER);
+    expect(decision.reason).not.toContain('让负分敌方收下变压器被放大');
+  });
+
+  it('keeps ♥A instead of dumping it into partner’s transformer pile (deal 1_1_4 T12)', () => {
+    /*
+     * 1_1_4 第12墩：西家领♣A，南家跟♣4，东家缺门，手里只剩♥A/♦5。
+     * 西家此前已收下♣10变压器（第5墩），当前捕获堆里还有♥J/K/8/2 等负分。
+     * 旧 P-60“短红弃大”只看到“同伴领必得张邀垫”，给♥A +150，把♥A 垫进
+     * 西家的×2 变压器堆。正确账是：♥A 留在东家，下一墩西家领♥Q 时由东家
+     * 的♥A 接走红桃，把负分收进没有变压器的自家堆，同时保护西家的倍率堆。
+     */
+    const playedCards = plays([
+      ['S', 9], ['E', 6], ['N', 7], ['W', 8],
+      ['S', 50], ['E', 42], ['N', 44], ['W', 46],
+      ['S', 49], ['E', 45], ['N', 43], ['W', 40],
+      ['S', 18], ['E', 21], ['N', 14], ['W', 15],
+      ['E', 22], ['N', 47], ['W', 24], ['S', 19],
+      ['W', 30], ['S', 32], ['E', 33], ['N', 35],
+      ['N', 5], ['W', 3], ['S', 37], ['E', 12],
+      ['E', 31], ['N', 28], ['W', 1], ['S', 36],
+      ['S', 17], ['E', 20], ['N', 34], ['W', 16],
+      ['E', 27], ['N', 38], ['W', 10], ['S', 26],
+      ['N', 4], ['W', 11], ['S', 13], ['E', 2],
+      ['W', 51], ['S', 41],
+    ]);
+    const decision = choosePlayV15(context({
+      seat: 'E',
+      hand: [C('♥', 14), C('♦', 5)],
+      legalCards: [C('♥', 14), C('♦', 5)],
+      currentTrick: [{ seat: 'W', card: C('♣', 14) }, { seat: 'S', card: C('♣', 4) }],
+      capturedCards: {
+        S: [
+          C('♠', 11), C('♠', 8), C('♠', 9), C('♠', 10), C('♣', 13),
+          C('♣', 5), C('♣', 7), C('♣', 9), C('♣', 12), C('♣', 8),
+          C('♣', 6), C('♣', 3), C('♦', 7), C('♦', 4), C('♠', 3),
+          C('♦', 12),
+        ],
+        E: [
+          C('♥', 7), C('♥', 10), C('♥', 3), C('♥', 4), C('♠', 7),
+          C('♠', 5), C('♦', 13), C('♠', 14), C('♥', 6), C('♥', 9),
+          C('♦', 10), C('♥', 5),
+        ],
+        N: [
+          C('♦', 6), C('♦', 8), C('♦', 9), C('♦', 11), C('♦', 3),
+          C('♦', 14), C('♠', 12), C('♦', 2),
+        ],
+        W: [
+          C('♥', 11), C('♣', 10), C('♥', 13), C('♥', 8), C('♠', 6),
+          C('♠', 13), C('♥', 2), C('♠', 4),
+        ],
+      },
+      litCards: [PIG],
+      revealedLights: [{ card: PIG, seat: 'W', isAuto: false }],
+      teamScores: { A: -580, B: -520 },
+      roundNumber: 1,
+      dealNumber: 4,
+      trickNumber: 12,
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'LED', '♣': 'LED' },
+      playedCards,
+      handCounts: { S: 1, E: 2, N: 2, W: 1 },
+      leaderSeat: 'W',
+      lightingStatus: [],
+    }));
+    expect(decision.card).toBe(C('♦', 5));
+    expect(decision.reason).not.toContain('P-60');
+    expect(decision.reason).not.toContain('短红弃大');
+  });
+
+  it('keeps ♣10 while the current winner is still collecting all red (deal 1_1_4 export 1 T5)', () => {
+    /*
+     * 1_1_4 导出1 第5墩：东家领♥J，已经收下♥7/♥10/♥3/♥4 四张红桃，其他三家
+     * 一张红桃都没有，全红仍然活着。北家缺门，手里有♣10变压器。
+     *
+     * 公开投影把南家/西家判成更可能的赢家（各约46%），东家只有约7%，旧逻辑
+     * 因此按“最终赢家是负分方/队友”给♣10定价，完全没看“当前赢家仍是全红
+     * 目标”这一事实。实际牌路西家♥K 赢下本墩，但北家出牌时无法确认红桃会
+     * 被谁拿走；只要东家仍有赢墩机会，♣10 就可能落进会翻正的全红堆。
+     *
+     * 正确口径：在其他家已经拿到红桃、公开证明全红断掉之前，不把变压器垫进
+     * 全红目标当前赢着的墩。现在北家改垫♠6，保留♣10。
+     */
+    const playedCards = plays([
+      ['S', 9], ['E', 6], ['N', 7], ['W', 8],
+      ['S', 50], ['E', 42], ['N', 44], ['W', 46],
+      ['S', 49], ['E', 45], ['N', 43], ['W', 40],
+      ['S', 18], ['E', 21], ['N', 14], ['W', 15],
+      ['E', 22],
+    ]);
+    const hand = [
+      C('♣', 10), C('♦', 11), C('♠', 7), C('♦', 4), C('♦', 10),
+      C('♦', 14), C('♠', 6), C('♣', 11), C('♠', 2),
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand,
+      legalCards: hand,
+      currentTrick: [{ seat: 'E', card: C('♥', 11) }],
+      capturedCards: {
+        S: [
+          C('♠', 11), C('♠', 8), C('♠', 9), C('♠', 10), C('♣', 13),
+          C('♣', 5), C('♣', 7), C('♣', 9), C('♣', 12), C('♣', 8),
+          C('♣', 6), C('♣', 3),
+        ],
+        E: [C('♥', 7), C('♥', 10), C('♥', 3), C('♥', 4)],
+        N: [],
+        W: [],
+      },
+      litCards: [PIG],
+      revealedLights: [{ card: PIG, seat: 'W', isAuto: false }],
+      teamScores: { A: -580, B: -520 },
+      roundNumber: 1,
+      dealNumber: 4,
+      trickNumber: 5,
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'NOT_LED', '♣': 'LED' },
+      playedCards,
+      handCounts: { S: 9, E: 8, N: 9, W: 9 },
+      leaderSeat: 'E',
+      lightingStatus: [],
+    }));
+    expect(decision.card).not.toBe(TRANSFORMER);
+    expect(decision.card).not.toBe(SHEEP);
     expect(decision.reason).not.toContain('让负分敌方收下变压器被放大');
   });
 });
