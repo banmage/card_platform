@@ -314,6 +314,51 @@ describe('reviewed deal regressions', () => {
     expect(noHeartCaptured.reason).not.toContain('P-69');
   });
 
+  it('sheds the ♠K pig pen under an opponent ♠A (deal 1_1_2 export 1)', () => {
+    /*
+     * The second export of 1_1_2 is a different shuffle. South lit ♠Q and
+     * led into West's ♠8; South's own ♠A already wins the trick, so East's
+     * ♠K cannot change it. East kept ♠K (played ♠7) and later used it to
+     * take South's lit pig (−200 for East) even though letting ♠Q become the
+     * boss would force South to self-capture it (窝猪 −400, and South's pile
+     * already has the lit transformer). Once the trick is won by a card above
+     * our pen, the pen should be shed here, not hoarded.
+     */
+    const decision = choosePlayV15(context({
+      seat: 'E',
+      hand: [
+        C('♠', 7), C('♥', 14), C('♥', 12), C('♣', 9), C('♣', 8), C('♣', 6),
+        C('♠', 13), C('♠', 6), C('♥', 10), C('♣', 12), C('♣', 11), C('♣', 4),
+        C('♣', 5),
+      ],
+      legalCards: [C('♠', 7), C('♠', 13), C('♠', 6)],
+      currentTrick: [
+        { seat: 'W', card: C('♠', 8) },
+        { seat: 'S', card: C('♠', 14) },
+      ],
+      litCards: [PIG, TRANSFORMER, SHEEP, HEART_A],
+      revealedLights: [
+        { card: PIG, seat: 'S', isAuto: false },
+        { card: TRANSFORMER, seat: 'S', isAuto: false },
+        { card: SHEEP, seat: 'N', isAuto: false },
+        { card: HEART_A, seat: 'E', isAuto: true },
+      ],
+      teamScores: { A: -60, B: -860 },
+      roundNumber: 1,
+      dealNumber: 2,
+      trickNumber: 1,
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'NOT_LED' },
+      playedCards: [
+        { seat: 'W', card: C('♠', 8) },
+        { seat: 'S', card: C('♠', 14) },
+      ],
+      handCounts: { S: 12, E: 13, N: 13, W: 12 },
+      leaderSeat: 'W',
+    }));
+    expect(decision.card).toBe(C('♠', 13));
+    expect(decision.reason).toContain('卸♠K猪圈');
+  });
+
   it('does not donate the lit transformer to South’s forced pig (deal 1_3_1-2)', () => {
     /*
      * East leads ♠J. South lit the pig and public counting leaves ♠Q as the

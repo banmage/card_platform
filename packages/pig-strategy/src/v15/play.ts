@@ -1264,11 +1264,11 @@ function buildCandidates(
     (task) => task.kind === 'OWN_SLAM' || task.kind === 'HELP_PARTNER_SLAM',
   );
   /*
-   * Hard rule: when an opponent lit the pig and our partner has already won
-   * the spade trick with ♠A, shed the ♠K pig pen under partner instead of
-   * keeping it. Keeping K would let a later spade trick force us to overtake
-   * partner and take the lit pig ourselves; without K the pig lighter must
-   * win with ♠Q when it runs out of smaller spades (窝猪 −400).
+   * Hard rule: when an opponent lit the pig and the spade trick is already
+   * won by a card above our pen (partner's ♠A or an opponent's ♠A), shed the
+   * ♠K pig pen instead of keeping it. Keeping K would let a later spade trick
+   * force us to overtake and take the lit pig ourselves; without K the pig
+   * lighter must win with ♠Q when it runs out of smaller spades (窝猪 −400).
    */
   const forcedShed = preserveBigForSlam
     ? null
@@ -1278,7 +1278,7 @@ function buildCandidates(
       card: forcedShed,
       score: Number.MAX_SAFE_INTEGER,
       reasons: [
-        `P-04/P-57 敌方亮猪未落：同伴已用♠A赢墩，先卸${cardLabel(forcedShed)}猪圈，避免下一手被逼接猪`,
+        `P-04/P-57 敌方亮猪未落：本墩已被更大的黑桃赢下，先卸${cardLabel(forcedShed)}猪圈，避免下一手被逼接猪`,
       ],
     }];
   }
@@ -1433,13 +1433,15 @@ function partnerHasLitTransformer(context: PlayDecisionContext): boolean {
 }
 
 /**
- * P-04/P-57 猪圈卸牌：敌方亮猪未落，同伴已经用♠A赢下当前黑桃墩，
- * 我们手里还有♠K。把♠K垫在同伴的♠A下不会改变本墩归属，却能避免
- * 下一手被逼用♠K反超同伴接猪；没有♠K 后，亮猪者用完小♠就只能用
- * ♠Q 赢墩，触发窝猪 −400。
+ * P-04/P-57 猪圈卸牌：敌方亮猪未落，当前黑桃墩已经被一张比我们猪圈更大的牌
+ * 赢下，我们手里的♠K 无论跟不跟都改变不了本墩归属。把♠K垫在这张更大的牌下
+ * 不会改变本墩结果，却能避免下一手被逼用♠K反超接猪；没有♠K 后，亮猪者用完
+ * 小♠就只能用♠Q 赢墩，触发窝猪 −400。
  *
- * 只在同伴没有亮变×4风险、我们没有全红/满贯任务时锁定；否则大牌
- * 仍有别的用途，不能为了卸猪圈牺牲完整路线。
+ * 赢下本墩的可以是同伴（同伴♠A），也可以是敌方（敌方♠A）：只要当前赢牌高于
+ * 我方猪圈，卸掉猪圈就是安全的。限制条件沿用 1_2_5 的口径：亮猪者是敌方、
+ * 同伴没有亮变×4风险、我们没有全红/满贯任务；否则大牌仍有别的用途，不能为了
+ * 卸猪圈牺牲完整路线。
  */
 function forcedPigPenShedCard(
   context: PlayDecisionContext,
@@ -1462,7 +1464,8 @@ function forcedPigPenShedCard(
   if (cardSuit(context.currentTrick[0].card) !== '♠') return null;
   if (context.currentTrick.some((play) => play.card === PIG)) return null;
   const winner = knownTrickWinner(context.currentTrick);
-  if (winner === context.seat || !isTeammate(context.seat, winner)) return null;
+  /* 自己正赢着本墩时谈不上“垫掉”；同伴或敌方赢着都可以，只要赢牌高于猪圈。 */
+  if (winner === context.seat) return null;
   const winningRank = Math.max(
     ...context.currentTrick
       .filter((play) => cardSuit(play.card) === '♠')
