@@ -416,6 +416,45 @@ function unseenHeartRanks(
     .map((card) => cardRank(card));
 }
 
+/**
+ * 自己手里一张“对方永远收不走”的红桃。
+ *
+ * 手里除这张 H 外还有 k 张红桃，而未现红桃里比 H 大的最多 u 张（对方即使
+ * 全拿也超不过 u）。每当对方领出比 H 大的红桃，我们都可以垫掉一张其他红桃
+ * （赢或输都无所谓，H 不会进对方墩）；这些大红桃耗尽后，对方剩下的红桃都
+ * 小于 H，H 必然压住它们，再也收不走。此外还要留一张余量吸收对方低于 H 的
+ * 领出，避免先垫光其他红桃后 H 被更大的牌逼出。因此 k > u 时，H 才是对方
+ * 全红的硬阻挡张；k == u 仍按真实威胁处理。
+ *
+ * 1_4_2 第4墩：东家亮♥A，北家持 ♥K/♥10/♥3/♥2。{14,12} 两张比 ♥10 大的
+ * 未现红桃可以由 ♥K/♥3/♥2 三张垫牌吸收，所以 ♥10 是保证阻挡张（♥K 也是，
+ * 因为其他三张足以吸收唯一更大的♥A）。正确打法是不要用 ♥K 抢东家的 ♥J，
+ * 把大负分红桃垫给东家，并保留一张更大的阻挡张把全红彻底锁死。
+ */
+function guaranteedHeartStopper(
+  ownHandHearts: readonly CardCode[],
+  unseenRanks: readonly number[],
+): CardCode | null {
+  if (ownHandHearts.length === 0) return null;
+  const otherHearts = ownHandHearts.length - 1;
+  const sorted = [...ownHandHearts].sort(
+    (left, right) => cardRank(left) - cardRank(right),
+  );
+  for (const card of sorted) {
+    const rank = cardRank(card);
+    const higherUnseen = unseenRanks.filter((unseen) => unseen > rank).length;
+    /*
+     * 必须留出一张“余量”：被对方用低于 H 的红桃领出时，我们可能先垫掉
+     * 一张其他红桃，之后仍要能吸收全部更大的未现红桃。只有其他红桃数
+     * 严格大于更大未现红桃数，H 才不是被迫暴露的孤张。1_4_2 第4墩北家
+     * 持♥K/10/3/2 满足（3>1）；而只持♥K/2 时 1>1 不成立，仍按真实威胁
+     * 处理，避免把“高红桃是盖牌资源”误判成安全阻挡。
+     */
+    if (otherHearts > higherUnseen) return card;
+  }
+  return null;
+}
+
 function fullRedFacts(
   target: Seat,
   seat: Seat,
@@ -528,6 +567,36 @@ function fullRedFacts(
   }
 
   const ownHandHearts = context.hand.filter((card) => cardSuit(card) === '♥');
+  /*
+   * 对方即使拿到所有未现大红桃，也收不走我们手里的某张红桃时，它的全红
+   * 在数学上已经不可能。不要再用“盖过对方中张”的硬拦截把大负分红桃抢回
+   * 自己墩里；那会把本可以送给对方的负分变成自己的损失。1_4_2 第4墩：
+   * 东家亮♥A，北家持♥K/♥10/♥3/♥2，♥10 是保证阻挡张，♥K 应该垫给东家，
+   * 而不是用♥K 压过东家的♥J。
+   *
+   * 但手里只剩红桃时，对方可以连续领旁门逼我们垫牌；垫到没有其他红桃可垫，
+   * 阻挡张仍会被迫垫进对方将赢的墩。因此还要求至少有一张旁门可安全垫出。
+   */
+  const hasOffSuitDiscard = context.hand.some(
+    (held) => cardSuit(held) !== '♥',
+  );
+  if (target !== seat && !isTeammate(seat, target) && hasOffSuitDiscard) {
+    const stopper = guaranteedHeartStopper(
+      ownHandHearts,
+      unseenHeartRanks(context, seat),
+    );
+    if (stopper !== null) {
+      return {
+        status: 'IMPOSSIBLE',
+        probability: 0,
+        captured,
+        relevant: true,
+        blockedByOwnHearts: true,
+        blockedByOurHeartA: false,
+        notCredible: false,
+      };
+    }
+  }
   const litHeartA = lightsBySeat[target].includes(HEART_A);
   const controls = target === seat
     ? ownHandHearts.filter((card) => cardRank(card) >= 11).length

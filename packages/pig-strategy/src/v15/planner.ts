@@ -307,6 +307,20 @@ export const TASK_SCORE = {
   TRANSFORMER_SHED_QUEEN_LEAD: 160,
   /** Leading ♣K/♣A just gives partner a bigger landing card for ♣10. */
   TRANSFORMER_LEAD_HIGH_CLUB_RISK: -220,
+  /**
+   * 敌方亮变未落、己方又收不了全红时，高梅花本来是该尽早卸掉的责任张。
+   * 旧逻辑一律按“别给敌方垫高变”给 -220；但如果自己的捕获堆里还没有猪/负分
+   * 红桃，敌方把♣10 垫进来也只是独拿 +100（或放大已有的正分），并不立即变负。
+   * 先兑现♣A/♣K 还能避免下一轮被♣10 追着收进带负分的倍率堆。1_4_2 第1墩
+   * 北家持♣A、下家西亮♣10，正确路线是先领♣A，再领小梅花让南家♣Q 接变。
+   */
+  TRANSFORMER_CLEAN_HIGH_CLUB_SHED: 180,
+  /**
+   * 同伴已经用公开最大张赢着同门，自己跟牌时把♣K/♣A 垫在下面脱手。
+   * 亮变未落且己方不收红时，这些高梅花留着只会在下一轮被迫盖过♣10，
+   * 把倍率接进自家堆；垫给同伴的必得墩不改变本墩归属，却能少一张帽子。
+   */
+  TRANSFORMER_PARTNER_BOSS_HIGH_CLUB_DUMP: 90,
 
   DUMP_NEGATIVE_ENEMY: 90,
   DUMP_NEGATIVE_TEAM: -60,
@@ -1925,8 +1939,29 @@ function transformerBias(
     enemyLooseLitTransformer &&
     !teamCollectingRun &&
     cardSuit(card) === '♣' &&
-    cardRank(card) > 12
+    cardRank(card) > 12 &&
+    /*
+     * 手里还有♣Q 时先走既有的“先卸♣Q”路线：Q 才是多余的那张帽，K/A
+     * 留作后续控制。只有已经没有♣Q、K/A 就是唯一高梅花时，才提前兑现。
+     */
+    !context.hand.some((held) => cardSuit(held) === '♣' && cardRank(held) === 12)
   ) {
+    /*
+     * 收不了全红时高梅花迟早要脱手，但“现在脱”与“以后被追着脱”不同。
+     * 当前捕获堆没有猪/负分红桃时，敌方垫♣10 进来也只会独拿 +100 或放大
+     * 已有正分；先兑现♣A/♣K 反而拆掉了之后把♣10 连负分一起收进×4 的桥。
+     */
+    const ownPileHasNegative = context.capturedCards[seat].some(
+      (held) =>
+        held === PIG ||
+        (cardSuit(held) === '♥' && cardValue(held, lit, context.redDoubled) < 0),
+    );
+    if (!ownPileHasNegative) {
+      return {
+        score: TASK_SCORE.TRANSFORMER_CLEAN_HIGH_CLUB_SHED,
+        reason: `任务：变压器管理，己方不收红且当前堆无负分，先领${cardLabel(card)}脱手，避免之后被♣10追着收变`,
+      };
+    }
     return {
       score: TASK_SCORE.TRANSFORMER_LEAD_HIGH_CLUB_RISK,
       reason: '任务：变压器管理，敌方亮变未落且己方不收全红/满贯，不领♣K/♣A给敌方垫高变',
@@ -2859,6 +2894,56 @@ export function evaluateCardWithTaskPlan(
     score += TASK_SCORE.TRANSFORMER_OWN_SHED_HEART;
     reasons.push(
       `任务：己方已收变压器，缺门先卸${cardLabel(card)}，避免之后被迫收红进入倍率堆`,
+    );
+  }
+
+  /*
+   * 敌方亮变未落、己方又不收红时，♣K/♣A 是迟早要脱手的帽子。同伴已经用
+   * 公开最大张赢着同门时，把高梅花垫在下面不改变本墩归属，却能少留一张
+   * 之后会盖过♣10 的牌。1_4_2 第1墩北家领♣A，南家应跟♣K而不是♣5；
+   * 下一轮再用♣Q 接住同伴的小梅花。
+   */
+  const teamCollectingRun = plan.tasks.some((task) =>
+    task.kind === 'OWN_FULL_RED' ||
+    task.kind === 'OWN_SLAM' ||
+    task.kind === 'HELP_PARTNER_FULL_RED' ||
+    task.kind === 'HELP_PARTNER_SLAM'
+  );
+  const looseLitTransformer =
+    lit.has(TRANSFORMER) &&
+    !knownPlayed.has(TRANSFORMER) &&
+    !context.currentTrick.some((play) => play.card === TRANSFORMER);
+  const bossPartnerWinningPlay =
+    facts.existingWinner !== null &&
+    facts.existingWinner !== context.seat &&
+    isTeammate(context.seat, facts.existingWinner)
+      ? context.currentTrick
+        .filter(
+          (play) =>
+            play.seat === facts.existingWinner &&
+            (facts.leadSuit === null || cardSuit(play.card) === facts.leadSuit),
+        )
+        .reduce<TrickPlay | null>(
+          (best, play) =>
+            best === null || cardRank(play.card) > cardRank(best.card) ? play : best,
+          null,
+        )
+      : null;
+  const partnerBossHighClubDump =
+    !teamCollectingRun &&
+    looseLitTransformer &&
+    !facts.leading &&
+    facts.followingSuit &&
+    facts.leadSuit === '♣' &&
+    !isScoringCard(card) &&
+    cardRank(card) >= 13 &&
+    bossPartnerWinningPlay !== null &&
+    cardRank(bossPartnerWinningPlay.card) > cardRank(card) &&
+    isPubliclyHighestRemaining(bossPartnerWinningPlay.card, knownPlayed);
+  if (partnerBossHighClubDump) {
+    score += TASK_SCORE.TRANSFORMER_PARTNER_BOSS_HIGH_CLUB_DUMP;
+    reasons.push(
+      `任务：变压器管理，同伴${cardLabel(bossPartnerWinningPlay.card)}已赢着本墩，先卸${cardLabel(card)}，别留到下一轮被♣10追着收变`,
     );
   }
 

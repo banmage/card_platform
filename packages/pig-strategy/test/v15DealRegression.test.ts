@@ -220,6 +220,155 @@ describe('reviewed deal regressions', () => {
     expect(decision.reason).toContain('己方已收变压器');
   });
 
+  it('cashes ♣A early when it cannot collect all red and West lit the transformer (deal 1_4_2 T1)', () => {
+    /*
+     * North cannot collect all red (East lit ♥A and has the heart length), so
+     * ♣A is not a control worth keeping. West, the next player, lit ♣10; if
+     * North keeps ♣A, the later club round forces it to overtake ♣10 and carry
+     * the ×4 into North’s pile together with the pig/hearts. North’s captured
+     * pile is still clean, so cashing ♣A now is safe and starts the shed
+     * route: South can follow ♣K, then win the next club with ♣Q.
+     */
+    const hand = [
+      C('♠', 13), C('♠', 14), C('♥', 2), C('♥', 3), C('♥', 10),
+      C('♥', 13), C('♦', 2), C('♦', 10), C('♦', 14), C('♣', 2),
+      C('♣', 4), C('♣', 6), C('♣', 14),
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand,
+      legalCards: hand,
+      litCards: [PIG, SHEEP, TRANSFORMER, HEART_A],
+      revealedLights: [
+        { card: PIG, seat: 'S', isAuto: false },
+        { card: SHEEP, seat: 'E', isAuto: false },
+        { card: TRANSFORMER, seat: 'W', isAuto: false },
+        { card: HEART_A, seat: 'E', isAuto: true },
+      ],
+      redDoubled: true,
+      teamScores: { A: 470, B: -90 },
+      roundNumber: 4,
+      dealNumber: 2,
+      trickNumber: 1,
+      playedCards: [],
+      handCounts: { S: 13, E: 13, N: 13, W: 13 },
+      leaderSeat: 'N',
+      lightingStatus: [
+        { seat: 'S', submitted: true, count: 1 },
+        { seat: 'E', submitted: true, count: 2 },
+        { seat: 'N', submitted: true, count: 0 },
+        { seat: 'W', submitted: true, count: 1 },
+      ],
+    }));
+    expect(decision.card).toBe(C('♣', 14));
+    expect(decision.reason).toContain('先领♣A脱手');
+  });
+
+  it('dumps ♣K under partner’s ♣A to shed the last high club cap (deal 1_4_2 T1)', () => {
+    /*
+     * After North cashes ♣A, South still holds ♣K/Q/5. West’s lit ♣10 is
+     * loose, so keeping both caps sets up a later forced overtake of the
+     * transformer. ♣A is already publicly boss and winning; dumping ♣K under
+     * it does not change the trick, and leaves only ♣Q for the next club round.
+     */
+    const hand = [
+      C('♠', 2), C('♠', 6), C('♠', 7), C('♠', 9), C('♠', 12),
+      C('♥', 4), C('♥', 5), C('♥', 6), C('♥', 8), C('♦', 5),
+      C('♣', 5), C('♣', 12), C('♣', 13),
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'S',
+      hand,
+      legalCards: [C('♣', 5), C('♣', 12), C('♣', 13)],
+      currentTrick: [{ seat: 'N', card: C('♣', 14) }],
+      litCards: [PIG, SHEEP, TRANSFORMER, HEART_A],
+      revealedLights: [
+        { card: PIG, seat: 'S', isAuto: false },
+        { card: SHEEP, seat: 'E', isAuto: false },
+        { card: TRANSFORMER, seat: 'W', isAuto: false },
+        { card: HEART_A, seat: 'E', isAuto: true },
+      ],
+      redDoubled: true,
+      teamScores: { A: 470, B: -90 },
+      roundNumber: 4,
+      dealNumber: 2,
+      trickNumber: 1,
+      playedCards: [{ seat: 'N', card: C('♣', 14) }],
+      handCounts: { S: 13, E: 13, N: 12, W: 13 },
+      leaderSeat: 'N',
+      lightingStatus: [
+        { seat: 'S', submitted: true, count: 1 },
+        { seat: 'E', submitted: true, count: 2 },
+        { seat: 'N', submitted: true, count: 0 },
+        { seat: 'W', submitted: true, count: 1 },
+      ],
+    }));
+    expect(decision.card).toBe(C('♣', 13));
+    expect(decision.reason).toContain('先卸♣K');
+  });
+
+  it('keeps the guaranteed ♥K stopper and dumps ♥10 instead of overtaking East’s ♥J (deal 1_4_2 T4)', () => {
+    /*
+     * South leads ♥6, East follows ♥J, and North holds ♥K/10/3/2. Two
+     * hearts higher than ♥10 remain unaccounted for (East's lit ♥A and the
+     * unseen ♥Q), and North has three other hearts to absorb them, so East's full
+     * red is mathematically impossible even after ♥10 leaves: ♥K remains a
+     * guaranteed stopper. Do not spend ♥K to overtake East's probe and drag
+     * four negative hearts into our own pile; dump ♥10 to East and keep the
+     * bigger control.
+     */
+    const hand = [
+      C('♥', 13), C('♣', 2), C('♣', 14), C('♥', 3), C('♠', 13),
+      C('♠', 14), C('♦', 14), C('♥', 2), C('♥', 10), C('♦', 2),
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand,
+      legalCards: [C('♥', 13), C('♥', 3), C('♥', 2), C('♥', 10)],
+      currentTrick: plays([
+        ['S', C('♥', 6)],
+        ['E', C('♥', 11)],
+      ]),
+      capturedCards: {
+        S: [
+          C('♣', 6), C('♣', 9), C('♣', 13), C('♣', 3),
+          C('♣', 8), C('♣', 4), C('♣', 7), C('♣', 12),
+        ],
+        E: [C('♦', 5), C('♦', 12), C('♦', 10), C('♦', 8)],
+        N: [],
+        W: [],
+      },
+      litCards: [PIG, SHEEP, TRANSFORMER, HEART_A],
+      revealedLights: [
+        { card: PIG, seat: 'S', isAuto: false },
+        { card: SHEEP, seat: 'E', isAuto: false },
+        { card: TRANSFORMER, seat: 'W', isAuto: false },
+        { card: HEART_A, seat: 'E', isAuto: true },
+      ],
+      redDoubled: true,
+      teamScores: { A: 470, B: -90 },
+      roundNumber: 4,
+      dealNumber: 2,
+      trickNumber: 4,
+      firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'NOT_LED', '♦': 'LED', '♣': 'LED' },
+      playedCards: plays([
+        ['N', C('♣', 6)], ['W', C('♣', 9)], ['S', C('♣', 13)], ['E', C('♣', 3)],
+        ['S', C('♦', 5)], ['E', C('♦', 12)], ['N', C('♦', 10)], ['W', C('♦', 8)],
+        ['E', C('♣', 8)], ['N', C('♣', 4)], ['W', C('♣', 7)], ['S', C('♣', 12)],
+      ]),
+      handCounts: { S: 10, E: 10, N: 10, W: 10 },
+      leaderSeat: 'S',
+      lightingStatus: [
+        { seat: 'S', submitted: true, count: 1 },
+        { seat: 'E', submitted: true, count: 2 },
+        { seat: 'N', submitted: true, count: 0 },
+        { seat: 'W', submitted: true, count: 1 },
+      ],
+    }));
+    expect(decision.card).toBe(C('♥', 10));
+    expect(decision.reason).toContain('避免收红心负分');
+  });
+
   it('does not overtake partner South’s winning ♣K during partner all-red (deal 1_3_1)', () => {
     /*
      * South has captured eight hearts and is collecting all red. At trick 9

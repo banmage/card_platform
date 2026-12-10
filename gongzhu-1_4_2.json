@@ -19,48 +19,123 @@
   },
   "scope": "deal",
   "matchNumber": 1,
-  "roundNumber": 2,
+  "roundNumber": 4,
   "deals": [
     {
-      "dealId": "1_2_2",
+      "dealId": "1_4_2",
       "matchNumber": 1,
-      "roundNumber": 2,
+      "roundNumber": 4,
       "dealNumber": 2,
       "scoresBefore": {
-        "A": -280,
-        "B": -420
+        "A": 470,
+        "B": -90
       },
       "litCards": [
         {
           "seat": "S",
+          "card": 10,
+          "isAuto": false
+        },
+        {
+          "seat": "E",
           "card": 35,
           "isAuto": false
+        },
+        {
+          "seat": "W",
+          "card": 47,
+          "isAuto": false
+        },
+        {
+          "seat": "E",
+          "card": 25,
+          "isAuto": true
         }
       ],
       "playedCards": [
         {
-          "seat": "W",
-          "card": 45
+          "seat": "N",
+          "card": 43
         },
         {
-          "seat": "S",
+          "seat": "W",
           "card": 46
         },
         {
+          "seat": "S",
+          "card": 50
+        },
+        {
           "seat": "E",
-          "card": 41
+          "card": 40
+        },
+        {
+          "seat": "S",
+          "card": 29
+        },
+        {
+          "seat": "E",
+          "card": 36
         },
         {
           "seat": "N",
-          "card": 47
-        },
-        {
-          "seat": "N",
-          "card": 44
+          "card": 34
         },
         {
           "seat": "W",
+          "card": 32
+        },
+        {
+          "seat": "E",
+          "card": 45
+        },
+        {
+          "seat": "N",
+          "card": 41
+        },
+        {
+          "seat": "W",
+          "card": 44
+        },
+        {
+          "seat": "S",
           "card": 49
+        },
+        {
+          "seat": "S",
+          "card": 17
+        },
+        {
+          "seat": "E",
+          "card": 22
+        },
+        {
+          "seat": "N",
+          "card": 24
+        },
+        {
+          "seat": "W",
+          "card": 18
+        },
+        {
+          "seat": "N",
+          "card": 39
+        },
+        {
+          "seat": "W",
+          "card": 48
+        },
+        {
+          "seat": "S",
+          "card": 42
+        },
+        {
+          "seat": "E",
+          "card": 35
+        },
+        {
+          "seat": "W",
+          "card": 47
         },
         {
           "seat": "S",
@@ -68,155 +143,31 @@
         },
         {
           "seat": "E",
-          "card": 39
-        },
-        {
-          "seat": "W",
-          "card": 8
-        },
-        {
-          "seat": "S",
-          "card": 5
-        },
-        {
-          "seat": "E",
-          "card": 7
-        },
-        {
-          "seat": "N",
-          "card": 6
-        },
-        {
-          "seat": "W",
-          "card": 33
-        },
-        {
-          "seat": "S",
-          "card": 38
-        },
-        {
-          "seat": "E",
-          "card": 34
-        },
-        {
-          "seat": "N",
-          "card": 28
-        },
-        {
-          "seat": "S",
-          "card": 2
-        },
-        {
-          "seat": "E",
-          "card": 0
-        },
-        {
-          "seat": "N",
-          "card": 4
-        },
-        {
-          "seat": "W",
-          "card": 1
-        },
-        {
-          "seat": "N",
-          "card": 12
-        },
-        {
-          "seat": "W",
-          "card": 27
-        },
-        {
-          "seat": "S",
-          "card": 35
-        },
-        {
-          "seat": "E",
-          "card": 9
-        },
-        {
-          "seat": "N",
-          "card": 48
-        },
-        {
-          "seat": "W",
-          "card": 43
-        },
-        {
-          "seat": "S",
-          "card": 37
-        },
-        {
-          "seat": "E",
-          "card": 24
-        },
-        {
-          "seat": "N",
-          "card": 15
-        },
-        {
-          "seat": "W",
-          "card": 16
-        },
-        {
-          "seat": "S",
-          "card": 20
-        },
-        {
-          "seat": "E",
-          "card": 21
-        },
-        {
-          "seat": "E",
-          "card": 31
-        },
-        {
-          "seat": "N",
-          "card": 40
-        },
-        {
-          "seat": "W",
-          "card": 26
-        },
-        {
-          "seat": "S",
-          "card": 30
-        },
-        {
-          "seat": "E",
-          "card": 14
-        },
-        {
-          "seat": "N",
-          "card": 23
-        },
-        {
-          "seat": "W",
-          "card": 18
-        },
-        {
-          "seat": "S",
           "card": 25
         },
         {
-          "seat": "S",
-          "card": 13
-        },
-        {
-          "seat": "E",
-          "card": 19
+          "seat": "N",
+          "card": 51
         },
         {
           "seat": "N",
-          "card": 3
+          "card": 14
         },
         {
           "seat": "W",
-          "card": 36
+          "card": 20
+        },
+        {
+          "seat": "S",
+          "card": 19
         },
         {
           "seat": "E",
-          "card": 17
+          "card": 23
+        },
+        {
+          "seat": "E",
+          "card": 8
         },
         {
           "seat": "N",
@@ -224,27 +175,91 @@
         },
         {
           "seat": "W",
-          "card": 42
+          "card": 6
         },
         {
           "seat": "S",
-          "card": 22
-        },
-        {
-          "seat": "S",
-          "card": 32
-        },
-        {
-          "seat": "E",
-          "card": 29
+          "card": 7
         },
         {
           "seat": "N",
-          "card": 51
+          "card": 12
         },
         {
           "seat": "W",
-          "card": 50
+          "card": 1
+        },
+        {
+          "seat": "S",
+          "card": 5
+        },
+        {
+          "seat": "E",
+          "card": 9
+        },
+        {
+          "seat": "N",
+          "card": 38
+        },
+        {
+          "seat": "W",
+          "card": 31
+        },
+        {
+          "seat": "S",
+          "card": 4
+        },
+        {
+          "seat": "E",
+          "card": 33
+        },
+        {
+          "seat": "N",
+          "card": 13
+        },
+        {
+          "seat": "W",
+          "card": 2
+        },
+        {
+          "seat": "S",
+          "card": 16
+        },
+        {
+          "seat": "E",
+          "card": 3
+        },
+        {
+          "seat": "S",
+          "card": 15
+        },
+        {
+          "seat": "E",
+          "card": 37
+        },
+        {
+          "seat": "N",
+          "card": 21
+        },
+        {
+          "seat": "W",
+          "card": 28
+        },
+        {
+          "seat": "N",
+          "card": 26
+        },
+        {
+          "seat": "W",
+          "card": 30
+        },
+        {
+          "seat": "S",
+          "card": 0
+        },
+        {
+          "seat": "E",
+          "card": 27
         }
       ],
       "corrections": []
