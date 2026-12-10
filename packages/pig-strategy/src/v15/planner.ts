@@ -19,10 +19,12 @@ import {
   cardValue,
   expectedTransformerTeamValue,
   isHighestRemaining,
+  isPubliclyHighestRemaining,
   isTeammate,
   knownPlayedSet,
   knownTrickWinner,
   observedPlays,
+  offSuitThrowInThreats,
   originalHandSpadeCount,
   projectTrickWinner,
   projectedSeatScore,
@@ -114,6 +116,16 @@ export const TASK_SCORE = {
    * attractive; this unconditional penalty keeps the partner's heart safe.
    */
   PARTNER_FULL_RED_HEART_OVERTAKE: -420,
+  /**
+   * The same principle applies to any suit, not only hearts. While partner is
+   * collecting all red or a slam, taking the lead away from a partner whose
+   * winning card is already publicly boss is pure harm: the partner then
+   * cannot keep feeding hearts onto their own winners. Deal 1_3_1 trick 9 is
+   * the canonical case: South's ♣K was winning, North held ♣A/♣10, and only
+   * West's ♣J was still unseen. Overtaking with ♣A won a clean trick but took
+   * the lead away from South's full-red route.
+   */
+  PARTNER_PLAN_SUIT_OVERTAKE: -420,
 
   SELL_DUMP_OPPONENT: 200,
   SELL_SELF_CAPTURE: -230,
@@ -160,12 +172,47 @@ export const TASK_SCORE = {
   SHEEP_SIGNAL_LEAD: 480,
   /** Partner signalled ♦A: keep it instead of cashing it as a lead. */
   PARTNER_SHEEP_ACE_RETENTION: -220,
+  /**
+   * Once we regain the lead after the first-round small-diamond signal, cashing
+   * ♦A immediately lets the still-holding partner dump ♦J onto it. This closes
+   * the 呆傻牵羊 loop and is strictly better than waiting for partner to find
+   * the lead again; the old retention rule must not block it.
+   */
+  PARTNER_SHEEP_ACE_CLOSE: 160,
   /** Continue the ♦KQ pen-clearing route after the ♦K denial. */
   PARTNER_SHEEP_PEN_CONTINUE: 90,
   /** Win the current trick to unlock the next-hand sheep shed route. */
   SHEEP_ROUTE_OVERTAKE: 250,
   /** Leading a non-boss diamond while partner's lit sheep is unclaimed. */
   SHEEP_UNSAFE_DIAMOND_LEAD: -120,
+  /**
+   * P-67: when a non-diamond lead is meant to let the lit-sheep holder shed,
+   * use a card that is boss from public information. A privately boss low card
+   * gives the partner no confidence and can waste the only shed window.
+   */
+  PUBLIC_BOSS_SHEEP_ROUTE: 260,
+
+  /**
+   * P-68 脱手前清投入：as long as an off-suit can still be led low by an
+   * opponent to force us to win, a low-heart "exit" is not an exit. Keep ♥A as
+   * the protection card and clear the threatening suits first.
+   */
+  THROW_IN_HEART_EXIT_BEFORE_CLEAR: -260,
+  THROW_IN_HEART_A_BEFORE_CLEAR: -240,
+  /** Leading the last card of a threatening suit removes that route for good. */
+  THROW_IN_CLEAR_SHORT_EXIT: 150,
+  /** Clearing with the publicly highest card avoids partner misreads. */
+  THROW_IN_CLEAR_BOSS: 90,
+  /** The threat suit's lowest unseen card is the 2: clear it before anything else. */
+  THROW_IN_CLEAR_LOWEST_TWO: 60,
+  /**
+   * With the pig in hand, a live ♠2 is the classic throw-in card: an opponent
+   * leads it, our lowest spade wins, and we are forced to lead again (often
+   * into the pig). Clearing it with a publicly boss spade while we still hold
+   * the lead is worth more than shedding a losing side suit first, because
+   * shedding first hands the opponents the ♠2 throw-in window.
+   */
+  THROW_IN_CLEAR_PIG_SPADE_THREAT: 220,
   /** Our side captures the lit sheep; keep it away from the opponents. */
   SHEEP_SELF_CAPTURE: 130,
   /** Extra value when the transformer holder captures the sheep. */
@@ -530,6 +577,14 @@ function sheepShedStatusForLead(
 ): 'guaranteed' | 'likely' | null {
   if (!partnerLitSheep(plan)) return null;
   if (!isHighestRemaining(lead, hand, known)) return null;
+  /*
+   * P-67: the partner must be able to trust this card from public information.
+   * A privately boss low card (e.g. ♠5 when we secretly also hold ♠K/♠Q) is not
+   * enough: the partner cannot tell whether the unseen spade is ♠2 or a higher
+   * card, so it may not dare to shed the lit sheep. Use the publicly highest
+   * card of the suit instead.
+   */
+  if (!isPubliclyHighestRemaining(lead, known)) return null;
   const suit = cardSuit(lead);
   if (suit === '♦') {
     // Partner must follow diamonds because it still holds the sheep.
@@ -1733,6 +1788,33 @@ function transformerBias(
         isTeammate(seat, candidateSeat) &&
         plan.lightsBySeat[candidateSeat].includes(TRANSFORMER),
     );
+  /*
+   * An opponent's loose lit transformer is the mirror image: if we still hold
+   * a cap (♣Q/J/K/A), a later club trick can force us to overtake ♣10 and
+   * carry its ×4 into our own pile, while letting the lighter keep it would
+   * multiply their negative pile. Deal 1_2_2 is the canonical line: North
+   * held ♣Q/A/6 and led the small ♣6, then had to capture East's lit ♣10 with
+   * ♣A on the second club round. Leading ♣Q first removes one cap, and a later
+   * off-suit discard removes the other.
+   */
+  const enemyLooseLitTransformer =
+    litTransformer &&
+    !knownPlayed.has(TRANSFORMER) &&
+    !context.currentTrick.some((play) => play.card === TRANSFORMER) &&
+    !context.hand.includes(TRANSFORMER) &&
+    SEATS.some(
+      (candidateSeat) =>
+        candidateSeat !== seat &&
+        !isTeammate(seat, candidateSeat) &&
+        plan.lightsBySeat[candidateSeat].includes(TRANSFORMER),
+    );
+  const teamCollectingRun = plan.tasks.some(
+    (task) =>
+      task.kind === 'OWN_FULL_RED' ||
+      task.kind === 'OWN_SLAM' ||
+      task.kind === 'HELP_PARTNER_FULL_RED' ||
+      task.kind === 'HELP_PARTNER_SLAM',
+  );
   const selfMightCapturePartnerTransformer =
     partnerLooseLitTransformer &&
     !facts.leading &&
@@ -1795,6 +1877,40 @@ function transformerBias(
     return {
       score: TASK_SCORE.TRANSFORMER_LEAD_HIGH_CLUB_RISK,
       reason: '任务：变压器管理，同伴亮变未落，不领♣K/♣A给同伴垫高变',
+    };
+  }
+
+  /*
+   * Deal 1_2_2 classic club method: when an opponent lit the transformer, our
+   * side is not chasing an all-red or slam, and we still hold club caps, the
+   * first club lead should burn ♣Q instead of a small club. This starts the
+   * cap-shedding route so a later ♣10 lead can be ducked with a low club.
+   * Keep K/A out of the lead for the same reason as the partner-lit case:
+   * they are controls, and leading them just makes us hold the trick.
+   */
+  if (
+    facts.leading &&
+    enemyLooseLitTransformer &&
+    !teamCollectingRun &&
+    cardSuit(card) === '♣' &&
+    cardRank(card) === 12
+  ) {
+    return {
+      score: TASK_SCORE.TRANSFORMER_SHED_QUEEN_LEAD,
+      reason: '任务：变压器管理，敌方亮变未落且己方不收全红/满贯，先领♣Q脱手，保留低梅花让变能力',
+    };
+  }
+
+  if (
+    facts.leading &&
+    enemyLooseLitTransformer &&
+    !teamCollectingRun &&
+    cardSuit(card) === '♣' &&
+    cardRank(card) > 12
+  ) {
+    return {
+      score: TASK_SCORE.TRANSFORMER_LEAD_HIGH_CLUB_RISK,
+      reason: '任务：变压器管理，敌方亮变未落且己方不收全红/满贯，不领♣K/♣A给敌方垫高变',
     };
   }
 
@@ -1927,13 +2043,18 @@ function transformerBias(
 
   /*
    * P-61 反向：当前墩的变压器本来会落进负分敌方手里，我们却用更大的梅花
-   * 抢回来。负分敌方拿到 ×4 是巨大的正收益；抢回自家（通常是零分或负分）
-   * 堆只会放弃这次放大，甚至把乘数搬到自己身上。旧逻辑只看“我们赢了这墩”
-   * 且自家堆为 0，就给出“己方独拿变压器为正”的 +130，完全忽略了被抢的
-   * 敌方已有负分。这里不再给抢回加分，让基础 `expectedTrickTeamValue` 用
-   * 公开概率比较“抢回”和“让过”的真实期望差。
+   * 抢回来。负分敌方拿到 ×4 是巨大的正收益；抢回自家堆只会放弃这次放大，
+   * 甚至把乘数搬到自己身上。旧逻辑只看“我们赢了这墩”且自家堆为 0，就给出
+   * “己方独拿变压器为正”的 +130，完全忽略了被抢的敌方已有负分。这里不再
+   * 给抢回加分，让基础 `expectedTrickTeamValue` 用公开概率比较“抢回”和
+   * “让过”的真实期望差。
+   *
+   * 同一不对称也出现在自家堆为正时：把变压器从负分敌方手里抢到自家正分堆，
+   * 只是把 ×2/×4 从敌方的大负分搬到自家的小正分，`TRANSFORMER_TEAM_POSITIVE`
+   * 的固定加分会让 planner 无视“让过更赚”。因此只要本墩变压器当前正赢在
+   * 负分敌方手里，两个符号分支都交给基础期望值决定，不叠加固定加分。
    */
-  if (!facts.leading && before <= 0) {
+  if (!facts.leading) {
     const previousWinner = knownTrickWinner(context.currentTrick);
     if (previousWinner !== null) {
       const previousPile = projectedSeatScore(
@@ -1992,7 +2113,40 @@ function transformerBias(
         SHEEP,
       ].some((scoring) => !context.hand.includes(scoring) && !knownPlayed.has(scoring));
     const partnerCards = context.handCounts?.[plan.partner] ?? 13;
-    if (card === TRANSFORMER && unresolvedScoring && partnerCards > 4) {
+    /*
+     * Deal 1_2_1 trick 4: North holds the pig but also a short two-card club
+     * suit (♣10/♣9) and the partner's lit sheep is still live. This is a
+     * deliberate "落变" moment in the clear-short-suit sell route: playing
+     * ♣10 now empties the short suit and lets the later secure sheep capture
+     * be doubled. The generic unknown-partner guard below is about donating
+     * the transformer into a partner pile full of hidden negatives; here the
+     * partner's sheep is the positive route, so it must not block the play.
+     */
+    const shortClubTransformer =
+      card === TRANSFORMER &&
+      context.hand.includes(PIG) &&
+      partnerLitSheep(plan) &&
+      suitLength(context.hand, '♣') <= 2;
+    if (shortClubTransformer) {
+      return {
+        score: TASK_SCORE.TRANSFORMER_TEAM_SOLO,
+        reason: '任务：变压器管理，清短套卖猪且同伴亮羊：主动落♣10，放大后续羊分',
+      };
+    }
+    /*
+     * This guard is about *donating* ♣10 to the partner's winning pile. It was
+     * also firing when we ourselves win the trick, which wrongly blocked the
+     * deal 1_2_1 line: North, on lead with a secure lit-sheep route, should
+     * take the transformer itself rather than let it drift to an opponent.
+     * Only apply the unknown-partner risk when the projected winner is the
+     * partner, not when `facts.winner === seat`.
+     */
+    if (
+      card === TRANSFORMER &&
+      unresolvedScoring &&
+      partnerCards > 4 &&
+      facts.winner !== seat
+    ) {
       return {
         score: TASK_SCORE.TRANSFORMER_PARTNER_UNKNOWN_RISK,
         reason: '任务：变压器管理，同伴仍有未现计分牌，暂不把♣10送给同伴',
@@ -2350,13 +2504,29 @@ function sheepConventionBias(
 
   /*
    * 呆傻牵羊: after the small-diamond declaration we keep ♦A and wait for the
-   * sheep holder to lead ♦J into it. Do not keep firing diamonds at the pen;
-   * cashing ♦A first would remove the only guaranteed capture card.
+   * sheep holder to lead ♦J into it. Do not keep firing small diamonds at the
+   * pen. But when we regain the lead, cashing ♦A is the guaranteed close: the
+   * sheep holder must follow diamonds, so it can shed ♦J onto our ace. The old
+   * unconditional retention penalty blocked exactly the line the signal was
+   * asking for.
    */
   if (ownShowedDiamondAce(context, plan) && suit === '♦') {
+    if (
+      card === DIAMOND_A &&
+      partnerLitSheep(plan) &&
+      isPubliclyHighestRemaining(DIAMOND_A, knownPlayedSet(
+        context.playedCards ?? [],
+        context.capturedCards,
+      ))
+    ) {
+      return {
+        score: TASK_SCORE.PARTNER_SHEEP_ACE_CLOSE,
+        reason: '同伴亮羊：已示♦A，上手立即领♦A让同伴垫羊，完成呆傻牵羊闭环',
+      };
+    }
     return {
       score: TASK_SCORE.PARTNER_SHEEP_ACE_RETENTION,
-      reason: '同伴亮羊：已用小方片示♦A，等同伴抛羊，不连续领方片/不先兑现♦A',
+      reason: '同伴亮羊：已用小方片示♦A，等同伴抛羊，不连续领小方片',
     };
   }
 
@@ -2384,7 +2554,104 @@ function sheepConventionBias(
     };
   }
 
+  /*
+   * P-67: a non-diamond lead can also let the lit-sheep holder shed onto our
+   * winning trick. Only a publicly boss card gives the partner enough
+   * information to trust the route; do not use a privately boss low card.
+   */
+  const knownPlayed = knownPlayedSet(context.playedCards ?? [], context.capturedCards);
+  if (
+    suit !== '♦' &&
+    sheepShedStatusForLead(context, plan, card, context.hand, knownPlayed) !== null
+  ) {
+    return {
+      score: TASK_SCORE.PUBLIC_BOSS_SHEEP_ROUTE,
+      reason: `同伴亮羊：领公开最大张${cardLabel(card)}让同伴放心垫羊`,
+    };
+  }
+
   return { score: 0, reason: null };
+}
+
+/**
+ * P-68: before cashing a heart "exit", verify that no side suit can still be
+ * used to throw us in. A suit is dangerous when we hold cards there but the
+ * lowest still-unseen card of that suit is lower than all of ours: an opponent
+ * can lead it, we must follow with a higher card, win, and then lead again with
+ * the pig/hearts. Clear those suits first (preferably with the publicly boss
+ * card), and keep ♥A as the protection card until they are gone.
+ */
+function throwInRiskBias(
+  context: PlayDecisionContext,
+  plan: TaskPlan,
+  card: CardCode,
+  facts: CandidateFacts,
+  leading: boolean,
+): { score: number; reason: string | null } {
+  const heartRouteActive = plan.tasks.some((task) =>
+    task.kind === 'OWN_FULL_RED' ||
+    task.kind === 'OWN_SLAM' ||
+    task.kind === 'HELP_PARTNER_FULL_RED' ||
+    task.kind === 'HELP_PARTNER_SLAM'
+  );
+  if (heartRouteActive) return { score: 0, reason: null };
+  /*
+   * The rule is about selling/protecting the pig (or a comparable negative
+   * good). Without the pig in hand a low-heart exit is just an ordinary
+   * discard, and P-60's "partner boss invites ♥A" remains correct.
+   */
+  if (!context.hand.includes(PIG)) return { score: 0, reason: null };
+  if (!context.hand.includes(HEART_A)) return { score: 0, reason: null };
+
+  const publicKnown = knownPlayedSet(observedPlays(context), context.capturedCards);
+  const threats = offSuitThrowInThreats(context, publicKnown);
+  if (threats.length === 0) return { score: 0, reason: null };
+
+  const suit = cardSuit(card);
+  const reasons: string[] = [];
+  let score = 0;
+
+  if (leading) {
+    if (card === HEART_A) {
+      score += TASK_SCORE.THROW_IN_HEART_A_BEFORE_CLEAR;
+      reasons.push(`P-68 投入未清：${threats.join('、')}仍可被敌低牌投入，不先拔♥A`);
+    } else if (suit === '♥' && cardRank(card) <= 4 && !isScoringCard(card)) {
+      score += TASK_SCORE.THROW_IN_HEART_EXIT_BEFORE_CLEAR;
+      reasons.push(`P-68 投入未清：${threats.join('、')}仍可被敌低牌投入，不能先打小红桃脱手`);
+    } else if (threats.includes(suit)) {
+      const ownCards = context.hand.filter((held) => cardSuit(held) === suit);
+      const unseen = unseenSuitCards(suit, context.hand, publicKnown);
+      const lowestUnseen = Math.min(...unseen.map((held) => cardRank(held)));
+      const publiclyBoss = isPubliclyHighestRemaining(card, publicKnown);
+      if (ownCards.length === 1) {
+        score += TASK_SCORE.THROW_IN_CLEAR_SHORT_EXIT;
+        reasons.push(`P-68 投入未清：打出最后一张${suit}，先消除${suit}的投入路线`);
+      }
+      if (publiclyBoss) {
+        score += TASK_SCORE.THROW_IN_CLEAR_BOSS;
+        reasons.push(`P-68 投入未清：用公开最大张${cardLabel(card)}清${suit}，同伴也能确认`);
+        if (lowestUnseen === 2) {
+          score += TASK_SCORE.THROW_IN_CLEAR_LOWEST_TWO;
+          reasons.push(`P-68 投入未清：先清外面的${suit}2，避免随时被低牌投入`);
+          if (
+            suit === '♠' &&
+            context.hand.includes(PIG) &&
+            unseen.length === 1
+          ) {
+            score += TASK_SCORE.THROW_IN_CLEAR_PIG_SPADE_THREAT;
+            reasons.push('P-68 投入未清：持猪时♠2是最危险的投入张，先用公开最大张清掉再脱手');
+          }
+        }
+      }
+    }
+  } else if (card === HEART_A && !facts.followingSuit) {
+    score += TASK_SCORE.THROW_IN_HEART_A_BEFORE_CLEAR;
+    reasons.push(`P-68 投入未清：${threats.join('、')}仍可被敌低牌投入，♥A绝不能先垫出`);
+  }
+
+  return score === 0
+    ? { score: 0, reason: null }
+    : { score, reason: reasons.join('；') };
 }
 
 function continuityBias(
@@ -2511,6 +2778,47 @@ export function evaluateCardWithTaskPlan(
     reasons.push('任务：同伴正在收全红，不能盖过同伴的红桃');
   }
 
+  /*
+   * The partner may also be collecting all red through a side-suit winner
+   * (deal 1_3_1: South's ♣K was the last club and the rest of South's hand was
+   * spades). If that winning card is already boss, overtaking it with a
+   * non-scoring card only steals the lead and stops the partner from cashing
+   * the next spade to receive our hearts. Leave the trick with the partner.
+   */
+  const partnerCollectingRun = plan.tasks.some(
+    (task) => task.kind === 'HELP_PARTNER_FULL_RED' || task.kind === 'HELP_PARTNER_SLAM',
+  );
+  const partnerWinningPlay = facts.existingWinner !== null &&
+    facts.existingWinner !== context.seat &&
+    isTeammate(context.seat, facts.existingWinner)
+    ? context.currentTrick
+      .filter(
+        (play) =>
+          play.seat === facts.existingWinner &&
+          cardSuit(play.card) === facts.leadSuit,
+      )
+      .reduce<TrickPlay | null>(
+        (best, play) =>
+          best === null || cardRank(play.card) > cardRank(best.card) ? play : best,
+        null,
+      )
+    : null;
+  if (
+    partnerCollectingRun &&
+    !facts.leading &&
+    !facts.trickHasPig &&
+    !isScoringCard(card) &&
+    cardSuit(card) === facts.leadSuit &&
+    partnerWinningPlay !== null &&
+    cardRank(card) > cardRank(partnerWinningPlay.card) &&
+    isHighestRemaining(partnerWinningPlay.card, context.hand, knownPlayed) &&
+    facts.winner !== null &&
+    isTeammate(context.seat, facts.winner)
+  ) {
+    score += TASK_SCORE.PARTNER_PLAN_SUIT_OVERTAKE;
+    reasons.push('任务：同伴正在收全红/满贯，不能反超同伴已经稳赢的非计分墩');
+  }
+
   const opening = openingBias(context, plan, card);
   if (opening.score !== 0) {
     score += opening.score;
@@ -2527,6 +2835,12 @@ export function evaluateCardWithTaskPlan(
   if (sheepConvention.score !== 0) {
     score += sheepConvention.score;
     if (sheepConvention.reason !== null) reasons.push(sheepConvention.reason);
+  }
+
+  const throwInRisk = throwInRiskBias(context, plan, card, facts, leading);
+  if (throwInRisk.score !== 0) {
+    score += throwInRisk.score;
+    if (throwInRisk.reason !== null) reasons.push(throwInRisk.reason);
   }
 
   const continuity = continuityBias(context, plan, card, leading);

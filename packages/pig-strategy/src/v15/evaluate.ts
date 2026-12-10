@@ -334,8 +334,57 @@ export function isHighestRemaining(
   return true;
 }
 
+/**
+ * True when no still-unaccounted card of the same suit outranks `card`.
+ *
+ * Unlike `isHighestRemaining`, this deliberately ignores the acting seat's own
+ * higher unplayed cards: the partner cannot see them, so a card is only
+ * "publicly boss" when every higher card of the suit has already been played,
+ * captured, or otherwise publicly accounted for. Goal-oriented leads (catching
+ * a lit sheep, selling goods, clearing a throw-in threat) must use this view.
+ */
+export function isPubliclyHighestRemaining(
+  card: CardCode,
+  knownPlayed: ReadonlySet<CardCode>,
+): boolean {
+  const suit = cardSuit(card);
+  const rank = cardRank(card);
+  return unseenSuitCards(suit, [], knownPlayed)
+    .every((unseen) => cardRank(unseen) <= rank);
+}
+
 export function suitLength(hand: readonly CardCode[], suit: Suit): number {
   return hand.filter((card) => cardSuit(card) === suit).length;
+}
+
+/**
+ * Off-suit throw-in threats (投入威胁) visible from public information.
+ *
+ * A suit is a threat when we still hold cards there, at least one card of that
+ * suit is still unseen outside our hand, and the lowest such unseen card is
+ * below our lowest card. An opponent holding that lowest card can lead it; we
+ * must follow with our lowest card, which still wins the trick, and are then
+ * forced to lead again with our remaining cards (typically the pig or hearts).
+ *
+ * Hearts are excluded: with ♥A plus low hearts, hearts are the intended exit
+ * suit, not a threat. Clearing the returned suits before cashing a heart exit
+ * is the "no throw-in risk before shedding" requirement.
+ */
+export function offSuitThrowInThreats(
+  context: PlayDecisionContext,
+  knownPlayed: ReadonlySet<CardCode>,
+): Suit[] {
+  const threats: Suit[] = [];
+  for (const suit of ['♠', '♦', '♣'] as const) {
+    const own = context.hand.filter((card) => cardSuit(card) === suit);
+    if (own.length === 0) continue;
+    const unseen = unseenSuitCards(suit, context.hand, knownPlayed);
+    if (unseen.length === 0) continue;
+    const ownLowest = Math.min(...own.map((card) => cardRank(card)));
+    const unseenLowest = Math.min(...unseen.map((card) => cardRank(card)));
+    if (unseenLowest < ownLowest) threats.push(suit);
+  }
+  return threats;
 }
 
 /**
@@ -426,10 +475,24 @@ export function projectTrickWinner(
    * 必胜，于是把大红桃垫给已经收下变压器（×2）的同伴。
    */
   const pigLighter = (context.revealedLights ?? []).find((light) => light.card === PIG)?.seat;
-  const pigIsForcedOnly = pigLighter !== undefined &&
-    originalHandSpadeCount(context, pigLighter) !== 1;
+  /*
+   * If the pig is the only spade still unseen outside our hand, the lighter
+   * has no smaller spade to duck with and must follow a spade lead with ♠Q.
+   * Excluding the pig from the beaters is only correct while the lighter may
+   * still hold another spade to duck with; once public counting proves ♠Q is
+   * the last spade, it is a guaranteed winner for the lighter. Missing this
+   * made the projection treat an opponent as the winner of East's ♠J lead,
+   * so North donated ♣10 to South's forced ♠Q and multiplied South's lit pig
+   * by ×4 (deal 1_3_1-2 trick 7).
+   */
+  const pigIsLastUnseenSpade = leadSuit === '♠' &&
+    unseenLead.length === 1 &&
+    unseenLead[0] === PIG;
+  const pigCanDuck = pigLighter !== undefined &&
+    originalHandSpadeCount(context, pigLighter) !== 1 &&
+    !pigIsLastUnseenSpade;
   const beating = unseenLead.filter(
-    (card) => cardRank(card) > winRank && !(card === PIG && pigIsForcedOnly),
+    (card) => cardRank(card) > winRank && !(card === PIG && pigCanDuck),
   );
   const ducking = unseenLead.filter((card) => cardRank(card) < winRank);
 
@@ -488,22 +551,26 @@ export function projectTrickWinner(
   const beatingCount = hiddenBeating.length;
 
   /*
-   * The pig changes the incentive to win. When the pig is in the trick and our
-   * side is currently winning, an opponent who overtakes would take the pig
-   * itself, so it will duck unless it is forced to follow with a higher card.
-   * The generic "who can beat the current winner" projection ignores that and
-   * makes our own lit pig look safely sold to an opponent; the pig holder can
-   * then discard the lit ♠Q onto a partner's winning card and self-capture the
-   * 窝猪. Model only the forced-beat branch: a pending opponent stays out
-   * when it is void or holds any lower lead-suit card, and is forced only when
-   * every lead-suit card it holds outranks the current winner.
+   * The pig changes the incentive to win for everyone. A seat that overtakes
+   * would take the pig itself, so it ducks unless it is forced to follow with
+   * a higher card. The generic "who can beat the current winner" projection
+   * ignores that: when our side is winning it makes the pig look safely sold
+   * to an opponent (the pig holder can then dump the lit ♠Q and self-capture
+   * the 窝猪), and when an opponent is winning it gives our own partner a
+   * phantom chance to "rescue" the pig that a rational partner would never
+   * take. Model the forced-beat branch in both directions: every pending seat
+   * outside the current winner's team stays out when it is void or holds any
+   * lower lead-suit card, and is forced only when every lead-suit card it
+   * holds outranks the current winner. Pending seats on the winner's team are
+   * left with the current winner, since beating their own partner would not
+   * change which team takes the pig.
    */
   const pigInTrick = candidateTrick.some(({ card }) => card === PIG);
-  if (pigInTrick && isTeammate(context.seat, currentWinner)) {
+  if (pigInTrick) {
     const forced = new Map<Seat, number>();
-    let staysWithOurSide = 1;
+    let staysWithCurrentWinner = 1;
     for (const seat of pending) {
-      if (isTeammate(context.seat, seat)) continue;
+      if (isTeammate(currentWinner, seat)) continue;
       let probability = 0;
       if (
         !shownVoidIn(context, seat, leadSuit) &&
@@ -522,14 +589,14 @@ export function projectTrickWinner(
         }
       }
       forced.set(seat, probability);
-      staysWithOurSide *= 1 - probability;
+      staysWithCurrentWinner *= 1 - probability;
     }
-    probabilities[currentWinner] = staysWithOurSide;
+    probabilities[currentWinner] = staysWithCurrentWinner;
     const forcedTotal = [...forced.values()].reduce((sum, value) => sum + value, 0);
     if (forcedTotal > 0) {
       for (const [seat, probability] of forced) {
         probabilities[seat] =
-          (1 - staysWithOurSide) * (probability / forcedTotal);
+          (1 - staysWithCurrentWinner) * (probability / forcedTotal);
       }
     }
     const winner = SEATS.reduce(

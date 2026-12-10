@@ -431,7 +431,7 @@ describe('V1.5-lite first-lead and signal protocols', () => {
     expect(cardSuit(decision.card)).not.toBe('♦');
   });
 
-  it('keeps ♦A after the small-diamond declaration instead of cashing it next', () => {
+  it('closes the 呆傻牵羊 signal by cashing ♦A on the next lead (1_2_1)', () => {
     const played: readonly TrickPlay[] = [
       { seat: 'S', card: C('♦', 7) },
       { seat: 'E', card: C('♦', 4) },
@@ -452,8 +452,14 @@ describe('V1.5-lite first-lead and signal protocols', () => {
       firstLedSuitStatus: { '♠': 'LED', '♥': 'NOT_LED', '♦': 'LED', '♣': 'LED' },
       trickNumber: 2,
     }));
-    expect(cardSuit(decision.card)).not.toBe('♦');
-    expect(decision.card).not.toBe(C('♦', 14));
+    /*
+     * 复盘 1_2_1：南家亮羊、北家持♦A 并用首轮小方片示A。北家（此处以南家
+     * 视角的同型局面）再次上手后应立刻兑现♦A，让仍持亮羊的同伴跟♦J 垫羊，
+     * 完成呆傻牵羊闭环；旧逻辑为了“保留唯一擒羊张”反而禁止兑现，错过了
+     * 有领出权时的必得收羊。
+     */
+    expect(decision.card).toBe(C('♦', 14));
+    expect(decision.reason).toContain('闭环');
   });
 
   it('continues ♦Q after ♦K denied ♦A', () => {
@@ -1882,5 +1888,168 @@ describe('V1.5.2 全红探路与破全红（P-13/P-14/P-30）', () => {
     }));
     expect([C('♥', 4), C('♥', 3)]).toContain(decision.card);
     expect(decision.reason).not.toContain('争取自己收全红');
+  });
+
+  it('takes the transformer on trick 4 of the 1_2_1 clear-short-suit sheep route', () => {
+    /*
+     * 复盘 1_2_1 第4墩：东家♣8 领，北家持♣9/♣10，同时握亮猪♠Q 与同伴
+     * 南家的亮羊♦J。北家应先落♣10（短套清空、放大后续羊分），而不是先
+     * 打♣9 把变压器留到下一轮漂给敌方。旧逻辑把“自己将赢墩”误判成“把
+     * ♣10 送给同伴”，给了 −120 的同伴未知风险罚分。
+     */
+    const completed: readonly TrickPlay[] = [
+      { seat: 'E', card: C('♠', 6) }, { seat: 'N', card: C('♠', 10) },
+      { seat: 'W', card: C('♠', 14) }, { seat: 'S', card: C('♠', 11) },
+      { seat: 'W', card: C('♠', 8) }, { seat: 'S', card: C('♠', 7) },
+      { seat: 'E', card: C('♠', 3) }, { seat: 'N', card: C('♠', 9) },
+      { seat: 'N', card: C('♦', 10) }, { seat: 'W', card: C('♦', 7) },
+      { seat: 'S', card: C('♦', 9) }, { seat: 'E', card: C('♦', 12) },
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand: [
+        C('♣', 9), C('♠', 4), C('♠', 5), C('♦', 14), C('♥', 3),
+        C('♣', 10), C('♥', 2), C('♥', 14), C('♠', 13), PIG,
+      ],
+      legalCards: [C('♣', 9), C('♣', 10)],
+      currentTrick: [{ seat: 'E', card: C('♣', 8) }],
+      litCards: [SHEEP, PIG],
+      revealedLights: [
+        { card: SHEEP, seat: 'S', isAuto: false },
+        { card: PIG, seat: 'N', isAuto: false },
+      ],
+      roundNumber: 2,
+      trickNumber: 4,
+      handCounts: { S: 9, E: 9, N: 10, W: 9 },
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'NOT_LED', '♦': 'LED', '♣': 'LED' },
+      leaderSeat: 'E',
+      playedCards: completed,
+    }));
+    expect(decision.card).toBe(C('♣', 10));
+    expect(decision.reason).toContain('主动落♣10');
+  });
+
+  it('clears a side-suit throw-in threat before cashing a low-heart exit (1_2_1)', () => {
+    /*
+     * 复盘 1_2_1 第8墩：北家仍握亮猪♠Q、♥A/3/2 和最后一张♣10。此时 ♣ 仍
+     * 可被敌方低牌领出把北家投入，若先打♥3“脱手”，随后就会被草花/黑桃
+     * 反复逼回领出权，最后自收猪。P-68 要求先打出最后一张♣（消除投入
+     * 路线），再考虑红桃脱手；♥A 在投入风险清除前绝不能垫出。
+     */
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand: [C('♥', 3), C('♣', 10), C('♥', 2), C('♥', 14), C('♠', 13), C('♠', 12)],
+      legalCards: [C('♥', 3), C('♣', 10), C('♥', 2), C('♥', 14), C('♠', 13), C('♠', 12)],
+      litCards: [SHEEP, PIG],
+      revealedLights: [
+        { card: SHEEP, seat: 'S', isAuto: false },
+        { card: PIG, seat: 'N', isAuto: false },
+      ],
+      capturedCards: { S: [], E: [], N: [SHEEP], W: [] },
+      roundNumber: 2,
+      trickNumber: 8,
+      handCounts: { S: 6, E: 6, N: 6, W: 6 },
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'LED', '♣': 'LED' },
+      leaderSeat: 'N',
+    }));
+    expect(decision.card).toBe(C('♣', 10));
+    expect(decision.reason).toContain('P-68');
+  });
+
+  it('uses the publicly boss spade to shed the lit sheep, not private ♠5 (1_2_1)', () => {
+    /*
+     * 复盘 1_2_1 第三轮清黑桃：北家同时持♠5/♠K/♠Q，外面的黑桃已全部打光。
+     * 从北家自己的手牌看♠5 已是“最大剩余”，但同伴南家看不到♠K/♠Q，无法
+     * 判断♠5 是否会被更大的黑桃压过，因而未必敢垫亮羊。P-67 要求目标性
+     * 操作使用公开信息看来最确定的♠K。
+     */
+    const knownSpades = [
+      C('♠', 2), C('♠', 3), C('♠', 4), C('♠', 6), C('♠', 7),
+      C('♠', 8), C('♠', 9), C('♠', 10), C('♠', 11), C('♠', 14),
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand: [C('♠', 5), C('♠', 13), PIG, C('♦', 2), C('♥', 6), C('♣', 7)],
+      legalCards: [
+        C('♠', 5), C('♠', 13), PIG, C('♦', 2), C('♥', 6), C('♣', 7),
+      ],
+      litCards: [SHEEP, PIG],
+      revealedLights: [
+        { card: SHEEP, seat: 'S', isAuto: false },
+        { card: PIG, seat: 'N', isAuto: false },
+      ],
+      playedCards: [
+        { seat: 'S', card: C('♠', 2) }, { seat: 'E', card: C('♠', 3) },
+        { seat: 'N', card: C('♠', 4) }, { seat: 'W', card: C('♠', 6) },
+        { seat: 'S', card: C('♠', 7) }, { seat: 'E', card: C('♠', 8) },
+        { seat: 'N', card: C('♠', 9) }, { seat: 'W', card: C('♠', 10) },
+        { seat: 'S', card: C('♠', 11) }, { seat: 'E', card: C('♠', 14) },
+      ],
+      capturedCards: { S: [], E: [], N: [], W: knownSpades },
+      roundNumber: 2,
+      trickNumber: 6,
+      handCounts: { S: 7, E: 7, N: 6, W: 7 },
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'NOT_LED' },
+      leaderSeat: 'N',
+    }));
+    expect(decision.card).toBe(C('♠', 13));
+    expect(decision.reason).toContain('公开最大张');
+  });
+
+  it('clears the live ♠2 with ♠K before shedding the last club (1_2_1 T6)', () => {
+    /*
+     * 复盘 1_2_1 理想线第6墩：T4 落♣10、T5 领♦A 收下南家亮羊♦J 后，北家仍握
+     * 亮猪♠Q，外面的黑桃只剩西家♠2。若先打最后一张♣9 脱手，西家赢墩后可
+     * 立刻领♠2 把北家投入：北家被迫用♠4 赢墩，随后还要领出，最终把♠Q
+     * 猪收回自家。正确顺序是在仍持领出权时先用公开最大张♠K 清掉♠2，再
+     * 打♣9 脱手。两墩推演只看得到♠K 本墩被垫入的红桃，看不到后续被投入
+     * 自收猪的代价，因此这里用 P-68 硬锁定。
+     */
+    const playedSoFar: readonly TrickPlay[] = [
+      { seat: 'E', card: C('♠', 6) }, { seat: 'N', card: C('♠', 10) },
+      { seat: 'W', card: C('♠', 14) }, { seat: 'S', card: C('♠', 11) },
+      { seat: 'W', card: C('♠', 8) }, { seat: 'S', card: C('♠', 7) },
+      { seat: 'E', card: C('♠', 3) }, { seat: 'N', card: C('♠', 9) },
+      { seat: 'N', card: C('♦', 10) }, { seat: 'W', card: C('♦', 7) },
+      { seat: 'S', card: C('♦', 9) }, { seat: 'E', card: C('♦', 12) },
+      { seat: 'E', card: C('♣', 8) }, { seat: 'N', card: C('♣', 10) },
+      { seat: 'W', card: C('♣', 6) }, { seat: 'S', card: C('♣', 4) },
+      { seat: 'N', card: C('♦', 14) }, { seat: 'W', card: C('♦', 8) },
+      { seat: 'S', card: C('♦', 11) }, { seat: 'E', card: C('♦', 2) },
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand: [
+        C('♠', 4), C('♠', 5), C('♠', 13), PIG, C('♥', 3),
+        C('♥', 2), C('♥', 14), C('♣', 9),
+      ],
+      legalCards: [
+        C('♠', 4), C('♠', 5), C('♠', 13), PIG, C('♥', 3),
+        C('♥', 2), C('♥', 14), C('♣', 9),
+      ],
+      litCards: [SHEEP, PIG],
+      revealedLights: [
+        { card: SHEEP, seat: 'S', isAuto: false },
+        { card: PIG, seat: 'N', isAuto: false },
+      ],
+      capturedCards: {
+        S: [],
+        E: [],
+        N: [
+          C('♠', 8), C('♠', 7), C('♠', 3), C('♠', 9),
+          C('♣', 8), C('♣', 10), C('♣', 6), C('♣', 4),
+          C('♦', 14), C('♦', 11),
+        ],
+        W: [],
+      },
+      roundNumber: 1,
+      trickNumber: 6,
+      handCounts: { S: 8, E: 8, N: 8, W: 8 },
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'LED', '♣': 'LED' },
+      leaderSeat: 'N',
+      playedCards: playedSoFar,
+    }));
+    expect(decision.card).toBe(C('♠', 13));
+    expect(decision.reason).toContain('清♠2');
   });
 });

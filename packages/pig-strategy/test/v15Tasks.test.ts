@@ -845,6 +845,68 @@ describe('V1.5 task planner', () => {
     expect(decision.reason).not.toContain('己方独拿变压器为正');
   });
 
+  it('does not snatch a transformer from a negative opponent onto our positive pile', () => {
+    /*
+     * Mirror of the 1_1_3 solo case with one change: North has already
+     * captured the sheep, so its pile is +100 instead of empty. The transformer
+     * is still projected to double East's −520 pile about 25% of the time,
+     * while stealing it with ♣A only doubles North's +100. The old
+     * `before > 0` branch ignored that alternative and added
+     * `TRANSFORMER_TEAM_POSITIVE` ("己方正分可收下变压器放大"), overriding the
+     * base expectation that already preferred letting East keep it. The capture
+     * bonus must not be applied when a negative opponent currently holds the
+     * transformer; the expected values decide instead.
+     */
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand: [
+        C('♣', 14), C('♣', 9), C('♠', 7), C('♠', 4), C('♦', 8),
+        C('♦', 2), C('♣', 3), C('♠', 2), C('♣', 4), C('♣', 2),
+      ],
+      legalCards: [
+        C('♣', 14), C('♣', 9), C('♣', 3), C('♣', 4), C('♣', 2),
+      ],
+      currentTrick: [
+        { seat: 'S', card: C('♣', 8) },
+        { seat: 'E', card: TRANSFORMER },
+      ],
+      capturedCards: {
+        S: [C('♥', 4), C('♠', 3), C('♠', 6), C('♥', 6)],
+        E: [
+          C('♥', 13), C('♥', 10), C('♥', 2), C('♥', 9),
+          C('♥', 14), PIG, C('♥', 12), C('♥', 11),
+        ],
+        N: [SHEEP],
+        W: [],
+      },
+      litCards: [HEART_A, PIG],
+      revealedLights: [
+        { card: HEART_A, seat: 'E', isAuto: false },
+        { card: PIG, seat: 'N', isAuto: false },
+      ],
+      redDoubled: true,
+      teamScores: { A: -180, B: -560 },
+      dealNumber: 3,
+      trickNumber: 4,
+      handCounts: { S: 9, E: 9, N: 10, W: 10 },
+      leaderSeat: 'S',
+      firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'LED', '♦': 'NOT_LED', '♣': 'NOT_LED' },
+      playedCards: [
+        { seat: 'E', card: C('♥', 13) }, { seat: 'N', card: C('♥', 10) },
+        { seat: 'W', card: C('♥', 2) }, { seat: 'S', card: C('♥', 9) },
+        { seat: 'E', card: C('♥', 14) }, { seat: 'N', card: PIG },
+        { seat: 'W', card: C('♥', 12) }, { seat: 'S', card: C('♥', 11) },
+        { seat: 'E', card: C('♥', 4) }, { seat: 'N', card: C('♠', 3) },
+        { seat: 'W', card: C('♠', 6) }, { seat: 'S', card: C('♥', 6) },
+        { seat: 'S', card: C('♣', 8) }, { seat: 'E', card: TRANSFORMER },
+      ],
+    }));
+    expect(decision.card).not.toBe(C('♣', 14));
+    expect(cardSuit(decision.card)).toBe('♣');
+    expect(decision.card).toBeLessThan(TRANSFORMER);
+    expect(decision.reason).not.toContain('己方正分可收下变压器放大');
+  });
+
   it('leads a lit transformer into a negative opponent pile instead of treating it as a self-drop', () => {
     /*
      * Replays 1_3_9 trick 10: South lit ♣10 and has already played one club,

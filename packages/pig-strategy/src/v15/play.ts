@@ -26,6 +26,7 @@ import {
 import {
   expectedTrickTeamValue,
   isHighestRemaining,
+  isPubliclyHighestRemaining,
   isSheepCaptureControl,
   isTeammate,
   knownPlayedSet,
@@ -37,6 +38,7 @@ import {
   suitLength,
   trickRawValue,
   trickTeamValue,
+  unseenSuitCards,
 } from './evaluate';
 import { evaluateLightingPosture, type LightingPosture } from './posture';
 import {
@@ -1306,6 +1308,23 @@ function buildCandidates(
       reasons: [forcedOwnSmallFollow.reason],
     }];
   }
+  /*
+   * P-68 hard lock: with the pig in hand, clear the live ♠2 throw-in while we
+   * still control the lead with a publicly boss spade. Shedding a side suit
+   * first would hand the opponents the ♠2 window; the two-trick lookahead and
+   * the heart-capture penalty only see the immediate trick and systematically
+   * underrate this move.
+   */
+  const forcedSpadeClear = pigSpadeThrowInClearCard(context, taskPlan);
+  if (forcedSpadeClear !== null) {
+    return [{
+      card: forcedSpadeClear,
+      score: Number.MAX_SAFE_INTEGER,
+      reasons: [
+        `P-68 投入未清：持猪时先用公开最大张${cardLabel(forcedSpadeClear)}清♠2，避免被低牌投入后被迫自收猪`,
+      ],
+    }];
+  }
   const evaluated = context.legalCards.map((card): Candidate => {
     const reasons: string[] = [];
     const baseScore = leading
@@ -1461,6 +1480,42 @@ function forcedRedundantPigPenShedCard(
   if (winner === context.seat || isTeammate(context.seat, winner)) return null;
   const shed = pens.find((held) => context.legalCards.includes(held));
   return shed ?? null;
+}
+
+/**
+ * P-68: with the pig in hand, a live ♠2 is the most dangerous throw-in card.
+ * If an opponent leads it, our lowest spade wins and we must lead again; the
+ * safe moment to clear it is while we still hold the lead and a publicly boss
+ * spade (e.g. ♠K). Returning that card lets the caller skip the two-trick
+ * lookahead, which only sees the immediate hearts dumped onto the boss spade
+ * and not the later pig self-capture the throw-in causes.
+ */
+function pigSpadeThrowInClearCard(
+  context: PlayDecisionContext,
+  taskPlan: ReturnType<typeof buildTaskPlan>,
+): CardCode | null {
+  if (context.currentTrick.length > 0) return null;
+  if (!context.hand.includes(PIG)) return null;
+  if (
+    taskPlan.tasks.some((task) =>
+      task.kind === 'OWN_FULL_RED' ||
+      task.kind === 'OWN_SLAM' ||
+      task.kind === 'HELP_PARTNER_FULL_RED' ||
+      task.kind === 'HELP_PARTNER_SLAM'
+    )
+  ) {
+    return null;
+  }
+  /* Do not steal the lead from an unclaimed partner lit-sheep route. */
+  if (context.litCards.includes(SHEEP) && taskPlan.sheepOwner === null) return null;
+  const ownSpades = context.hand.filter((card) => cardSuit(card) === '♠');
+  if (ownSpades.length === 0) return null;
+  const knownPlayed = knownPlayedSet(context.playedCards ?? [], context.capturedCards);
+  const unseenSpades = unseenSuitCards('♠', context.hand, knownPlayed);
+  if (unseenSpades.length !== 1) return null;
+  /* Only the true last-spade throw-in, not an early ♠2 with many spades out. */
+  if (cardRank(unseenSpades[0]) !== 2) return null;
+  return ownSpades.find((card) => isPubliclyHighestRemaining(card, knownPlayed)) ?? null;
 }
 
 /**
@@ -1720,6 +1775,9 @@ function applyLookahead(
     return [...candidates];
   }
   if (forcedBreakFullRedProbeCard(context, taskPlan) !== null) {
+    return [...candidates];
+  }
+  if (pigSpadeThrowInClearCard(context, taskPlan) !== null) {
     return [...candidates];
   }
 
