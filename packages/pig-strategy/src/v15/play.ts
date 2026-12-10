@@ -784,9 +784,18 @@ function scoreFollow(
   const raw = trickRawValue(candidateTrick, lit, redDoubled);
   const partnerWinning = existingWinner !== seat && isTeammate(seat, existingWinner);
   const opponentWinning = !isTeammate(seat, existingWinner);
+  /*
+   * `weWin` is a team-level projection; `candidateWins` asks whether the card
+   * being scored can actually win the trick. Off-suit discards can never win,
+   * so "overtake" penalties must use `candidateWins`, not the team projection.
+   * Otherwise a void seat discarding ♥Q into a diamond trick is punished for
+   * "overtaking" merely because the projection expects the partner to win.
+   */
   const weWin = isTeammate(seat, winner);
+  const candidateWins = winner === seat;
   const projectedOpponentWins = !isTeammate(seat, winner);
-  const takesPartnerLead = partnerWinning && weWin && winner !== existingWinner;
+  const takesPartnerLead =
+    partnerWinning && candidateWins && winner !== existingWinner;
   /*
    * P-20 不是“永远不反超同伴”的基本策略，只在少数确有理由的场合让墩：
    *   1. 自己收全红仍活着（OWN_FULL_RED 活跃）：红桃墩必须自己拿，P-20 不适用。
@@ -842,7 +851,7 @@ function scoreFollow(
     leadSuit === '♥' &&
     context.firstLedSuitStatus?.['♥'] === 'NOT_LED' &&
     opponentWinning &&
-    weWin &&
+    candidateWins &&
     cardSuit(card) === '♥';
   const pendingSeats = pendingSeatsAfterActingSeat(context);
   const pendingOpponents = pendingSeats.filter(
@@ -864,7 +873,7 @@ function scoreFollow(
     isEndgame(context) &&
     !finalPlayer &&
     opponentWinning &&
-    weWin &&
+    candidateWins &&
     winner !== existingWinner &&
     raw === 0 &&
     pendingOpponents.length > 0 &&
@@ -1025,7 +1034,7 @@ function scoreFollow(
     reasons.push('P-04/P-57 敌方亮猪未落：用♠K/♠A 把亮猪接到自家墩（−200×1），别让亮变的同伴吃×4');
   }
 
-  if (opponentWinning && weWin) {
+  if (opponentWinning && candidateWins) {
     if (raw < 0 && !firstHeartCover) {
       score += PLAY_SCORE.WIN_NEGATIVE_PENALTY;
       reasons.push('P-23 对手赢墩且本墩为负分，不抢');
@@ -1066,7 +1075,7 @@ function scoreFollow(
   if (
     holdsSheep &&
     opponentWinning &&
-    weWin &&
+    candidateWins &&
     card !== SHEEP &&
     !isScoringCard(card) &&
     immediate >= 0
@@ -1129,11 +1138,11 @@ function scoreFollow(
   }
 
   if (ownDanger) {
-    if (weWin && raw < 0) {
+    if (candidateWins && raw < 0) {
       score += PLAY_SCORE.WIN_NEGATIVE_PENALTY;
       reasons.push('P-46 己方濒危：不收负分墩');
     }
-    if (weWin && raw > 0) {
+    if (candidateWins && raw > 0) {
       score += PLAY_SCORE.OWN_DANGER_SHEEP;
       reasons.push('P-46 己方濒危：正分墩小幅加权');
     }

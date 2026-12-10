@@ -312,6 +312,13 @@ export const TASK_SCORE = {
   DUMP_NEGATIVE_TEAM: -60,
   DUMP_LOW_HEART_LEAD: 35,
   /**
+   * 自己已经把变压器收进捕获堆（未亮 ×2、亮变 ×4）时，缺门垫掉一张负分红桃
+   * 比留在手里更便宜：留下的红桃迟早会被下一轮红桃追着打进倍率堆，现在垫给
+   * 本墩收墩方只按面值记一次。仅限缺门（本墩不可能赢）且没有全红/满贯路线，
+   * 避免拆掉真正的红桃收集计划；也不在敌方活跃全红时把红桃喂给该敌方。
+   */
+  TRANSFORMER_OWN_SHED_HEART: 90,
+  /**
    * P-60 短红弃大：同伴用一门我方已缺的必得张领出，本墩是明确的“邀垫”。
    * 手里的大红桃（♥A/K）若留着，迟早要在红桃墩上被迫打出；那时往往还会把
    * 对手的红桃甚至变压器一起收进自家堆。现在垫给已经赢墩的同伴，负分只在
@@ -2822,6 +2829,38 @@ export function evaluateCardWithTaskPlan(
     score += bias.score * weight;
     if (bias.reason !== null) reasons.push(bias.reason);
   });
+
+  /*
+   * 自己已经收下变压器时，手里的负分红桃是“迟早会进倍率堆”的责任牌。
+   * 缺门时把它垫给本墩收墩方，哪怕收墩方是同伴，也只按面值记一次；
+   * 留到下一轮往往会被迫跟红桃，连同其他红桃一起进 ×2/×4 堆。1_2_2 第9墩
+   * 北家持 ♣3/♥Q/♠5/♠K/♣A，东家领♦7 且北家缺门：旧逻辑把“投影赢家是同伴”
+   * 当成北家自己要收红，反而惩罚♥Q，留下它后被迫让南家用♥A 盖过。
+   */
+  const ownsScoringTransformer = context.capturedCards[context.seat].includes(TRANSFORMER);
+  const transformerHeartShed =
+    ownsScoringTransformer &&
+    !facts.leading &&
+    !facts.followingSuit &&
+    cardSuit(card) === '♥' &&
+    facts.cardRaw < 0 &&
+    facts.winner !== null &&
+    facts.winner !== context.seat &&
+    !plan.tasks.some((task) =>
+      task.kind === 'OWN_FULL_RED' ||
+      task.kind === 'OWN_SLAM' ||
+      task.kind === 'HELP_PARTNER_FULL_RED' ||
+      task.kind === 'HELP_PARTNER_SLAM'
+    ) &&
+    !plan.tasks.some((task) =>
+      task.kind === 'BREAK_OPP_FULL_RED' && task.status === 'ACTIVE'
+    );
+  if (transformerHeartShed) {
+    score += TASK_SCORE.TRANSFORMER_OWN_SHED_HEART;
+    reasons.push(
+      `任务：己方已收变压器，缺门先卸${cardLabel(card)}，避免之后被迫收红进入倍率堆`,
+    );
+  }
 
   /*
    * One heart to an opponent is enough to destroy a partner's full red. The

@@ -154,6 +154,72 @@ describe('reviewed deal regressions', () => {
     expect(decision.reason).toContain('先领♣Q脱手');
   });
 
+  it('sheds the last ♥Q while holding the transformer and void in the led suit (deal 1_2_2 trick 9)', () => {
+    /*
+     * North has already captured the unlit transformer, together with the lit
+     * sheep and ♥K, so every further heart in North’s pile is doubled. At trick
+     * 9 East leads ♦7, North is void, and North’s hand is ♣3/♥Q/♠5/♠K/♣A.
+     * Keeping ♥Q only defers it: East next leads a heart, North must follow
+     * with ♥Q, and South has to overtake with ♥A to protect North. Shedding ♥Q
+     * on the diamond trick gives the heart to the trick winner at face value
+     * and keeps South’s ♥A. The old projection treated “partner is currently
+     * projected to win” as “North wins the trick” and penalised ♥Q for
+     * overtaking a negative trick, so North discarded ♣3 instead.
+     */
+    const playedCards = plays([
+      ['W', 45], ['S', 46], ['E', 41], ['N', 47],
+      ['N', 44], ['W', 49], ['S', 10], ['E', 39],
+      ['W', 8], ['S', 5], ['E', 7], ['N', 6],
+      ['W', 33], ['S', 38], ['E', 34], ['N', 28],
+      ['S', 2], ['E', 0], ['N', 4], ['W', 1],
+      ['N', 12], ['W', 27], ['S', 35], ['E', 9],
+      ['N', 48], ['W', 43], ['S', 37], ['E', 24],
+      ['N', 15], ['W', 16], ['S', 20], ['E', 21],
+      ['E', 31],
+    ]);
+    const hand = [
+      C('♣', 3), C('♥', 12), C('♠', 5), C('♠', 13), C('♣', 14),
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand,
+      legalCards: hand,
+      currentTrick: [{ seat: 'E', card: C('♦', 7) }],
+      capturedCards: {
+        S: [C('♦', 9), C('♦', 14), C('♦', 10), C('♦', 4)],
+        E: [C('♥', 4), C('♥', 5), C('♥', 9), C('♥', 10)],
+        N: [
+          C('♣', 8), C('♣', 9), C('♣', 4), C('♣', 10),
+          C('♠', 4), C('♠', 2), C('♠', 6), C('♠', 3),
+          C('♠', 14), C('♦', 3), C('♦', 11), C('♠', 11),
+          C('♣', 11), C('♣', 6), C('♦', 13), C('♥', 13),
+        ],
+        W: [
+          C('♣', 7), C('♣', 12), C('♠', 12), C('♣', 2),
+          C('♠', 10), C('♠', 7), C('♠', 9), C('♠', 8),
+        ],
+      },
+      litCards: [SHEEP],
+      revealedLights: [{ card: SHEEP, seat: 'S', isAuto: false }],
+      teamScores: { A: -280, B: -420 },
+      roundNumber: 2,
+      dealNumber: 2,
+      trickNumber: 9,
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'LED', '♣': 'LED' },
+      playedCards,
+      handCounts: { S: 5, E: 4, N: 5, W: 5 },
+      leaderSeat: 'E',
+      lightingStatus: [
+        { seat: 'S', submitted: true, count: 1 },
+        { seat: 'E', submitted: true, count: 0 },
+        { seat: 'N', submitted: true, count: 0 },
+        { seat: 'W', submitted: true, count: 0 },
+      ],
+    }));
+    expect(decision.card).toBe(C('♥', 12));
+    expect(decision.reason).toContain('己方已收变压器');
+  });
+
   it('does not overtake partner South’s winning ♣K during partner all-red (deal 1_3_1)', () => {
     /*
      * South has captured eight hearts and is collecting all red. At trick 9
