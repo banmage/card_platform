@@ -46,6 +46,7 @@ export { createV15CoreSession, V15_CORE_VERSION } from './session';
 export {
   collectSignalLogsV15,
   passesSignalFreedomGate,
+  V15_SIGNAL_SYSTEM,
   type SignalLogEntry,
 } from './signals';
 export type { HandStructure, LightGrade, LightingCandidate, LightingEvaluation } from './types';

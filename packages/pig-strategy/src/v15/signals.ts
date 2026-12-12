@@ -16,22 +16,15 @@ import {
   type TrickPlay,
 } from '@card-platform/pig-domain';
 import { isTeammate, knownTrickWinner, trickRawValue } from './evaluate';
+import type { PlaySignalSystem, SignalLogEntry } from '../playSignal';
+
+export type { SignalLogEntry } from '../playSignal';
 
 /**
  * Phase 1 signal log entry. Signals are public-behaviour annotations only:
  * `lambda_sig = 0`, they never change the legal set, scoring, multipliers or
  * the selected card.
  */
-export interface SignalLogEntry {
-  readonly signalId: string;
-  readonly sender: Seat;
-  readonly trickNumber: number;
-  readonly publicBasis: string;
-  readonly confidence: number;
-  readonly cardBias: Readonly<Partial<Record<CardCode, number>>>;
-  readonly status: 'ACTIVE' | 'REVOKED' | 'EXPIRED';
-  readonly expiresAtTrick?: number;
-}
 
 const SIGNAL_CONFIDENCE = {
   S01: 0.6,
@@ -394,3 +387,19 @@ export function collectSignalLogsV15(
 
   return logs;
 }
+
+/**
+ * Native V1.5 signal system.
+ *
+ * It emits the same public log entries as `collectSignalLogsV15` and does not
+ * influence card selection (`λ_sig = 0`). Exposing the two-half interface lets
+ * A/B mount different systems later without changing the play core.
+ */
+export const V15_SIGNAL_SYSTEM: PlaySignalSystem = Object.freeze({
+  id: 'v15-native-signals',
+  version: '1.0.0',
+  description: 'V1.5-lite 原生公开信号日志；仅记录，不改变选牌。',
+  hints: () => [],
+  annotate: (context: PlayDecisionContext, decision: PlayDecision) =>
+    collectSignalLogsV15(context, decision),
+});

@@ -6,6 +6,7 @@
     "paths": {
       "@card-platform/pig-domain": ["../../packages/pig-domain/src/index.ts"],
       "@card-platform/pig-strategy": ["../../packages/pig-strategy/src/index.ts"],
+      "@card-platform/pig-trainer": ["../../packages/pig-trainer/src/index.ts"],
       "@card-platform/strategy-runtime": ["../../packages/strategy-runtime/src/index.ts"]
     },
     "types": ["vite/client"]

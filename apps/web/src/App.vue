@@ -1,13 +1,9 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
-import { HEART_A, PIG, SHEEP, TRANSFORMER, cardSuit, type CardCode, type Seat } from '@card-platform/pig-domain';
+import { HEART_A, PIG, SHEEP, TRANSFORMER, cardSuit, type CardCode, type Seat, type StrategySession } from '@card-platform/pig-domain';
 import { MatchController, type ControlMode, type MatchGameState, type TrickPlay } from '@card-platform/pig-domain';
 import { getLegalCards } from '@card-platform/pig-domain';
-import {
-  createSessionFromResolvedStrategy,
-  createStrategySession,
-  resolveStrategyImplementation,
-} from '@card-platform/pig-strategy';
+import { resolveStrategyImplementation } from '@card-platform/pig-strategy';
 import type { ResolvedStrategy } from '@card-platform/strategy-runtime';
 import PlayingCard from './components/PlayingCard.vue';
 import Hand from './components/Hand.vue';
@@ -20,6 +16,29 @@ import MatchScoreBoard from './components/MatchScoreBoard.vue';
 import PreviousTrickPreview from './components/PreviousTrickPreview.vue';
 import DynamicAnalysisDialog from './components/DynamicAnalysisDialog.vue';
 import StrategyPanel from './components/StrategyPanel.vue';
+import StrategySystemsPanel from './components/StrategySystemsPanel.vue';
+import SeatInfoTip from './components/SeatInfoTip.vue';
+import TrainingPage from './TrainingPage.vue';
+import type { TrainingReplayRequest } from './training';
+import {
+  dismissMigrationWarnings,
+  exportLegacyStrategySystems,
+  listStrategySystems,
+  strategyMigrationState,
+  strategyMigrationWarnings,
+  strategySystemsRevision,
+} from './strategySystems';
+import {
+  listSignalSystems,
+  signalSystemsRevision,
+} from './signalSystems';
+import {
+  createTeamMountedSession,
+  previewTeamMount,
+  signalModeLabel,
+  signalMountOptions,
+  type TeamMountPreview,
+} from './mounting';
 import { buildRecommendationDetail } from './recommendation';
 import { buildDealRoundScore, type CompletedMatchExport } from './dealReview';
 import { loadDealCorrections } from './dealAnnotations';
@@ -27,9 +46,214 @@ import { nextMatchNumber } from './matchReview';
 import { parseTrialFile, type ImportedTrialFile } from './trialImport';
 
 const keyCards = [PIG, SHEEP, TRANSFORMER, HEART_A];
+type AppRoute = 'home' | 'training';
+
+function readRoute(): AppRoute {
+  return window.location.hash === '#/training' ? 'training' : 'home';
+}
+
+const route = ref<AppRoute>(readRoute());
+/** Home is split into the primary play view and secondary management views. */
+type HomeView = 'play' | 'manage';
+type ManageTab = 'systems' | 'parameters';
+const homeView = ref<HomeView>('play');
+const manageTab = ref<ManageTab>('systems');
+const teamEditorOpen = ref(false);
+/** True while the table is showing a replay launched from the training page. */
+const trainingReplayActive = ref(false);
+const trainingReplayLabel = ref('');
 const requestedSeed = new URLSearchParams(window.location.search).get('seed') ?? undefined;
+
+const migrationDetailsOpen = ref(false);
+
+function openManage(tab: ManageTab = 'systems'): void {
+  homeView.value = 'manage';
+  manageTab.value = tab;
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+}
+
+function closeManage(): void {
+  homeView.value = 'play';
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+}
+
+function downloadLegacyStrategySystems(): void {
+  const raw = exportLegacyStrategySystems();
+  if (!raw) return;
+  const blob = new Blob([raw], { type: 'application/json;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = 'strategy-systems-v1-backup.json';
+  anchor.click();
+  URL.revokeObjectURL(url);
+}
+
+function openTraining(): void {
+  // A hidden table must not keep auto-playing while the training page is open.
+  trialReplayPlaying.value = false;
+  route.value = 'training';
+  window.location.hash = '#/training';
+}
+
+function returnToTraining(): void {
+  trainingReplayActive.value = false;
+  trainingReplayLabel.value = '';
+  returnToStart();
+  route.value = 'training';
+  window.location.hash = '#/training';
+}
+
+function closeTraining(): void {
+  route.value = 'home';
+  if (window.location.hash === '#/training') window.location.hash = '#/';
+}
+
+function onHashChange(): void {
+  route.value = readRoute();
+  if (route.value !== 'training') trainingReplayActive.value = false;
+}
+
+/**
+ * Opens one completed training run as an in-place replay overlay. The training
+ * page stays mounted with all results and expansion state intact underneath.
+ * The replay uses the original hands, lighting, scores and play order; training
+ * never re-decides during playback.
+ */
+function replayTrainingDeal(request: TrainingReplayRequest): void {
+  trainingReplayActive.value = true;
+  trainingReplayLabel.value = request.label;
+  pendingTrialImport.value = {
+    scope: 'deal',
+    matchNumber: 1,
+    deals: [request.deal],
+  };
+  void (async () => {
+    await startTrial(0);
+    // Skip the deal animation and start paused at the first recorded play, so
+    // the user can inspect the hands before choosing to play the replay.
+    stopDealAnimation();
+    await seekTrialPlayback(0);
+  })();
+}
 const requestedImplementation = resolveStrategyImplementation(import.meta.env.VITE_STRATEGY_IMPL);
 const activeBinding = shallowRef<ResolvedStrategy | null>(null);
+/**
+ * Team-level strategy mounting. `inherit` keeps the previous single-strategy
+ * behaviour, while `builtin:<impl>` and `system:<id>@<version>` mount a fresh
+ * session per seat. NS and EW can pick the same system; sessions are never
+ * shared, so a mirror self-play stays fair.
+ */
+const snStrategyMount = ref('inherit');
+const ewStrategyMount = ref('inherit');
+const snSignalMount = ref('inherit');
+const ewSignalMount = ref('inherit');
+const strategyMountOptions = computed(() => {
+  void strategySystemsRevision.value;
+  const options = [
+    { value: 'inherit', label: '跟随策略设置（默认）' },
+    { value: 'builtin:v15-core', label: '内置 v15-core' },
+    { value: 'builtin:baseline', label: '内置 baseline' },
+  ];
+  for (const system of listStrategySystems()) {
+    for (const version of [...system.versions].reverse()) {
+      options.push({
+        value: `system:${system.id}@${version.version}`,
+        label: `${system.name} · v${version.version}${version.source.kind === 'TRAINED' ? '（训练）' : ''}`,
+      });
+    }
+  }
+  return options;
+});
+const signalMountOptionList = computed(() => {
+  void signalSystemsRevision.value;
+  return signalMountOptions(listSignalSystems());
+});
+const snMountPreview = computed(() =>
+  previewTeamMount(
+    snStrategyMount.value,
+    snSignalMount.value,
+    activeBinding.value,
+    requestedImplementation,
+  ),
+);
+const ewMountPreview = computed(() =>
+  previewTeamMount(
+    ewStrategyMount.value,
+    ewSignalMount.value,
+    activeBinding.value,
+    requestedImplementation,
+  ),
+);
+const mountBlocked = computed(
+  () => Boolean(snMountPreview.value.error || ewMountPreview.value.error),
+);
+const teamMountSummaries = computed(() => [
+  {
+    key: 'NS',
+    label: '南北队',
+    seats: 'S/N',
+    preview: snMountPreview.value,
+  },
+  {
+    key: 'EW',
+    label: '东西队',
+    seats: 'E/W',
+    preview: ewMountPreview.value,
+  },
+]);
+
+function strategyShortLabel(preview: TeamMountPreview): string {
+  const id = preview.strategy.strategySystemId;
+  if (id.startsWith('builtin:')) return id.replace('builtin:', '内置 ');
+  return id;
+}
+/** Frozen at match start; later edits never change what this match used. */
+const frozenTeamMounts = shallowRef<{ NS: TeamMountPreview; EW: TeamMountPreview } | null>(null);
+
+watch(strategyMountOptions, (options) => {
+  const values = new Set(options.map((option) => option.value));
+  if (!values.has(snStrategyMount.value)) snStrategyMount.value = 'inherit';
+  if (!values.has(ewStrategyMount.value)) ewStrategyMount.value = 'inherit';
+});
+
+watch(signalMountOptionList, (options) => {
+  const values = new Set(options.map((option) => option.value));
+  if (!values.has(snSignalMount.value)) snSignalMount.value = 'inherit';
+  if (!values.has(ewSignalMount.value)) ewSignalMount.value = 'inherit';
+});
+
+/** Four independent sessions: S/N share a pairing, E/W share another. */
+async function createMountedSeatStrategies(): Promise<Record<Seat, StrategySession>> {
+  const [s, n, e, w] = await Promise.all([
+    createTeamMountedSession(
+      snStrategyMount.value,
+      snSignalMount.value,
+      activeBinding.value,
+      requestedImplementation,
+    ),
+    createTeamMountedSession(
+      snStrategyMount.value,
+      snSignalMount.value,
+      activeBinding.value,
+      requestedImplementation,
+    ),
+    createTeamMountedSession(
+      ewStrategyMount.value,
+      ewSignalMount.value,
+      activeBinding.value,
+      requestedImplementation,
+    ),
+    createTeamMountedSession(
+      ewStrategyMount.value,
+      ewSignalMount.value,
+      activeBinding.value,
+      requestedImplementation,
+    ),
+  ]);
+  frozenTeamMounts.value = { NS: s.preview, EW: e.preview };
+  return { S: s.session, N: n.session, E: e.session, W: w.session };
+}
 const gameMode = ref<ControlMode>('HUMAN_SOUTH');
 const matchController = shallowRef<MatchController | null>(null);
 const gameState = shallowRef<MatchGameState | null>(null);
@@ -645,10 +869,12 @@ onBeforeUnmount(() => {
   stopDealAnimation();
   stopSingleCardAutoPlay();
   document.removeEventListener('click', handleDocumentClick);
+  window.removeEventListener('hashchange', onHashChange);
 });
 
 onMounted(() => {
   document.addEventListener('click', handleDocumentClick);
+  window.addEventListener('hashchange', onHashChange);
 });
 
 function handleDocumentClick(event: MouseEvent): void {
@@ -723,18 +949,17 @@ async function startMatch(): Promise<void> {
   }
   gameError.value = '';
   gameBusy.value = true;
+  trainingReplayActive.value = false;
   fastFinishRunning.value = false;
   cancelTrialReplay();
   stopDealAnimation();
   stopSingleCardAutoPlay();
   let controller: MatchController | null = null;
   try {
-    const strategy = activeBinding.value
-      ? await createSessionFromResolvedStrategy(activeBinding.value)
-      : await createStrategySession(null, requestedImplementation);
+    const strategies = await createMountedSeatStrategies();
     controller = await MatchController.create({
       mode: gameMode.value,
-      strategy,
+      strategies,
       autoCompleteFastFinish: false,
       ...(requestedSeed ? { seed: requestedSeed } : {}),
     });
@@ -751,6 +976,7 @@ async function startMatch(): Promise<void> {
   } catch (error) {
     matchController.value = null;
     gameState.value = null;
+    frozenTeamMounts.value = null;
     activeMatchNumber.value = null;
     gameError.value = error instanceof Error ? error.message : String(error);
   } finally {
@@ -765,8 +991,11 @@ function returnToStart(): void {
   cancelTrialReplay();
   stopDealAnimation();
   stopSingleCardAutoPlay();
+  homeView.value = 'play';
+  trainingReplayActive.value = false;
   matchController.value = null;
   gameState.value = null;
+  frozenTeamMounts.value = null;
   matchKey.value = null;
   activeMatchNumber.value = null;
   selectedLighting.value = [];
@@ -807,6 +1036,7 @@ async function onImportFileChange(event: Event): Promise<void> {
   input.value = '';
   if (!file) return;
   importError.value = '';
+  trainingReplayActive.value = false;
   pendingTrialImport.value = null;
   try {
     const parsed = parseTrialFile(await file.text());
@@ -832,7 +1062,7 @@ async function startTrial(startIndex: number): Promise<void> {
   const imported = pendingTrialImport.value;
   if (!imported || startIndex < 0 || startIndex >= imported.deals.length) return;
   const state = gameState.value;
-  if (state && state.phase !== 'MATCH_END') {
+  if (state && state.phase !== 'MATCH_END' && !trainingReplayActive.value) {
     const confirmed = window.confirm(
       '当前牌桌尚未结束，导入试打会放弃当前进度。确定继续吗？',
     );
@@ -848,12 +1078,10 @@ async function startTrial(startIndex: number): Promise<void> {
   stopSingleCardAutoPlay();
   let controller: MatchController | null = null;
   try {
-    const strategy = activeBinding.value
-      ? await createSessionFromResolvedStrategy(activeBinding.value)
-      : await createStrategySession(null, requestedImplementation);
+    const strategies = await createMountedSeatStrategies();
     controller = await MatchController.create({
       mode: gameMode.value,
-      strategy,
+      strategies,
       autoCompleteFastFinish: false,
       ...(requestedSeed ? { seed: requestedSeed } : {}),
       trial: { deals: imported.deals, startIndex },
@@ -1217,7 +1445,33 @@ watch(singleLegalCardKey, () => {
 </script>
 
 <template>
-  <main class="page-shell" :class="{ 'has-four-ai': fourAiActive }">
+  <KeepAlive>
+    <TrainingPage
+      v-if="route === 'training'"
+      :inert="trainingReplayActive || undefined"
+      :aria-hidden="trainingReplayActive ? 'true' : undefined"
+      @back="closeTraining"
+      @replay="replayTrainingDeal"
+    />
+  </KeepAlive>
+  <main
+    v-if="route === 'home' || trainingReplayActive"
+    class="page-shell"
+    :class="{
+      'has-four-ai': fourAiActive,
+      'is-home': !gameState,
+      'is-training-replay': trainingReplayActive,
+    }"
+  >
+    <div v-if="trainingReplayActive" class="training-replay-bar" role="region" aria-label="训练回放">
+      <div>
+        <strong>训练回放</strong>
+        <span>{{ trainingReplayLabel }}</span>
+      </div>
+      <button class="ghost-button" type="button" @click="returnToTraining">
+        返回训练结果
+      </button>
+    </div>
     <header class="page-header" :class="{ 'has-game': gameState }">
       <div class="brand">
         <p class="eyebrow">GONGZHU · SINGLE PLAYER</p>
@@ -1248,8 +1502,36 @@ watch(singleLegalCardKey, () => {
         <span class="header-phase">{{ phaseLabel }}</span>
         <span class="header-message">{{ gameState.message }}</span>
       </div>
-      <span v-else class="build-status">MVP 可玩</span>
+      <div v-else class="home-nav" aria-label="主页导航">
+        <template v-if="homeView === 'play'">
+          <span class="build-status">MVP 可玩</span>
+          <button
+            class="header-tool-button"
+            type="button"
+            @click="openManage('systems')"
+          >
+            策略与信号
+          </button>
+        </template>
+        <button
+          v-else
+          class="header-tool-button"
+          type="button"
+          @click="closeManage"
+        >
+          ← 返回开局
+        </button>
+      </div>
       <div v-if="gameState" class="header-actions">
+        <button
+          v-if="trainingReplayActive"
+          class="header-tool-button"
+          type="button"
+          title="返回本次训练结果，训练状态已保留"
+          @click="returnToTraining"
+        >
+          返回训练结果
+        </button>
         <label
           class="pilot-switch"
           :class="{
@@ -1330,50 +1612,326 @@ watch(singleLegalCardKey, () => {
       </div>
     </header>
 
-    <section v-if="!gameState" class="welcome-panel" aria-labelledby="welcome-title">
-      <div class="welcome-copy">
-        <p class="section-label">固定五局 · 本地对战</p>
-        <h2 id="welcome-title">开始一场拱猪</h2>
-        <p class="welcome-lede">
-          南家真人与三家 AI 对战，或运行四家 AI 自动对局。规则引擎统一处理亮牌、合法出牌、计分和盘终。
-        </p>
-        <p class="welcome-hint">
-          点击「新建对局」后自动洗牌发牌，南家手牌会直接摊在牌桌上；出牌时先点击自己的手牌使其弹起，再右键打出，或直接双击出牌；变灰的牌当前不合法。
-        </p>
-        <p v-if="completedMatches.length > 0" class="welcome-history">
-          本次会话已完成 {{ completedMatches.length }} 盘。新建对局将开始第 {{ nextMatch }} 盘；
-          <button class="inline-review-link" type="button" @click="detailsVisible = true">
-            按盘查看复盘
-          </button>
-          。
+    <div
+      v-if="strategyMigrationState !== 'idle'"
+      class="migration-banner"
+      :class="strategyMigrationState === 'failed' ? 'is-warning' : 'is-info'"
+      role="status"
+    >
+      <div>
+        <strong>
+          {{
+            strategyMigrationState === 'failed'
+              ? '旧版策略迁移失败，已回退到内置系统'
+              : '已把旧版策略迁移到 v2，旧数据仍保留'
+          }}
+        </strong>
+        <p v-if="strategyMigrationWarnings.length > 0">
+          共 {{ strategyMigrationWarnings.length }} 条迁移告警
+          <template v-if="strategyMigrationWarnings.length > 0">
+            ：{{ strategyMigrationWarnings[0]?.message }}
+            <template v-if="strategyMigrationWarnings.length > 1">…</template>
+          </template>
         </p>
       </div>
-      <div class="match-start">
-        <label>
-          对局模式
-          <select v-model="gameMode">
-            <option value="HUMAN_SOUTH">南家真人 · 其余 AI</option>
-            <option value="FOUR_AI">四家 AI 自动对局</option>
-          </select>
-        </label>
-        <button class="primary-button" type="button" :disabled="gameBusy" @click="startMatch">
-          {{
-            gameBusy
-              ? '准备中…'
-              : completedMatches.length > 0
-                ? `开新盘（第 ${nextMatch} 盘）`
-                : '新建对局'
-          }}
+      <div class="migration-actions">
+        <button
+          v-if="strategyMigrationWarnings.length > 0"
+          class="inline-link"
+          type="button"
+          :aria-expanded="migrationDetailsOpen"
+          @click="migrationDetailsOpen = !migrationDetailsOpen"
+        >
+          {{ migrationDetailsOpen ? '收起详情' : '查看详情' }}
         </button>
         <button
-          class="header-tool-button welcome-import-button"
+          v-if="exportLegacyStrategySystems()"
+          class="ghost-button small"
           type="button"
-          :disabled="gameBusy"
-          title="选择导出的牌局 JSON，进行亮牌与出牌试打"
-          @click="chooseImportFile"
+          @click="downloadLegacyStrategySystems"
         >
-          导入牌局试打
+          导出旧数据
         </button>
+        <button class="inline-link" type="button" @click="dismissMigrationWarnings">
+          关闭
+        </button>
+      </div>
+      <ul v-if="migrationDetailsOpen" class="migration-details">
+        <li v-for="(warning, index) in strategyMigrationWarnings" :key="`${warning.code}-${index}`">
+          <code>{{ warning.code }}</code>
+          {{ warning.systemId }}
+          <template v-if="warning.version !== undefined">v{{ warning.version }}</template>
+          · {{ warning.message }}
+        </li>
+      </ul>
+    </div>
+
+    <template v-if="!gameState && homeView === 'play'">
+      <section class="welcome-panel" aria-labelledby="welcome-title">
+        <div class="welcome-copy">
+          <p class="section-label">固定五局 · 本地对战</p>
+          <h2 id="welcome-title">开始一场拱猪</h2>
+          <p class="welcome-lede">
+            南家真人与三家 AI 对战，或运行四家 AI 自动对局。规则引擎统一处理亮牌、合法出牌、计分和盘终。
+          </p>
+          <p class="welcome-hint">
+            点击「新建对局」后自动洗牌发牌，南家手牌会直接摊在牌桌上；出牌时先点击自己的手牌使其弹起，再右键打出，或直接双击出牌；变灰的牌当前不合法。
+          </p>
+          <p v-if="completedMatches.length > 0" class="welcome-history">
+            本次会话已完成 {{ completedMatches.length }} 盘。新建对局将开始第 {{ nextMatch }} 盘；
+            <button class="inline-review-link" type="button" @click="detailsVisible = true">
+              按盘查看复盘
+            </button>
+            。
+          </p>
+        </div>
+        <div class="match-start">
+          <div class="start-primary">
+            <p class="start-kicker">对局设置</p>
+            <label>
+              对局模式
+              <select v-model="gameMode">
+                <option value="HUMAN_SOUTH">南家真人 · 其余 AI</option>
+                <option value="FOUR_AI">四家 AI 自动对局</option>
+              </select>
+            </label>
+            <button
+              class="primary-button"
+              type="button"
+              :disabled="gameBusy || mountBlocked"
+              :title="mountBlocked ? '请先修复队伍配置中的信号挂载告警' : undefined"
+              @click="startMatch"
+            >
+              {{
+                gameBusy
+                  ? '准备中…'
+                  : completedMatches.length > 0
+                    ? `开新盘（第 ${nextMatch} 盘）`
+                    : '新建对局'
+              }}
+            </button>
+            <div class="start-links">
+              <button
+                class="header-tool-button welcome-import-button"
+                type="button"
+                :disabled="gameBusy"
+                title="选择导出的牌局 JSON，进行亮牌与出牌试打"
+                @click="chooseImportFile"
+              >
+                导入牌局试打
+              </button>
+            </div>
+          </div>
+
+          <div class="team-config">
+            <div class="team-config-head">
+              <div>
+                <strong>队伍挂载</strong>
+                <span>南北 / 东西各自独立，开局后冻结</span>
+              </div>
+              <button
+                class="inline-link"
+                type="button"
+                :aria-expanded="teamEditorOpen"
+                @click="teamEditorOpen = !teamEditorOpen"
+              >
+                {{ teamEditorOpen ? '收起配置' : '调整配置' }}
+              </button>
+            </div>
+
+            <div v-if="!teamEditorOpen" class="team-summary-table-wrap">
+              <table class="team-summary-table" aria-label="队伍挂载摘要">
+                <thead>
+                  <tr>
+                    <th>队伍</th>
+                    <th>策略</th>
+                    <th>信号</th>
+                    <th>信号模式</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="team in teamMountSummaries" :key="team.key">
+                    <td>
+                      <strong>{{ team.label }}</strong>
+                      <small>{{ team.seats }}</small>
+                    </td>
+                    <td>
+                      {{ strategyShortLabel(team.preview) }} · v{{ team.preview.strategy.strategyVersion }}
+                    </td>
+                    <td>
+                      {{ team.preview.signal.systemName }} · v{{ team.preview.signal.version.version }}
+                    </td>
+                    <td>
+                      <span
+                        class="signal-mode"
+                        :class="{ 'is-hint': team.preview.snapshot?.hintMode === 'PUBLIC_HINTS' }"
+                      >
+                        {{ signalModeLabel(team.preview) }}
+                      </span>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div v-else class="team-editor">
+              <fieldset class="team-mount-card">
+                <legend>南北队（S/N）</legend>
+                <label>
+                  南北队策略（S/N）
+                  <select v-model="snStrategyMount">
+                    <option v-for="option in strategyMountOptions" :key="option.value" :value="option.value">
+                      {{ option.label }}
+                    </option>
+                  </select>
+                </label>
+                <label>
+                  南北队信号（S/N）
+                  <select v-model="snSignalMount">
+                    <option v-for="option in signalMountOptionList" :key="option.value" :value="option.value">
+                      {{ option.label }}
+                    </option>
+                  </select>
+                </label>
+              </fieldset>
+              <fieldset class="team-mount-card">
+                <legend>东西队（E/W）</legend>
+                <label>
+                  东西队策略（E/W）
+                  <select v-model="ewStrategyMount">
+                    <option v-for="option in strategyMountOptions" :key="option.value" :value="option.value">
+                      {{ option.label }}
+                    </option>
+                  </select>
+                </label>
+                <label>
+                  东西队信号（E/W）
+                  <select v-model="ewSignalMount">
+                    <option v-for="option in signalMountOptionList" :key="option.value" :value="option.value">
+                      {{ option.label }}
+                    </option>
+                  </select>
+                </label>
+              </fieldset>
+            </div>
+
+            <div v-if="snMountPreview.error || ewMountPreview.error" class="mount-alert" role="alert">
+              <p v-if="snMountPreview.error" class="mount-error">南北队：{{ snMountPreview.error }}</p>
+              <p v-if="ewMountPreview.error" class="mount-error">东西队：{{ ewMountPreview.error }}</p>
+            </div>
+            <div v-if="snMountPreview.warnings.length > 0 || ewMountPreview.warnings.length > 0" class="mount-alert is-warning" role="status">
+              <p v-if="snMountPreview.warnings.length > 0">
+                南北队告警：{{ snMountPreview.warnings.map((warning) => warning.message).join('；') }}
+              </p>
+              <p v-if="ewMountPreview.warnings.length > 0">
+                东西队告警：{{ ewMountPreview.warnings.map((warning) => warning.message).join('；') }}
+              </p>
+            </div>
+
+            <details class="mount-snapshot">
+              <summary>查看本次挂载快照</summary>
+              <div
+                v-for="team in teamMountSummaries"
+                :key="team.key"
+                class="snapshot-row"
+              >
+                <strong>{{ team.label }}</strong>
+                <template v-if="team.preview.snapshot">
+                  <span>
+                    策略 {{ team.preview.snapshot.strategySystemId }} v{{ team.preview.snapshot.strategyVersion }}
+                    · {{ team.preview.snapshot.strategyConfigHash.slice(0, 12) }}
+                  </span>
+                  <span>
+                    信号 {{ team.preview.snapshot.signalSystemId }} v{{ team.preview.snapshot.signalVersion }}
+                    · {{ team.preview.snapshot.signalConfigHash.slice(0, 12) }}
+                  </span>
+                  <span>
+                    {{ team.preview.snapshot.hintMode === 'NONE' ? '只记录' : '影响选牌' }} ·
+                    有效信任 {{ Object.keys(team.preview.snapshot.effectiveTrust).length }} 项 ·
+                    快照 {{ team.preview.snapshot.configurationHash.slice(0, 12) }}
+                  </span>
+                </template>
+                <span v-else class="mount-error">{{ team.preview.error || '无法生成挂载快照' }}</span>
+              </div>
+            </details>
+          </div>
+        </div>
+      </section>
+
+      <section class="home-categories" aria-label="功能分类">
+        <article class="home-category">
+          <button class="home-category-button" type="button" @click="openManage('systems')">
+            管理策略与信号
+          </button>
+          <p>策略决定怎么打，信号决定怎么读或表达；任何编辑都会生成新版本。</p>
+        </article>
+        <article class="home-category">
+          <button class="home-category-button" type="button" @click="openManage('parameters')">
+            配置参数化策略
+          </button>
+          <p>维护参数包、Profile revision 与下局绑定，用于实验与快速调参。</p>
+        </article>
+        <article class="home-category">
+          <button class="home-category-button" type="button" @click="openTraining">
+            策略训练
+          </button>
+          <p>A/B 交换南北重打同一副牌，记录冻结的策略与信号快照。</p>
+        </article>
+      </section>
+    </template>
+
+    <section v-if="!gameState && homeView === 'manage'" class="manage-page" aria-labelledby="manage-title">
+      <div class="manage-header">
+        <div>
+          <p class="section-label">SYSTEM MANAGEMENT</p>
+          <h2 id="manage-title">系统管理</h2>
+          <p>按功能分组：版本化策略与信号用于正式挂载，参数化策略用于实验绑定。</p>
+        </div>
+        <div class="manage-tabs" role="tablist" aria-label="系统管理分类">
+          <button
+            id="manage-tab-systems"
+            class="manage-tab"
+            :class="{ active: manageTab === 'systems' }"
+            type="button"
+            role="tab"
+            :aria-selected="manageTab === 'systems'"
+            aria-controls="manage-panel-systems"
+            @click="manageTab = 'systems'"
+          >
+            版本化系统
+          </button>
+          <button
+            id="manage-tab-parameters"
+            class="manage-tab"
+            :class="{ active: manageTab === 'parameters' }"
+            type="button"
+            role="tab"
+            :aria-selected="manageTab === 'parameters'"
+            aria-controls="manage-panel-parameters"
+            @click="manageTab = 'parameters'"
+          >
+            参数化策略
+          </button>
+        </div>
+      </div>
+      <div
+        v-show="manageTab === 'systems'"
+        id="manage-panel-systems"
+        role="tabpanel"
+        aria-labelledby="manage-tab-systems"
+      >
+        <StrategySystemsPanel />
+      </div>
+      <div
+        v-show="manageTab === 'parameters'"
+        id="manage-panel-parameters"
+        role="tabpanel"
+        aria-labelledby="manage-tab-parameters"
+      >
+        <p class="manage-note">
+          实验功能：这里维护参数包与 Profile revision。主页“跟随策略设置”会使用当前绑定的 Profile。
+        </p>
+        <StrategyPanel @update:binding="activeBinding = $event" />
       </div>
     </section>
 
@@ -1395,7 +1953,13 @@ watch(singleLegalCardKey, () => {
         <div class="table-seat seat-north">
           <div class="seat-plate">
             <strong>北</strong>
-            <span>A 队 · AI</span>
+            <SeatInfoTip
+              v-if="frozenTeamMounts"
+              seat="N"
+              :preview="frozenTeamMounts.NS"
+              :is-human="false"
+              :card-count="dealtCountFor('N')"
+            />
             <button
               v-if="fourAiActive"
               class="seat-reveal-toggle"
@@ -1406,7 +1970,6 @@ watch(singleLegalCardKey, () => {
             >
               {{ fourAiSeatOpen.N ? '闭牌' : '开牌' }}
             </button>
-            <span class="seat-count">{{ dealtCountFor('N') }} 张</span>
           </div>
           <div class="seat-hand-row">
             <SeatLitCards
@@ -1430,7 +1993,13 @@ watch(singleLegalCardKey, () => {
         <div class="table-seat seat-west">
           <div class="seat-plate">
             <strong>西</strong>
-            <span>B 队 · AI</span>
+            <SeatInfoTip
+              v-if="frozenTeamMounts"
+              seat="W"
+              :preview="frozenTeamMounts.EW"
+              :is-human="false"
+              :card-count="dealtCountFor('W')"
+            />
             <button
               v-if="fourAiActive"
               class="seat-reveal-toggle"
@@ -1441,7 +2010,6 @@ watch(singleLegalCardKey, () => {
             >
               {{ fourAiSeatOpen.W ? '闭牌' : '开牌' }}
             </button>
-            <span class="seat-count">{{ dealtCountFor('W') }} 张</span>
           </div>
           <SeatLitCards
             :cards="gameState.litCards"
@@ -1538,7 +2106,13 @@ watch(singleLegalCardKey, () => {
         <div class="table-seat seat-east">
           <div class="seat-plate">
             <strong>东</strong>
-            <span>B 队 · AI</span>
+            <SeatInfoTip
+              v-if="frozenTeamMounts"
+              seat="E"
+              :preview="frozenTeamMounts.EW"
+              :is-human="false"
+              :card-count="dealtCountFor('E')"
+            />
             <button
               v-if="fourAiActive"
               class="seat-reveal-toggle"
@@ -1549,7 +2123,6 @@ watch(singleLegalCardKey, () => {
             >
               {{ fourAiSeatOpen.E ? '闭牌' : '开牌' }}
             </button>
-            <span class="seat-count">{{ dealtCountFor('E') }} 张</span>
           </div>
           <SeatLitCards
             :cards="gameState.litCards"
@@ -1609,7 +2182,13 @@ watch(singleLegalCardKey, () => {
             <div class="south-meta-center">
               <span class="seat-plate south-plate">
                 <strong>南</strong>
-                <span>{{ gameState.mode === 'FOUR_AI' ? 'A 队 · AI' : 'A 队 · 你' }}</span>
+                <SeatInfoTip
+                  v-if="frozenTeamMounts"
+                  seat="S"
+                  :preview="frozenTeamMounts.NS"
+                  :is-human="gameState.mode === 'HUMAN_SOUTH'"
+                  :card-count="dealtCountFor('S')"
+                />
                 <button
                   v-if="fourAiActive"
                   class="seat-reveal-toggle"
@@ -1621,7 +2200,6 @@ watch(singleLegalCardKey, () => {
                   {{ fourAiSeatOpen.S ? '闭牌' : '开牌' }}
                 </button>
               </span>
-              <span class="seat-count">{{ dealtCountFor('S') }} 张</span>
               <button
                 v-if="humanLightingPending && humanLightableCards.length > 0"
                 class="lighting-submit"
@@ -1822,8 +2400,6 @@ watch(singleLegalCardKey, () => {
         <p v-if="gameError" class="table-error" role="alert">{{ gameError }}</p>
       </div>
     </section>
-
-    <StrategyPanel v-if="!gameState" @update:binding="activeBinding = $event" />
 
     <footer v-if="!gameState" class="page-footer">
       <span>单机规则基线 · 固定五局</span>

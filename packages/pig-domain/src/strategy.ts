@@ -77,6 +77,9 @@ export interface StrategySession {
   readonly strategyId: string;
   readonly strategyVersion: string;
   readonly configurationHash: string;
+  /** Mounted play-signal system, if the session exposes one. */
+  readonly signalSystemId?: string;
+  readonly signalSystemVersion?: string;
   chooseLighting(hand: readonly CardCode[], context?: LightingContext): LightingDecision;
   choosePlay(context: PlayDecisionContext): PlayDecision;
 }

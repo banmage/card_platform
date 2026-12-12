@@ -18,7 +18,9 @@
     "build:web": "npm run build --workspace @card-platform/web",
     "test:e2e:web": "npm run test:e2e --workspace @card-platform/web",
     "test:e2e:web:update": "npm run test:e2e:update --workspace @card-platform/web",
-    "strategy": "tsx apps/cli/src/main.ts"
+    "strategy": "tsx apps/cli/src/main.ts",
+    "train:deal-mirror": "tsx scripts/deal-mirror.ts",
+    "train:endgame": "tsx scripts/analyze-endgame.ts"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",

@@ -214,7 +214,7 @@ export function choosePlay(
   if (signals.length > 32) throw new RangeError('At most 32 strategy hints may be supplied per decision');
   assertUniqueCards(signals.map(({ signalId }) => signalId), 'Strategy hint IDs');
   for (const signal of signals) {
-    if (!/^[a-z][a-z0-9._-]{0,63}$/.test(signal.signalId)) {
+    if (!/^[A-Za-z][A-Za-z0-9._-]{0,63}$/.test(signal.signalId)) {
       throw new Error(`Invalid strategy hint id: ${signal.signalId}`);
     }
     if (!Number.isFinite(signal.confidence) || signal.confidence < 0 || signal.confidence > 1) {

@@ -51,7 +51,8 @@ import {
   analyzeDynamicPlay,
   dynamicBiasForCandidate,
 } from './dynamic';
-import { collectSignalLogsV15, type SignalLogEntry } from './signals';
+import { V15_SIGNAL_SYSTEM, type SignalLogEntry } from './signals';
+import type { PlaySignalSystem } from '../playSignal';
 import { buildTaskPlan, formatTaskPlan } from './tasks';
 
 export interface PlayTrace {
@@ -1982,7 +1983,10 @@ function applyLookahead(
  * legal set; this function only orders those cards and records signal logs.
  * Signal entries are trace-only and never feed back into selection.
  */
-export function choosePlayV15WithTrace(context: PlayDecisionContext): PlayTrace {
+export function choosePlayV15WithTrace(
+  context: PlayDecisionContext,
+  signalSystem: PlaySignalSystem = V15_SIGNAL_SYSTEM,
+): PlayTrace {
   assertContext(context);
   if (context.legalCards.length === 1) {
     const [card] = context.legalCards;
@@ -2031,10 +2035,10 @@ export function choosePlayV15WithTrace(context: PlayDecisionContext): PlayTrace 
     `参数版本：${PLAY_PARAMETER_VERSION}`,
   ].join('；');
 
-  const signals = collectSignalLogsV15(context, { card: selected.card, reason: baseReason });
+  const signals = signalSystem.annotate(context, { card: selected.card, reason: baseReason });
   const reason = signals.length === 0
     ? baseReason
-    : `${baseReason}；信号日志（仅记录，λ_sig=0）：${signals.map(({ signalId }) => signalId).join('、')}`;
+    : `${baseReason}；信号日志（${signalSystem.id}，仅记录，λ_sig=0）：${signals.map(({ signalId }) => signalId).join('、')}`;
 
   const decision: PlayDecision = { card: selected.card, reason };
   assertDecisionIsLegal(decision, context.legalCards);
@@ -2045,7 +2049,10 @@ export function choosePlayV15WithTrace(context: PlayDecisionContext): PlayTrace 
  * Contract-preserving entry point. Signal logs are attached to the decision
  * reason while `PlayDecision` stays `{ card, reason }`.
  */
-export function choosePlayV15(context: PlayDecisionContext): PlayDecision {
-  return choosePlayV15WithTrace(context).decision;
+export function choosePlayV15(
+  context: PlayDecisionContext,
+  signalSystem: PlaySignalSystem = V15_SIGNAL_SYSTEM,
+): PlayDecision {
+  return choosePlayV15WithTrace(context, signalSystem).decision;
 }
 

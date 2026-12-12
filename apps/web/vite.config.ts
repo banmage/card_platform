@@ -12,6 +12,9 @@ export default defineConfig({
       '@card-platform/pig-strategy': fileURLToPath(
         new URL('../../packages/pig-strategy/src/index.ts', import.meta.url),
       ),
+      '@card-platform/pig-trainer': fileURLToPath(
+        new URL('../../packages/pig-trainer/src/index.ts', import.meta.url),
+      ),
       '@card-platform/strategy-runtime': fileURLToPath(
         new URL('../../packages/strategy-runtime/src/index.ts', import.meta.url),
       ),

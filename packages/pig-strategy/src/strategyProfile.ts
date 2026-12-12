@@ -70,7 +70,7 @@ function readSignalBias(value: unknown): Partial<Record<string, number>> {
   if (!isRecord(value)) throw new TypeError('signalBias must be an object');
   const result: Partial<Record<string, number>> = {};
   for (const [signalId, rawWeight] of Object.entries(value)) {
-    if (!/^[a-z][a-z0-9._-]{0,63}$/.test(signalId)) {
+    if (!/^[A-Za-z][A-Za-z0-9._-]{0,63}$/.test(signalId)) {
       throw new TypeError(`Invalid signal id: ${signalId}`);
     }
     const weight = boundedBias(rawWeight, `signalBias.${signalId}`);

@@ -1,4 +1,5 @@
 import type { CardCode, LightingContext } from '@card-platform/pig-domain';
+import { canonicalJson, sha256Checksum, type JsonValue } from '@card-platform/strategy-runtime';
 import {
   assertDecisionIsLegal,
   chooseLighting,
@@ -11,6 +12,15 @@ import {
   createStrategyExtensionSnapshot,
   type StrategyExtensionProfile,
 } from './strategyProfile';
+import {
+  NO_SIGNAL_SYSTEM,
+  withSignalHints,
+  type PlaySignalSystem,
+} from './playSignal';
+import type { MountSnapshot } from './mountSnapshot';
+import type { MountedSignalRuntime } from './signalRuntime';
+import type { SignalHintMode } from './signalSystem';
+import { V15_SIGNAL_SYSTEM } from './v15/signals';
 import { createV15CoreSession } from './v15/session';
 
 export type StrategyImplementation = 'baseline' | 'v15-core';
@@ -66,6 +76,12 @@ export interface StrategySession {
   readonly strategyId: string;
   readonly strategyVersion: string;
   readonly configurationHash: string;
+  /** Mounted play-signal system, if the session exposes one. */
+  readonly signalSystemId?: string;
+  readonly signalSystemVersion?: string;
+  readonly signalHintMode?: SignalHintMode;
+  readonly signalConfigHash?: string;
+  readonly mountSnapshot?: MountSnapshot;
   readonly extension: StrategyExtensionProfile | null;
   chooseLighting(hand: readonly CardCode[], context?: LightingContext): LightingDecision;
   choosePlay(context: PlayDecisionContext): PlayDecision;
@@ -74,39 +90,97 @@ export interface StrategySession {
 async function hashConfiguration(
   configuration: StrategyExtensionProfile | null,
   implementation: StrategyImplementation,
+  signalSystem: PlaySignalSystem,
+  mountedSignal?: MountedSignalRuntime,
 ): Promise<string> {
-  if (!globalThis.crypto?.subtle) {
-    throw new Error('Web Crypto API is required to fingerprint strategy configuration');
-  }
-  const serialized = JSON.stringify({
+  const payload = {
     implementation,
     extension: configuration ?? { strategyId: 'baseline', version: '1' },
-  });
-  const encoded = new TextEncoder().encode(serialized);
-  const buffer = new ArrayBuffer(encoded.byteLength);
-  new Uint8Array(buffer).set(encoded);
-  const digest = await globalThis.crypto.subtle.digest('SHA-256', buffer);
-  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+    signalSystem: { id: signalSystem.id, version: signalSystem.version },
+    ...(mountedSignal
+      ? {
+          signalHintMode: mountedSignal.hintMode,
+          signalConfigHash: mountedSignal.configHash,
+          effectiveTrust: mountedSignal.effectiveTrust,
+        }
+      : {}),
+  };
+  return sha256Checksum(canonicalJson(payload as unknown as JsonValue)).replace(
+    /^sha256:/,
+    '',
+  );
+}
+
+export interface CreateStrategySessionOptions {
+  /**
+   * Optional play-signal system mounted on this session. A and B can pass the
+   * same object or two independent implementations.
+   */
+  readonly signalSystem?: PlaySignalSystem;
+  /**
+   * Preferred mount path: a compiled signal runtime with effective trust,
+   * hint mode and compatibility warnings. Takes precedence over
+   * `signalSystem`.
+   */
+  readonly mountedSignal?: MountedSignalRuntime;
+  readonly mountSnapshot?: MountSnapshot;
 }
 
 export async function createStrategySession(
   extension: StrategyExtensionProfile | null = null,
   implementation: StrategyImplementation = readStrategyImplementationEnv(),
+  options: CreateStrategySessionOptions = {},
 ): Promise<StrategySession> {
   const snapshot = createStrategyExtensionSnapshot(extension);
-  const configurationHash = await hashConfiguration(snapshot, implementation);
+  const mountedSignal = options.mountedSignal;
+  const signalSystem = mountedSignal?.runtime ??
+    options.signalSystem ??
+    (implementation === 'v15-core' ? V15_SIGNAL_SYSTEM : NO_SIGNAL_SYSTEM);
+  const configurationHash = await hashConfiguration(
+    snapshot,
+    implementation,
+    signalSystem,
+    mountedSignal,
+  );
   if (implementation === 'v15-core') {
-    return createV15CoreSession(snapshot, configurationHash);
+    const session = await createV15CoreSession(snapshot, configurationHash, signalSystem);
+    return Object.freeze({
+      ...session,
+      ...(mountedSignal
+        ? {
+            signalHintMode: mountedSignal.hintMode,
+            signalConfigHash: mountedSignal.configHash,
+          }
+        : {}),
+      ...(options.mountSnapshot ? { mountSnapshot: options.mountSnapshot } : {}),
+    });
   }
   const choosePlayForSession = (context: PlayDecisionContext): PlayDecision => {
-    const decision = choosePlay(context, snapshot);
+    const enriched = withSignalHints(context, signalSystem.hints(context));
+    const decision = choosePlay(enriched, snapshot);
     assertDecisionIsLegal(decision, context.legalCards);
-    return decision;
+    const logs = signalSystem.annotate(enriched, decision);
+    if (logs.length === 0) return decision;
+    return {
+      card: decision.card,
+      reason: `${decision.reason}；信号系统 ${signalSystem.id}（仅记录）：${logs
+        .map(({ signalId }) => signalId)
+        .join('、')}`,
+    };
   };
   return Object.freeze({
     strategyId: snapshot ? `baseline+${snapshot.id}` : 'baseline',
     strategyVersion: snapshot ? `1+${snapshot.version}` : '1',
     configurationHash,
+    signalSystemId: signalSystem.id,
+    signalSystemVersion: signalSystem.version,
+    ...(mountedSignal
+      ? {
+          signalHintMode: mountedSignal.hintMode,
+          signalConfigHash: mountedSignal.configHash,
+        }
+      : {}),
+    ...(options.mountSnapshot ? { mountSnapshot: options.mountSnapshot } : {}),
     extension: snapshot,
     chooseLighting: (hand: readonly CardCode[], context?: LightingContext) =>
       chooseLighting(hand, snapshot, context),

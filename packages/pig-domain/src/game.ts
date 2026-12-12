@@ -206,6 +206,9 @@ export interface TrialDealSetup {
   readonly litCards: readonly RevealedLight[];
   /** Original pre-deal round score imported with this deal. */
   readonly scoresBefore: TeamValues;
+  /** Optional injected public context for training; defaults to zero. */
+  readonly totalPigHeads?: TeamValues;
+  readonly wins?: TeamValues;
   /** Original play order, used by the table's「回放」action. */
   readonly playedCards?: readonly TrickPlay[];
 }
@@ -214,6 +217,12 @@ export interface TrialMatchOptions {
   readonly deals: readonly TrialDealSetup[];
   /** Zero-based index of the first deal to play. Defaults to 0. */
   readonly startIndex?: number;
+  /**
+   * Where lighting decisions come from. `IMPORTED` keeps the reviewed cards
+   * (default, existing behaviour); `SYSTEM` asks the seat strategy; `NONE`
+   * submits no lights. Training runners use `SYSTEM`/`NONE`.
+   */
+  readonly lightingMode?: 'IMPORTED' | 'SYSTEM' | 'NONE';
 }
 
 const EMPTY_TEAM_VALUES = (): TeamValues => ({ A: 0, B: 0 });
@@ -258,10 +267,9 @@ function resolveHumanSeats(options: NewMatchOptions): ReadonlySet<Seat> {
 function resolveStrategies(
   options: NewMatchOptions,
 ): Readonly<Record<Seat, StrategySession>> {
-  if (options.mode !== 'MULTI_SEAT') {
-    const shared = options.strategy ?? createFallbackStrategySession();
-    return { S: shared, E: shared, N: shared, W: shared };
-  }
+  // Per-seat overrides are honoured in every AI mode. A shared `strategy`
+  // remains the default for callers that pass one; otherwise every seat gets
+  // its own fallback session so no mutable runtime state crosses seats.
   return Object.fromEntries(
     SEATS.map((seat) => [
       seat,
@@ -465,7 +473,11 @@ export class MatchController {
   private readonly autoCompleteFastFinish: boolean;
   private fastFinishInProgress = false;
   private lightingState: LightingState;
-  private trial: { readonly deals: readonly TrialDealSetup[]; index: number } | null;
+  private trial: {
+    readonly deals: readonly TrialDealSetup[];
+    index: number;
+    readonly lightingMode: 'IMPORTED' | 'SYSTEM' | 'NONE';
+  } | null;
 
   private constructor(
     state: InternalGameState,
@@ -473,7 +485,11 @@ export class MatchController {
     humanSeats: ReadonlySet<Seat>,
     lightingState: LightingState,
     autoCompleteFastFinish: boolean,
-    trial: { readonly deals: readonly TrialDealSetup[]; index: number } | null = null,
+    trial: {
+      readonly deals: readonly TrialDealSetup[];
+      index: number;
+      readonly lightingMode: 'IMPORTED' | 'SYSTEM' | 'NONE';
+    } | null = null,
   ) {
     this.currentState = state;
     this.strategies = strategies;
@@ -514,9 +530,13 @@ export class MatchController {
         humanSeats,
         lightingState,
         options.autoCompleteFastFinish ?? true,
-        { deals, index: startIndex },
+        {
+          deals,
+          index: startIndex,
+          lightingMode: options.trial.lightingMode ?? 'IMPORTED',
+        },
       );
-      controller.submitTrialAiLighting();
+      controller.submitTrialStartLighting();
       controller.maybeRevealLighting();
       return controller;
     }
@@ -739,7 +759,7 @@ export class MatchController {
           deal.roundNumber !== setup.roundNumber || deal.dealNumber !== setup.dealNumber,
       ),
     };
-    this.submitTrialAiLighting();
+    this.submitTrialStartLighting();
     this.maybeRevealLighting();
     return this.state;
   }
@@ -1048,7 +1068,7 @@ export class MatchController {
       });
       this.lightingState = lightingState;
       this.currentState = nextState;
-      this.submitTrialAiLighting();
+      this.submitTrialStartLighting();
       this.maybeRevealLighting();
       return this.state;
     }
@@ -1147,8 +1167,8 @@ export class MatchController {
       turnSeat: args.setup.leaderSeat,
       trickNumber: 1,
       teamScores: { ...args.setup.scoresBefore },
-      totalPigHeads: EMPTY_TEAM_VALUES(),
-      wins: EMPTY_TEAM_VALUES(),
+      totalPigHeads: { ...(args.setup.totalPigHeads ?? EMPTY_TEAM_VALUES()) },
+      wins: { ...(args.setup.wins ?? EMPTY_TEAM_VALUES()) },
       lastRound: null,
       rounds: [],
       deals: [],
@@ -1275,6 +1295,28 @@ export class MatchController {
         lightingStatus: getPublicLightingStatus(this.lightingState),
       };
     }
+  }
+
+  /** Trial lighting entry point selected by `TrialMatchOptions.lightingMode`. */
+  private submitTrialStartLighting(): void {
+    const mode = this.trial?.lightingMode ?? 'IMPORTED';
+    if (mode === 'SYSTEM') {
+      this.submitAiLighting();
+      return;
+    }
+    if (mode === 'NONE') {
+      const seats = SEATS.filter((seat) => !this.humanSeats.has(seat));
+      for (const seat of seats) {
+        if (this.lightingState.submissions[seat]) continue;
+        this.lightingState = submitLighting(this.lightingState, seat, []);
+        this.currentState = {
+          ...this.currentState,
+          lightingStatus: getPublicLightingStatus(this.lightingState),
+        };
+      }
+      return;
+    }
+    this.submitTrialAiLighting();
   }
 
   /** Replay applies every imported lighting choice, including the human seat's. */
@@ -1488,5 +1530,204 @@ export class MatchController {
       return `整盘结束：${winningTeam} 以 ${result.wins[result.winner]} 胜获胜`;
     }
     return `整盘结束：${winningTeam} 获胜（依据 ${result.basis}）`;
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/*                           Single-deal training runner                       */
+/* -------------------------------------------------------------------------- */
+
+export interface DealSetup {
+  /** Stable identifier for this deal; never interpreted by the rules. */
+  readonly dealId: string;
+  /** Four 13-card hands. Must contain all 52 cards exactly once. */
+  readonly hands: Readonly<Record<Seat, readonly CardCode[]>>;
+  readonly leaderSeat: Seat;
+  readonly leaderSource?: 'SPADE_3' | 'PREVIOUS_PIG_CAPTURE' | 'INJECTED';
+  /** Pre-deal team scores. Must be strictly inside (-1000, 1000). */
+  readonly scoresBefore: TeamValues;
+  /** Public context injected into lighting/play observations. */
+  readonly totalPigHeads?: TeamValues;
+  readonly wins?: TeamValues;
+  readonly roundNumber: number;
+  readonly dealNumber: number;
+  /** Hard-rule deal cap used by the settlement check. Defaults to 20. */
+  readonly dealLimit?: number;
+  /** Fixed lights used when `lightingMode` is `FIXED`. */
+  readonly presetLights?: readonly RevealedLight[];
+}
+
+export interface DealRunnerOptions {
+  readonly setup: DealSetup;
+  readonly strategies: Readonly<Record<Seat, StrategySession>>;
+  /** `SYSTEM` asks each seat, `FIXED` uses preset lights, `NONE` submits none. */
+  readonly lightingMode?: 'SYSTEM' | 'FIXED' | 'NONE';
+  /** Defaults to false so every play is an actual strategy decision. */
+  readonly fastFinish?: boolean;
+  /** Metadata seed; hands are explicit so this does not affect the shuffle. */
+  readonly seed?: string;
+}
+
+export interface DealSettlementFlags {
+  /** This deal triggered the ±1000 threshold settlement. */
+  readonly threshold: boolean;
+  /** Either rule team ended the deal at or below -1000. */
+  readonly bankrupt: boolean;
+  /** Either rule team ended the deal at or above +1000. */
+  readonly immortal: boolean;
+  readonly slam: boolean;
+  readonly slamAllLit: boolean;
+}
+
+export interface DealResult {
+  readonly dealId: string;
+  readonly hands: Readonly<Record<Seat, readonly CardCode[]>>;
+  readonly litCards: readonly RevealedLight[];
+  readonly playedCards: readonly TrickPlay[];
+  readonly capturedCards: Readonly<Record<Seat, readonly CardCode[]>>;
+  readonly score: DealScore;
+  readonly roundSettlement: RoundSettlement | null;
+  readonly flags: DealSettlementFlags;
+  readonly teamScoresBefore: TeamValues;
+  readonly teamScoresAfter: TeamValues;
+  readonly decisions: number;
+}
+
+function assertDealScores(scores: TeamValues, label: string): void {
+  for (const team of ['A', 'B'] as const) {
+    const value = scores[team];
+    if (!Number.isFinite(value) || value <= -1000 || value >= 1000) {
+      throw new RangeError(`${label}.${team} must be strictly inside (-1000, 1000); received ${value}`);
+    }
+  }
+}
+
+function assertNonNegativeCounts(values: TeamValues, label: string): void {
+  for (const team of ['A', 'B'] as const) {
+    const value = values[team];
+    if (!Number.isFinite(value) || value < 0) {
+      throw new RangeError(`${label}.${team} must be a non-negative finite number; received ${value}`);
+    }
+  }
+}
+
+function normaliseDealHands(
+  hands: Readonly<Record<Seat, readonly CardCode[]>>,
+): Record<Seat, CardCode[]> {
+  const copy = {
+    S: [...hands.S],
+    E: [...hands.E],
+    N: [...hands.N],
+    W: [...hands.W],
+  } as Record<Seat, CardCode[]>;
+  for (const seat of SEATS) {
+    if (copy[seat].length !== 13) {
+      throw new RangeError(`Deal hand for seat ${seat} must contain 13 cards`);
+    }
+  }
+  assertDeckComplete(SEATS.flatMap((seat) => copy[seat]));
+  return copy;
+}
+
+/**
+ * Authoritative single-deal runner used by training and replay harnesses.
+ *
+ * It deliberately reuses `MatchController` in a one-deal trial fixture instead
+ * of reimplementing trick resolution, scoring, slam or settlement. Trial mode
+ * keeps the injected `scoresBefore` and returns the deal's `roundSettlement`
+ * without carrying totals into a fabricated next deal.
+ */
+export class DealRunner {
+  static async run(options: DealRunnerOptions): Promise<DealResult> {
+    const { setup } = options;
+    const hands = normaliseDealHands(setup.hands);
+    const dealLimit = setup.dealLimit ?? 20;
+    if (!Number.isInteger(dealLimit) || dealLimit < 1 || dealLimit > 20) {
+      throw new RangeError('DealRunner dealLimit must be an integer between 1 and 20');
+    }
+    if (!Number.isInteger(setup.dealNumber) || setup.dealNumber < 1 || setup.dealNumber > dealLimit) {
+      throw new RangeError(`DealRunner dealNumber must be between 1 and ${dealLimit}`);
+    }
+    if (!Number.isInteger(setup.roundNumber) || setup.roundNumber < 1) {
+      throw new RangeError('DealRunner roundNumber must be a positive integer');
+    }
+    assertDealScores(setup.scoresBefore, 'scoresBefore');
+    if (setup.totalPigHeads) assertNonNegativeCounts(setup.totalPigHeads, 'totalPigHeads');
+    if (setup.wins) assertNonNegativeCounts(setup.wins, 'wins');
+
+    const spade3 = encodeCard('♠', 3);
+    const leaderSource = setup.leaderSource ??
+      (setup.dealNumber === 1 ? 'SPADE_3' : 'INJECTED');
+    if (leaderSource === 'SPADE_3' && !hands[setup.leaderSeat].includes(spade3)) {
+      throw new Error('SPADE_3 leader source requires the leader seat to hold ♠3');
+    }
+    if (setup.dealNumber === 1 && !hands[setup.leaderSeat].includes(spade3)) {
+      throw new Error('The first deal must be led by the ♠3 owner');
+    }
+
+    const lightingMode = options.lightingMode ?? 'NONE';
+    const presetLights = lightingMode === 'FIXED' ? [...(setup.presetLights ?? [])] : [];
+    if (lightingMode === 'FIXED') {
+      const bySeat = new Map<Seat, CardCode[]>();
+      for (const light of presetLights) {
+        const list = bySeat.get(light.seat) ?? [];
+        list.push(light.card);
+        bySeat.set(light.seat, list);
+      }
+      for (const seat of SEATS) {
+        assertLightingDecisionIsLegal(hands[seat], bySeat.get(seat) ?? []);
+      }
+    }
+
+    const controller = await MatchController.create({
+      mode: 'FOUR_AI',
+      seed: options.seed ?? '0'.repeat(64),
+      dealLimit,
+      fastFinish: options.fastFinish ?? false,
+      strategies: options.strategies,
+      trial: {
+        deals: [{
+          roundNumber: setup.roundNumber,
+          dealNumber: setup.dealNumber,
+          hands,
+          leaderSeat: setup.leaderSeat,
+          litCards: presetLights,
+          scoresBefore: { ...setup.scoresBefore },
+          totalPigHeads: { ...(setup.totalPigHeads ?? EMPTY_TEAM_VALUES()) },
+          wins: { ...(setup.wins ?? EMPTY_TEAM_VALUES()) },
+        }],
+        lightingMode: lightingMode === 'SYSTEM'
+          ? 'SYSTEM'
+          : lightingMode === 'FIXED' ? 'IMPORTED' : 'NONE',
+      },
+    });
+
+    const final = await controller.automateMatch();
+    if (final.phase !== 'DEAL_END' || final.deals.length === 0) {
+      throw new Error('DealRunner did not finish at DEAL_END');
+    }
+    const record = final.deals[final.deals.length - 1] as DealRecord;
+    const roundSettlement = record.roundSettlement;
+    return {
+      dealId: setup.dealId,
+      hands,
+      litCards: record.litCards,
+      playedCards: record.playedCards,
+      capturedCards: record.capturedCards,
+      score: record.score,
+      roundSettlement,
+      flags: {
+        threshold: roundSettlement?.reason === 'THRESHOLD',
+        bankrupt: roundSettlement?.status.A === 'BANKRUPT' ||
+          roundSettlement?.status.B === 'BANKRUPT',
+        immortal: roundSettlement?.status.A === 'IMMORTAL' ||
+          roundSettlement?.status.B === 'IMMORTAL',
+        slam: record.score.isSlam,
+        slamAllLit: record.score.slamAllLit,
+      },
+      teamScoresBefore: { ...setup.scoresBefore },
+      teamScoresAfter: { ...final.teamScores },
+      decisions: record.playedCards.length,
+    };
   }
 }

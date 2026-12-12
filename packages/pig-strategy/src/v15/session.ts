@@ -8,8 +8,10 @@ import type {
 import { chooseLighting, choosePlay } from '../baselineStrategy';
 import type { StrategyExtensionProfile } from '../strategyProfile';
 import type { StrategySession } from '../strategySession';
+import { withSignalHints, type PlaySignalSystem } from '../playSignal';
 import { chooseLightingV15 } from './lighting';
 import { choosePlayV15, hasV15PlayFields } from './play';
+import { V15_SIGNAL_SYSTEM } from './signals';
 
 export const V15_CORE_VERSION = '1.0.0';
 
@@ -28,9 +30,11 @@ function fallbackLighting(
 function fallbackPlay(
   context: PlayDecisionContext,
   extension: StrategyExtensionProfile | null,
+  signalSystem: PlaySignalSystem,
   reason: string,
 ): PlayDecision {
-  const decision = choosePlay(context, extension);
+  const enriched = withSignalHints(context, signalSystem.hints(context));
+  const decision = choosePlay(enriched, extension);
   return {
     card: decision.card,
     reason: `${decision.reason}；v15-core 回退 baseline：${reason}`,
@@ -47,11 +51,14 @@ function fallbackPlay(
 export function createV15CoreSession(
   extension: StrategyExtensionProfile | null,
   configurationHash: string,
+  signalSystem: PlaySignalSystem = V15_SIGNAL_SYSTEM,
 ): StrategySession {
   return Object.freeze({
     strategyId: extension ? `v15-core+${extension.id}` : 'v15-core',
     strategyVersion: extension ? `${V15_CORE_VERSION}+${extension.version}` : V15_CORE_VERSION,
     configurationHash,
+    signalSystemId: signalSystem.id,
+    signalSystemVersion: signalSystem.version,
     extension,
     chooseLighting(hand: readonly CardCode[], context?: LightingContext): LightingDecision {
       if (!context) return fallbackLighting(hand, extension, '缺少公开亮牌上下文');
@@ -64,13 +71,13 @@ export function createV15CoreSession(
     },
     choosePlay(context: PlayDecisionContext): PlayDecision {
       if (!hasV15PlayFields(context)) {
-        return fallbackPlay(context, extension, '缺少完整公开出牌上下文');
+        return fallbackPlay(context, extension, signalSystem, '缺少完整公开出牌上下文');
       }
       try {
-        return choosePlayV15(context);
+        return choosePlayV15(context, signalSystem);
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
-        return fallbackPlay(context, extension, detail);
+        return fallbackPlay(context, extension, signalSystem, detail);
       }
     },
   });

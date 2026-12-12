@@ -35,12 +35,12 @@ function profileIdFor(packageId: string): string {
  * unbound matches; callers can still pass an explicit implementation for
  * experiments that understand the reduced parameter scope.
  */
-export async function createSessionFromResolvedStrategy(
+/** Adapts a resolved strategy package/profile into the session profile shape. */
+export function profileFromResolvedStrategy(
   resolved: ResolvedStrategy,
-  implementation: StrategyImplementation = 'baseline',
-): Promise<StrategySession> {
+): StrategyExtensionProfile {
   const parameters = resolved.parameters;
-  const extension: StrategyExtensionProfile = {
+  return {
     schemaVersion: 1,
     id: profileIdFor(resolved.binding.packageId),
     name: resolved.binding.packageId,
@@ -59,5 +59,11 @@ export async function createSessionFromResolvedStrategy(
     },
     signalBias: {},
   };
-  return createStrategySession(extension, implementation);
+}
+
+export async function createSessionFromResolvedStrategy(
+  resolved: ResolvedStrategy,
+  implementation: StrategyImplementation = 'baseline',
+): Promise<StrategySession> {
+  return createStrategySession(profileFromResolvedStrategy(resolved), implementation);
 }

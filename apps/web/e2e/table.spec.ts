@@ -7,9 +7,248 @@ import { fileURLToPath } from 'node:url';
 const FIXED_SEED = '0'.repeat(63) + '1';
 const TRIAL_FIXTURE = fileURLToPath(new URL('./fixtures/trial-match.json', import.meta.url));
 
+async function openSystemManager(
+  page: import('@playwright/test').Page,
+  tab: 'systems' | 'parameters' = 'systems',
+): Promise<void> {
+  await page.getByRole('button', { name: '策略与信号', exact: true }).click();
+  if (tab === 'parameters') {
+    await page.getByRole('tab', { name: '参数化策略' }).click();
+  }
+}
+
+async function openTeamEditor(page: import('@playwright/test').Page): Promise<void> {
+  const toggle = page.getByRole('button', { name: /调整配置|收起配置/ });
+  if ((await toggle.getAttribute('aria-expanded')) === 'false') {
+    await toggle.click();
+  }
+}
+
 test.describe('phase-1 table vertical slice', () => {
+  test('runs one complete single-deal training with both mirrored runs', async ({ page }) => {
+    await page.goto('/');
+    await page.getByRole('button', { name: '策略训练' }).click();
+    await expect(page.getByRole('heading', { name: '单副牌训练' })).toBeVisible();
+
+    await page.getByLabel('训练副数（强度）').fill('1');
+    await page.getByRole('button', { name: '开始单副训练' }).click();
+
+    await expect(page.locator('.result-table tbody tr').first()).toBeVisible({ timeout: 30_000 });
+    await expect(page.locator('.result-meta')).toContainText('1 副');
+    await expect(page.locator('.pair-detail-row')).toBeVisible();
+    await expect(page.locator('.run-detail-table tbody tr')).toHaveCount(2);
+    await expect(page.locator('.run-detail-table tbody tr').nth(0)).toContainText('A 系统南北 / B 系统东西');
+    await expect(page.locator('.run-detail-table tbody tr').nth(1)).toContainText('B 系统南北 / A 系统东西');
+    await expect(page.locator('.detail-hands .hands-compass .hand-card')).toHaveCount(4);
+
+    await page.locator('.run-detail-table').getByRole('button', { name: '回放①' }).click();
+    await expect(page.locator('.card-table')).toBeVisible();
+    await expect(page.getByRole('group', { name: '导入牌副回放控制' })).toBeVisible();
+    await expect(page.locator('.trial-playback-position')).toHaveText('0 / 52');
+    await expect(page.locator('.training-replay-bar')).toBeVisible();
+
+    await page.getByRole('button', { name: '播放回放' }).click();
+    await expect(page.locator('.trial-playback-position')).toHaveText('52 / 52', { timeout: 20_000 });
+    await expect(page.locator('.deal-summary')).toBeVisible();
+
+    await page.getByRole('button', { name: '返回训练结果' }).click();
+    await expect(page.locator('.run-detail-table tbody tr')).toHaveCount(2);
+    await expect(page.locator('.training-replay-bar')).toHaveCount(0);
+  });
+
+  test('runs single-deal training and opens a recorded replay', async ({ page }) => {
+    await page.goto('/');
+    await page.getByRole('button', { name: '策略训练' }).click();
+    await expect(page.getByRole('heading', { name: '单副牌训练' })).toBeVisible();
+
+    await page.getByLabel('训练副数（强度）').fill('2');
+    await page.getByRole('button', { name: /开始训练 2 副/ }).click();
+    await expect(page.locator('.result-table tbody tr')).toHaveCount(2, { timeout: 30_000 });
+    await expect(page.locator('.summary-card').filter({ hasText: 'ΔDeal 均值' })).toBeVisible();
+
+    await page.locator('.result-table tbody tr').first().getByRole('button', { name: '回放①' }).click();
+    await expect(page.locator('.card-table')).toBeVisible();
+    await expect(page.getByRole('group', { name: '导入牌副回放控制' })).toBeVisible();
+  });
+
+  test('saves a trained strategy system and mounts it to both teams', async ({ page }) => {
+    await page.goto('/');
+    await page.getByRole('button', { name: '策略训练' }).click();
+    await expect(page.getByRole('heading', { name: '单副牌训练' })).toBeVisible();
+
+    await page.getByLabel('训练副数（强度）').fill('1');
+    await page.getByRole('button', { name: '开始单副训练' }).click();
+    await expect(page.locator('.result-table tbody tr').first()).toBeVisible({ timeout: 30_000 });
+
+    await page.getByRole('button', { name: '保存为策略系统' }).click();
+    await page.getByLabel('系统名称').fill('E2E 训练系统');
+    await page.getByLabel('系统 ID（留空自动生成）').fill('trained.e2e');
+    await page.getByRole('button', { name: '保存策略系统' }).click();
+    await expect(page.getByText(/已保存「E2E 训练系统」v1/)).toBeVisible();
+    await page.getByRole('button', { name: '关闭' }).click();
+
+    await page.getByRole('button', { name: '← 返回主页' }).click();
+    await openSystemManager(page);
+    await expect(page.getByRole('heading', { name: '策略与信号' })).toBeVisible();
+    await page.getByRole('button', { name: '← 返回开局' }).click();
+    await openTeamEditor(page);
+    const snMount = page.getByLabel('南北队策略（S/N）');
+    const ewMount = page.getByLabel('东西队策略（E/W）');
+    await snMount.selectOption('system:trained.e2e@1');
+    await ewMount.selectOption('system:trained.e2e@1');
+    await expect(snMount).toHaveValue('system:trained.e2e@1');
+    await expect(ewMount).toHaveValue('system:trained.e2e@1');
+
+    await page.getByLabel('对局模式').selectOption('FOUR_AI');
+    await page.getByRole('button', { name: '新建对局', exact: true }).click();
+    await expect(page.locator('.card-table')).toBeVisible();
+  });
+
+  test('edits and deletes an O system policy into new versions', async ({ page }) => {
+    await page.goto('/');
+    await openSystemManager(page);
+    await expect(page.getByRole('heading', { name: '策略与信号' })).toBeVisible();
+    const panel = page.locator('.strategy-systems');
+    await expect(panel.getByRole('heading', { name: 'O 系统（原始）' })).toBeVisible();
+    await expect(panel.locator('.policy-row')).toHaveCount(7);
+
+    const pigPolicy = panel.locator('.policy-row').filter({ hasText: '亮猪条件' });
+    await pigPolicy.getByRole('button', { name: '编辑' }).click();
+    await panel.getByLabel('名称').fill('亮猪增强');
+    await panel.getByLabel('自然语言说明').fill('当手牌持有猪且牌型安全时，主动亮猪施压。');
+    await panel.getByRole('button', { name: '保存并生成新版本' }).click();
+    await expect(panel.getByText(/已保存策略 light.pig/)).toBeVisible();
+    await expect(panel.locator('#panel-strategy .version-picker select')).toHaveValue('2');
+    await expect(
+      panel.locator('.policy-row').filter({ hasText: '亮猪增强' }),
+    ).toContainText('主动亮猪施压');
+
+    page.once('dialog', (dialog) => dialog.accept());
+    await panel
+      .locator('.policy-row')
+      .filter({ hasText: '亮猪增强' })
+      .getByRole('button', { name: '删除' })
+      .click();
+    await expect(panel.getByText(/已删除策略 light.pig/)).toBeVisible();
+    await expect(panel.locator('#panel-strategy .version-picker select')).toHaveValue('3');
+    await expect(panel.getByText('亮猪增强')).toHaveCount(0);
+  });
+
+  test('edits the signal system and mounts a pinned signal version per team', async ({ page }) => {
+    await page.goto('/');
+    await openSystemManager(page);
+    const panel = page.locator('.strategy-systems');
+    await panel.getByRole('tab', { name: '信号系统' }).click();
+
+    await expect(panel.getByRole('heading', { name: 'O 信号（原始）' })).toBeVisible();
+    await expect(panel.locator('.signal-card')).toHaveCount(4);
+    await expect(panel.locator('#panel-signal').getByText('S-01', { exact: true })).toBeVisible();
+
+    page.once('dialog', (dialog) => dialog.accept());
+    await panel.getByRole('button', { name: '切换为影响选牌' }).click();
+    await expect(panel.getByText(/已切换为影响选牌/)).toBeVisible();
+    await expect(panel.locator('#panel-signal .version-picker select')).toHaveValue('2');
+    await expect(panel.locator('#panel-signal .version-facts')).toContainText('影响选牌');
+
+    await panel.getByRole('tab', { name: '策略系统' }).click();
+    await expect(panel.getByText('信号信任（只引用，不编辑信号定义）')).toBeVisible();
+
+    await page.getByRole('button', { name: '← 返回开局' }).click();
+    await openTeamEditor(page);
+    await page.getByLabel('南北队信号（S/N）').selectOption('signal:s.o-original@2');
+    await page.getByLabel('东西队信号（E/W）').selectOption('signal:s.o-original@2');
+    await page.getByLabel('对局模式').selectOption('FOUR_AI');
+    await page.getByRole('button', { name: '新建对局', exact: true }).click();
+
+    await expect(page.locator('.frozen-mounts')).toHaveCount(0);
+    await page.locator('.seat-north .seat-plate').hover();
+    await expect(page.locator('.seat-north .seat-info-tip')).toContainText('s.o-original');
+    await expect(page.locator('.seat-north .seat-info-tip')).toContainText('v2');
+    await expect(page.locator('.seat-north .seat-info-tip')).toContainText('影响选牌');
+
+    // Publishing a new version affects the next match, never the frozen one.
+    await page.getByRole('button', { name: '拱猪游戏' }).click();
+    await expect(page.getByRole('heading', { name: '开始一场拱猪' })).toBeVisible();
+    await openSystemManager(page);
+    await panel.getByRole('tab', { name: '信号系统' }).click();
+    page.once('dialog', (dialog) => dialog.accept());
+    await panel.getByRole('button', { name: '切换为只记录' }).click();
+    await expect(panel.getByText(/已切换为只记录/)).toBeVisible();
+    await expect(panel.locator('#panel-signal .version-picker select')).toHaveValue('3');
+
+    await page.getByRole('button', { name: '← 返回开局' }).click();
+    await openTeamEditor(page);
+    await page.getByLabel('南北队信号（S/N）').selectOption('signal:s.o-original@3');
+    await page.getByLabel('东西队信号（E/W）').selectOption('signal:s.o-original@3');
+    await page.getByRole('button', { name: '新建对局', exact: true }).click();
+    await page.locator('.seat-north .seat-plate').hover();
+    await expect(page.locator('.seat-north .seat-info-tip')).toContainText('s.o-original');
+    await expect(page.locator('.seat-north .seat-info-tip')).toContainText('v3');
+    await expect(page.locator('.seat-north .seat-info-tip')).toContainText('只记录');
+  });
+
+  test('blocks a match when an explicitly mounted signal implementation is missing', async ({
+    page,
+  }) => {
+    const now = '2026-01-01T00:00:00.000Z';
+    const signal = {
+      id: 'S-99',
+      name: '缺失实现信号',
+      description: 'E2E 注入。',
+      implementationId: 'missing-implementation',
+      direction: 'BOTH',
+      publicBasis: 'E2E 测试。',
+      defaultConfidence: 0.5,
+      confidenceParams: {},
+      revokeCondition: 'E2E 测试。',
+      enabled: true,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const payload = {
+      schemaVersion: 1,
+      systems: [
+        {
+          schemaVersion: 1,
+          id: 's.e2e-missing',
+          name: 'E2E 缺失实现',
+          description: 'E2E 注入的系统。',
+          createdAt: now,
+          updatedAt: now,
+          versions: [
+            {
+              schemaVersion: 1,
+              version: 1,
+              label: '缺失实现',
+              description: '引用了不存在的实现。',
+              hintMode: 'NONE',
+              signals: [signal],
+              parameters: {},
+              source: { kind: 'MANUAL' },
+              createdAt: now,
+              configHash: 'sha256:e2e-missing',
+            },
+          ],
+        },
+      ],
+    };
+    await page.addInitScript((raw) => {
+      window.localStorage.setItem('card-platform.signal-systems.v1', raw);
+    }, JSON.stringify(payload));
+
+    await page.goto('/');
+    await openTeamEditor(page);
+    await page.getByLabel('南北队信号（S/N）').selectOption('signal:s.e2e-missing@1');
+
+    await expect(page.locator('.team-config .mount-alert .mount-error')).toContainText(
+      'missing-implementation',
+    );
+    await expect(page.getByRole('button', { name: '新建对局', exact: true })).toBeDisabled();
+  });
+
   test('loads bundled packages, creates a profile, binds and starts a match', async ({ page }) => {
     await page.goto(`/?seed=${FIXED_SEED}`);
+    await openSystemManager(page, 'parameters');
 
     await expect(page.getByRole('heading', { name: '参数化策略（本期）' })).toBeVisible();
     await expect(
@@ -34,6 +273,7 @@ test.describe('phase-1 table vertical slice', () => {
       animations: 'disabled',
     });
 
+    await page.getByRole('button', { name: '← 返回开局' }).click();
     await page.locator('.welcome-panel').getByRole('button', { name: '新建对局' }).click();
     await expect(page.locator('.card-table')).toBeVisible();
     await expect(page.getByText('第 1 / 5 局')).toBeVisible();
@@ -100,6 +340,7 @@ test.describe('phase-1 table vertical slice', () => {
 
   test('edits a profile into a new revision and deletes only that revision', async ({ page }) => {
     await page.goto(`/?seed=${FIXED_SEED}`);
+    await openSystemManager(page, 'parameters');
     await page.getByLabel('Profile ID').fill('e2e-edit');
     await page.getByRole('button', { name: '创建新 revision' }).click();
     await expect(page.getByText(/已创建 e2e-edit@1/)).toBeVisible();
@@ -121,7 +362,7 @@ test.describe('phase-1 table vertical slice', () => {
 
   test('four-AI mode defaults to open south and can toggle every seat hand', async ({ page }) => {
     await page.goto(`/?seed=${FIXED_SEED}`);
-    await page.locator('.match-start select').selectOption('FOUR_AI');
+    await page.getByLabel('对局模式').selectOption('FOUR_AI');
     await page.locator('.welcome-panel').getByRole('button', { name: '新建对局' }).click();
 
     const table = page.locator('.card-table.is-four-ai');
@@ -306,6 +547,7 @@ test.describe('phase-1 table vertical slice', () => {
   test('keeps the strategy panel usable on a narrow viewport', async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto('/');
+    await openSystemManager(page, 'parameters');
     await expect(page.getByRole('heading', { name: '参数化策略（本期）' })).toBeVisible();
     await expect(
       page.locator('.package-list').getByText('builtin.pig.mvp-bias', { exact: true }),
