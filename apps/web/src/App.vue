@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue';
-import { HEART_A, PIG, SHEEP, TRANSFORMER, cardSuit, type CardCode, type Seat, type StrategySession } from '@card-platform/pig-domain';
+import { HEART_A, PIG, SHEEP, TRANSFORMER, cardLabel, cardSuit, type CardCode, type Seat, type StrategySession } from '@card-platform/pig-domain';
 import { MatchController, type ControlMode, type MatchGameState, type TrickPlay } from '@card-platform/pig-domain';
 import { getLegalCards } from '@card-platform/pig-domain';
 import { resolveStrategyImplementation } from '@card-platform/pig-strategy';
@@ -535,6 +535,44 @@ const recommendedLighting = computed(() => {
   if (!state || dealing.value || !humanLightingPending.value) return null;
   return matchController.value?.recommendHumanLighting() ?? null;
 });
+/**
+ * Human-facing summary of the structured V1.8 lighting evaluation. The engine
+ * still owns the decision; this only surfaces L-Grade, route, forced auto
+ * reveal and the leading structural reason so the player can audit it.
+ */
+const lightingRecommendationView = computed(() => {
+  const decision = recommendedLighting.value;
+  const detail = decision?.evaluation;
+  if (!decision || !detail || detail.candidates.length === 0) return null;
+  const selected = new Set(decision.cards);
+  const primary =
+    detail.candidates.find(({ card }) => selected.has(card)) ??
+    detail.candidates.find(
+      ({ recommendation }) => recommendation === 'recommend' || recommendation === 'force',
+    ) ??
+    detail.candidates[0];
+  const reason = (primary?.reasons ?? [])
+    .filter(
+      (line) =>
+        !line.startsWith('档位') &&
+        !line.startsWith('路线') &&
+        !line.startsWith('姿态') &&
+        !line.startsWith('否决码') &&
+        !line.startsWith('五张套约定'),
+    )
+    .join('；');
+  const cards = decision.cards.map((card) => cardLabel(card)).join('、');
+  return {
+    headline: decision.cards.length > 0 ? `AI 推荐亮 ${cards}` : 'AI 建议不亮',
+    grade: detail.lGrade ? `L-${detail.lGrade}` : 'L-?',
+    heuristic: detail.heuristic,
+    reason,
+    autoForced:
+      detail.autoReveal.certainty === 'CERTAIN_AUTO'
+        ? detail.autoReveal.forcedAutoCards.map((card) => cardLabel(card)).join('、')
+        : '',
+  };
+});
 const recommendedPlay = computed(() => {
   const state = gameState.value;
   if (
@@ -554,12 +592,6 @@ const recommendedPlayDetail = computed(() => {
   const state = gameState.value;
   const decision = recommendedPlay.value;
   return state && decision ? buildRecommendationDetail(state, decision) : null;
-});
-const lightingMatchesRecommendation = computed(() => {
-  const recommended = recommendedLighting.value?.cards ?? [];
-  if (recommended.length !== selectedLighting.value.length) return false;
-  const selected = new Set(selectedLighting.value);
-  return recommended.every((card) => selected.has(card));
 });
 
 function isSeatTurn(seat: Seat): boolean {
@@ -2219,11 +2251,31 @@ watch(singleLegalCardKey, () => {
                 不亮
               </button>
               <span v-if="humanLightingPending" class="turn-hint">
-                {{
-                  lightingMatchesRecommendation && selectedLighting.length > 0
-                    ? '已按推荐预选亮牌，可点击调整；取消全部选择后可选择不亮'
-                    : '点击可亮的关键牌'
-                }}
+                <template v-if="lightingRecommendationView">
+                  {{ lightingRecommendationView.headline }}
+                  <span class="lighting-recommendation-grade">
+                    {{ lightingRecommendationView.grade }}
+                  </span>
+                  <span v-if="lightingRecommendationView.heuristic" class="lighting-recommendation-heuristic">
+                    启发式，未校准
+                  </span>
+                  <span
+                    v-if="lightingRecommendationView.reason"
+                    class="lighting-recommendation-reason"
+                    :title="lightingRecommendationView.reason"
+                  >
+                    · {{ lightingRecommendationView.reason }}
+                  </span>
+                  <span v-if="lightingRecommendationView.autoForced" class="lighting-recommendation-auto">
+                    · 全亮将自动补亮 {{ lightingRecommendationView.autoForced }}
+                  </span>
+                  <span class="lighting-recommendation-actions">
+                    · 点击关键牌可调整；取消全部选择后可选“不亮”
+                  </span>
+                </template>
+                <template v-else>
+                  点击可亮的关键牌
+                </template>
               </span>
               <span
                 v-else-if="

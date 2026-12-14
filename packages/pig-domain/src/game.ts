@@ -18,6 +18,7 @@ import {
 import {
   assertLightingDecisionIsLegal,
   createLightingState,
+  deriveLightingLeaderFacts,
   getPublicLightingStatus,
   revealLighting,
   submitLighting,
@@ -878,6 +879,13 @@ export class MatchController {
 
   private buildLightingContext(seat: Seat): LightingContext {
     const state = this.currentState;
+    const previousDeal = state.deals.length > 0 ? state.deals[state.deals.length - 1] : null;
+    const leaderFacts = deriveLightingLeaderFacts(
+      seat,
+      state.hands[seat],
+      state.dealNumber,
+      previousDeal?.capturedCards ?? null,
+    );
     return {
       seat,
       teamScores: state.teamScores,
@@ -886,6 +894,7 @@ export class MatchController {
       roundNumber: state.roundNumber,
       dealNumber: state.dealNumber,
       lightingStatus: getPublicLightingStatus(this.lightingState),
+      ...leaderFacts,
     };
   }
 

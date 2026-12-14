@@ -192,6 +192,68 @@ describe('baseline lighting and play strategy', () => {
   });
 });
 
+describe('strategy extension lighting policy', () => {
+  it('defaults the five-card convention off and keeps the policy immutable', () => {
+    const extension = profileWith({
+      lightingPolicy: { fiveCardConvention: true, maxRecommendedCount: 3 },
+    });
+    expect(extension.lightingPolicy).toEqual({
+      fiveCardConvention: true,
+      maxRecommendedCount: 3,
+    });
+    expect(Object.isFrozen(extension.lightingPolicy)).toBe(true);
+
+    const defaults = profileWith({});
+    expect(defaults.lightingPolicy).toBeUndefined();
+  });
+
+  it('rejects unsupported or out-of-range lighting policy values', () => {
+    expect(() => profileWith({ lightingPolicy: { fiveCardConvention: 'yes' } }))
+      .toThrow('fiveCardConvention must be a boolean');
+    expect(() => profileWith({ lightingPolicy: { maxRecommendedCount: 0 } }))
+      .toThrow('maxRecommendedCount must be an integer from 1 to 4');
+    expect(() => profileWith({ lightingPolicy: { maxRecommendedCount: 4.5 } }))
+      .toThrow('maxRecommendedCount must be an integer from 1 to 4');
+    expect(() => profileWith({ lightingPolicy: { maxRecommendedCount: 5 } }))
+      .toThrow('maxRecommendedCount must be an integer from 1 to 4');
+    expect(() => profileWith({ lightingPolicy: { sixCardConvention: true } }))
+      .toThrow('Unsupported lightingPolicy field');
+  });
+
+  it('passes the policy into the v15 lighting session', async () => {
+    const hand = [
+      SHEEP,
+      encodeCard('♦', 14),
+      encodeCard('♦', 2),
+      encodeCard('♦', 3),
+      encodeCard('♦', 4),
+      ...Array.from({ length: 4 }, (_, index) => encodeCard('♠', index + 2)),
+      ...Array.from({ length: 3 }, (_, index) => encodeCard('♥', index + 2)),
+      encodeCard('♣', 2),
+    ];
+    const context = {
+      seat: 'S' as const,
+      teamScores: { A: 0, B: 0 },
+      totalPigHeads: { A: 0, B: 0 },
+      wins: { A: 0, B: 0 },
+      roundNumber: 1,
+      dealNumber: 1,
+      lightingStatus: [],
+    };
+    const off = await createStrategySession(profileWith({}), 'v15-core');
+    expect(off.chooseLighting(hand, context).cards).toEqual([]);
+
+    const on = await createStrategySession(
+      profileWith({ lightingPolicy: { fiveCardConvention: true } }),
+      'v15-core',
+    );
+    const decision = on.chooseLighting(hand, context);
+    expect(decision.cards).toEqual([SHEEP]);
+    expect(decision.evaluation?.recommendation).toBe('force');
+    expect(decision.reasons.join('\n')).toContain('五张套约定=开');
+  });
+});
+
 describe('strategy extension profile validation', () => {
   it('rejects executable-like or unsupported fields and unsafe weights', () => {
     expect(() => parseStrategyExtensionProfile('{')).toThrow('Invalid strategy extension JSON');

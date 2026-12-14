@@ -5,6 +5,7 @@ import {
   assertDecisionIsLegal,
   assertLightingDecisionIsLegal,
   createFallbackStrategySession,
+  deriveLightingLeaderFacts,
   getLegalCards,
   pickTimeoutCard,
   type CardCode,
@@ -360,6 +361,13 @@ export class MatchRuntime {
    */
   private buildLightingContext(seat: Seat): LightingContext {
     const state = this.controller.state;
+    const previousDeal = state.deals.length > 0 ? state.deals[state.deals.length - 1] : null;
+    const leaderFacts = deriveLightingLeaderFacts(
+      seat,
+      this.controller.handFor(seat),
+      state.dealNumber,
+      previousDeal?.capturedCards ?? null,
+    );
     return {
       seat,
       teamScores: state.teamScores,
@@ -368,6 +376,7 @@ export class MatchRuntime {
       roundNumber: state.roundNumber,
       dealNumber: state.dealNumber,
       lightingStatus: state.lightingStatus,
+      ...leaderFacts,
     };
   }
 

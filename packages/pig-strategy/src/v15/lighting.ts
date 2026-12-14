@@ -11,9 +11,10 @@ import {
   type CardCode,
   type LightingContext,
   type LightingDecision,
+  type LightingDecisionEvaluation,
   type Suit,
 } from '@card-platform/pig-domain';
-import type { StrategyExtensionProfile } from '../strategyProfile';
+import type { LightingPolicyProfile, StrategyExtensionProfile } from '../strategyProfile';
 import {
   GRADE_SCORE,
   MAX_DEFAULT_LIGHTS,
@@ -21,18 +22,41 @@ import {
 } from './constants';
 import { evaluateLightingPosture, type LightingPosture } from './posture';
 import { analyzeHand, dynamicLightingBias } from './dynamic';
-import type { HandStructure, LightGrade, LightingCandidate } from './types';
+import type {
+  AutoRevealEffect,
+  HandSafetyProfile,
+  HandStructure,
+  LightGrade,
+  LightingCandidate,
+  LightingCandidateEvaluation,
+  LightingEvaluation,
+  LightingRecommendation,
+  LightingRoute,
+  SuitSafety,
+} from './types';
 
 const KEY_CARDS = [PIG, SHEEP, TRANSFORMER, HEART_A] as const;
+const SUITS: readonly Suit[] = ['♠', '♥', '♦', '♣'];
+
+/** Direct-call policy overrides. Profile values are used when omitted. */
+export interface LightingChoiceOptions extends Partial<LightingPolicyProfile> {}
 
 interface Graded {
   readonly grade: LightGrade;
+  readonly route: LightingRoute;
   readonly reasons: readonly string[];
+  readonly policyVetoReasons?: readonly string[];
+  readonly riskWarnings?: readonly string[];
   /**
-   * A five-card key suit is a hard convention light: it must survive the
+   * A five-card key suit is a table convention light: it must survive the
    * normal posture gates and the multi-light combination review.
    */
   readonly mandatory?: boolean;
+}
+
+interface GateResult {
+  readonly allowed: boolean;
+  readonly note?: string;
 }
 
 function has(hand: readonly CardCode[], card: CardCode): boolean {
@@ -102,19 +126,19 @@ function isFiveThreeThreeTwo(s: HandStructure): boolean {
 }
 
 /**
- * V1.5.1-lite five-card key-suit conventions (2026-12-08):
+ * V1.8 §8.7 five-card key-suit convention (table agreement, default OFF).
  *
  * - A five-card or longer sheep suit is always lit.
- * - A five-card or longer transformer suit is lit when the hand has no
- *   negative goods (no pig, no ♥5+ hearts); otherwise the self-drop hard
- *   condition is unavailable and the transformer is a strategy veto.
+ * - A five-card or longer transformer suit is lit only without negative goods
+ *   (no pig, no ♥5+ hearts). Otherwise the convention is unavailable and the
+ *   ordinary route/V grading applies.
  * - A five-card or longer pig suit is lit except when our side is already in
  *   danger, or it is exactly 5-3-3-2 with fewer than four protected side exits.
  * - A five-card or longer heart suit is lit except when our side is in danger.
  *
- * "Force" elevates a weak structural grade but never downgrades an existing
- * S/A/B grade; "forbid" becomes a V (strategy veto). The convention is applied
- * before the generic posture gates.
+ * "Force" promotes a weak structural grade but never downgrades an existing
+ * S/A/B grade; "forbid" becomes a V (strategy veto). The convention runs before
+ * the ordinary posture gates but never changes the legal set.
  */
 type MandatoryRule =
   | { readonly mode: 'force'; readonly reason: string }
@@ -125,7 +149,9 @@ function mandatoryRule(
   hand: readonly CardCode[],
   s: HandStructure,
   posture: LightingPosture,
+  enabled: boolean,
 ): MandatoryRule | null {
+  if (!enabled) return null;
   const ownDanger = posture.kind === 'OWN_DANGER';
 
   if (card === SHEEP && s.diamonds >= 5) {
@@ -133,13 +159,6 @@ function mandatoryRule(
   }
 
   if (card === TRANSFORMER && s.clubs >= 5) {
-    /*
-     * The five-card transformer convention only overrides the normal gates
-     * when the hand has no negative goods. The hard self-drop condition is
-     * "no pig/negative hearts, clubs <= 3"; a five-card club suit can never
-     * satisfy the club-length half, so forcing the light with a pig or ♥A in
-     * hand would invite a ×4 self-capture on an already negative pile.
-     */
     const negatives = transformerNegativeGoods(hand);
     if (negatives.length === 0) {
       return {
@@ -172,85 +191,162 @@ function mandatoryRule(
   return null;
 }
 
+/* -------------------------------------------------------------------------- */
+/* L-Grade structure tables (V1.8 §8.3 ~ §8.6)                                */
+/* -------------------------------------------------------------------------- */
+
 function gradeSheep(s: HandStructure): Graded {
   const rings = Number(s.hasDiamondA) + Number(s.hasDiamondK) + Number(s.hasDiamondQ);
-  const reasons: string[] = [];
-  if (s.diamonds >= 4 && s.hasDiamondA && s.hasDiamondK && s.hasDiamondQ) {
-    return { grade: 'S', reasons: ['♦AKQJ 满控', `方块${s.diamonds}张`] };
+  const length = `方块${s.diamonds}张`;
+
+  if (s.hasDiamondA && s.hasDiamondK && s.hasDiamondQ) {
+    return { grade: 'S', route: 'collectSheep', reasons: ['♦AKQJ 满控', length] };
   }
-  if (s.diamonds >= 4 && s.hasDiamondA && s.hasDiamondK && !s.hasDiamondQ) {
-    return { grade: 'A', reasons: ['♦AKJ 双顶缺Q', `方块${s.diamonds}张`] };
+  if (s.hasDiamondA && s.hasDiamondK) {
+    if (s.diamonds >= 4) {
+      return { grade: 'A', route: 'collectSheep', reasons: ['♦AKJ 双顶缺Q', length] };
+    }
+    return {
+      grade: 'B',
+      route: 'collectSheep',
+      reasons: ['♦AKJ 恰3张，补 B 档避免覆盖空洞', length],
+    };
   }
-  if (s.diamonds >= 5 && !s.hasDiamondA && s.hasDiamondK && s.hasDiamondQ) {
-    return { grade: 'A', reasons: ['♦KQJ 双圈缺A', `方块${s.diamonds}张`] };
+  if (s.hasDiamondK && s.hasDiamondQ) {
+    if (s.diamonds >= 5) {
+      return { grade: 'A', route: 'collectSheep', reasons: ['♦KQJ 双圈缺A', length] };
+    }
+    return { grade: 'B', route: 'collectSheep', reasons: ['♦KQJ 短套双圈', length] };
   }
-  if (s.hasDiamondA && s.hasDiamondQ && !s.hasDiamondK) {
-    return { grade: 'B', reasons: ['♦AQJ 缺K双圈'] };
-  }
-  if (!s.hasDiamondA && s.hasDiamondK && s.hasDiamondQ && s.diamonds <= 4) {
-    return { grade: 'B', reasons: ['♦KQJ 短套双圈'] };
+  if (s.hasDiamondA && s.hasDiamondQ) {
+    return { grade: 'B', route: 'collectSheep', reasons: ['♦AQJ 缺K', length] };
   }
   if (s.diamonds >= 4 && s.diamonds <= 5 && rings >= 2) {
-    return { grade: 'B', reasons: ['方块4~5张且至少两圈'] };
+    return {
+      grade: 'B',
+      route: 'collectSheep',
+      reasons: ['方块4~5张且至少两圈，综合评估', length],
+    };
   }
   if (s.diamonds <= 2) {
-    return { grade: 'V', reasons: ['方块≤2短套，羊无保护/无垫路'] };
+    return {
+      grade: 'V',
+      route: 'none',
+      reasons: ['方块≤2短套，羊无保护/无垫路'],
+      policyVetoReasons: ['SHEEP_SHORT_SUIT_NO_EXIT'],
+    };
   }
   if (rings <= 1) {
-    return { grade: 'C', reasons: ['仅单圈或无圈且无长套'] };
+    if (s.diamonds <= 4) {
+      return {
+        grade: 'C',
+        route: 'sellSheep',
+        reasons: ['仅单个羊圈且方块≤4无长，通常不亮', length],
+      };
+    }
+    return { grade: 'D', route: 'sellSheep', reasons: ['单圈羊但方块≥5，结构未命中', length] };
   }
-  if (rings >= 2) {
-    return { grade: 'B', reasons: ['方块有双圈但长度/结构一般'] };
-  }
-  return { grade: 'D', reasons: ['未命中亮羊有利结构'] };
+  return { grade: 'D', route: 'none', reasons: ['未命中亮羊有利结构'] };
 }
 
+/**
+ * Heart route selection (V1.8 §8.4). Route is chosen before grading so a
+ * route-one V can still fall through to route two (sell ♥A). This satisfies
+ * L-AC-16/G-11: "卖A可走B/C，不被路线一V吞掉".
+ */
 function gradeHearts(
   hand: readonly CardCode[],
   s: HandStructure,
   posture: LightingPosture,
 ): Graded {
-  const top = s.hasHeartA && s.hasHeartK && s.hasHeartQ && s.hasHeartJ;
+  const honours = Number(s.hasHeartK) + Number(s.hasHeartQ) + Number(s.hasHeartJ);
+  const top = s.hasHeartA && honours === 3;
+  const sideControls = sideControlCount(hand, '♥');
+
   if (top && s.hearts >= 5) {
-    return { grade: 'S', reasons: ['♥AKQJ 且红桃≥5', '收红/全红主线'] };
+    return {
+      grade: 'S',
+      route: 'collectHearts',
+      reasons: ['♥AKQJ 且红桃≥5', '收红/全红主线'],
+    };
   }
   if (top && s.hearts === 4) {
-    return { grade: 'A', reasons: ['♥AKQJ 红桃恰4', '顶张齐全'] };
-  }
-  if (s.hearts >= 5 && s.hasHeartA && s.hasHeartK && (s.hasHeartQ || s.hasHeartJ)) {
-    return { grade: 'B', reasons: ['红桃≥5且AK+Q/J，接近收红结构'] };
-  }
-  if (s.hearts >= 5 && s.hasHeartA && s.hasHeartK) {
-    return { grade: 'B', reasons: ['红桃≥5且AK控制中等'] };
-  }
-  if (s.hearts >= 5) {
-    return { grade: 'C', reasons: ['红桃≥5但顶张不全'] };
-  }
-  if (s.hearts === 4 && s.hasHeartA && s.hasHeartK && s.hasHeartQ && !s.hasHeartJ) {
-    return { grade: 'V', reasons: ['♥AKQ缺J且红桃恰4，收红结构不成立'] };
-  }
-
-  // Route 2: sell ♥A without collecting hearts. Short hearts and a side exit.
-  if (s.hasHeartA && s.hearts <= 5 && hasSideShortSuit(s) && hasSideControl(hand, '♥')) {
-    const grade: LightGrade = s.hearts <= 4 ? 'B' : 'C';
     return {
-      grade,
-      reasons: [`卖♥A路线：红桃${s.hearts}张且旁门可脱手`],
+      grade: 'A',
+      route: 'collectHearts',
+      reasons: ['♥AKQJ 红桃恰4', '顶张齐全'],
+    };
+  }
+  if (s.hearts >= 5 && s.hasHeartA) {
+    if (honours >= 2) {
+      return {
+        grade: 'B',
+        route: 'collectHearts',
+        reasons: [`红桃≥5且K/Q/J含${honours}张`, '需旁门上手与兑现窗口'],
+      };
+    }
+    if (honours === 1 && sideControls >= 2) {
+      return {
+        grade: 'B',
+        route: 'collectHearts',
+        reasons: [`红桃≥5且仅1张K/Q/J，但别门控制${sideControls}张`, '综合评估'],
+      };
+    }
+    return {
+      grade: 'C',
+      route: 'collectHearts',
+      reasons: ['红桃≥5但顶张控制不足，通常不亮'],
     };
   }
 
-  // Route 3: single ♥A position gamble, only in the opponent-danger window.
-  if (s.hearts === 1 && posture.kind === 'OPP_DANGER') {
-    return { grade: 'C', reasons: ['单张♥A且敌方濒危，位置赌博'] };
+  // Route two: sell ♥A without collecting hearts.
+  if (
+    s.hasHeartA &&
+    s.hearts <= 5 &&
+    hasSideShortSuit(s) &&
+    hasSideControl(hand, '♥')
+  ) {
+    return {
+      grade: s.hearts <= 4 ? 'B' : 'C',
+      route: 'sellHeartAce',
+      reasons: [`卖♥A路线：红桃${s.hearts}张且旁门可脱手`, '不判断同伴是否握大红桃'],
+    };
   }
 
-  if (s.hearts <= 4 && (s.hasHeartA || s.hasHeartK)) {
-    return { grade: 'C', reasons: ['红桃≤4且有一定顶张控制'] };
+  // Route one's explicit V: AKQ without J at exactly four hearts, and no route
+  // two fallback exists.
+  if (s.hearts === 4 && s.hasHeartA && s.hasHeartK && s.hasHeartQ && !s.hasHeartJ) {
+    return {
+      grade: 'V',
+      route: 'collectHearts',
+      reasons: ['♥AKQ缺J且红桃恰4，收红结构不成立且无卖A结构'],
+      policyVetoReasons: ['HEART_AKQ_NO_J'],
+    };
   }
-  if (!s.hasHeartA && !s.hasHeartK && !s.hasHeartQ && !s.hasHeartJ) {
-    return { grade: 'V', reasons: ['无收红结构'] };
+
+  // Route three: single ♥A position gamble only in the opponent-danger window.
+  if (s.hearts === 1 && posture.kind === 'OPP_DANGER') {
+    return {
+      grade: 'C',
+      route: 'gambleHeartAce',
+      reasons: ['单张♥A且敌方濒危，位置赌博，默认不亮'],
+      riskWarnings: ['SINGLE_HIGH_CARD_FIRST_LEAD'],
+    };
   }
-  return { grade: 'D', reasons: ['未命中亮红有利结构'] };
+
+  if (s.hearts <= 4 && (s.hasHeartK || s.hasHeartQ || s.hasHeartJ)) {
+    return {
+      grade: 'C',
+      route: 'collectHearts',
+      reasons: ['红桃≤4且顶张不全但有一定控制，通常不亮'],
+    };
+  }
+  return {
+    grade: 'V',
+    route: 'none',
+    reasons: ['无收红结构，也不是可控卖A'],
+    policyVetoReasons: ['NO_HEART_ROUTE'],
+  };
 }
 
 /**
@@ -266,104 +362,30 @@ function transformerNegativeGoods(hand: readonly CardCode[]): readonly CardCode[
   );
 }
 
+/**
+ * Transformer routes (V1.8 §8.5).
+ *
+ * T1: self-drop solo plan; requires no difficulties and clubs <= 3.
+ * T2: long club suit with a cap; may self-capture, but the ×4 risk is
+ * considered manageable. It does not promise a transfer.
+ */
 function gradeTransformer(hand: readonly CardCode[], s: HandStructure): Graded {
   const negatives = transformerNegativeGoods(hand);
-  /*
-   * Transfer-only light route (2026-12-10 feedback on deal 1_4_3).
-   *
-   * A hand with no A/K/Q/J anywhere can never be forced to win a trick: every
-   * card is below the table's controls. If it also has a singleton (or void)
-   * side suit, the first trick in that suit creates a permanent void, and the
-   * transformer can be shed onto whichever opponent wins that suit. Lighting
-   * is then a donation route, not a self-capture bet: the ×4 only lands on the
-   * opponent who takes ♣10. Low hearts (♥5~♥8) are not treated as blockers
-   * here because they cannot force us onto the lead and are exactly the kind
-   * of card we can keep feeding to partner/opponents later.
-   *
-   * This must not be confused with the self-drop hard condition: it requires
-   * no pig, no honours and a concrete singleton/void exit. Hands that carry
-   * the pig or any honour still fall through to the original veto.
-   */
-  const noHonours = hand.every((card) => cardRank(card) < 11);
-  const onlyLowHeartNegatives = negatives.every(
-    (card) => cardSuit(card) === '♥' && cardRank(card) <= 8,
-  );
-  const singletonSideSuit = (['♠', '♥', '♦'] as const).some(
-    (suit) => s.suitLengths[suit] <= 1,
-  );
-  if (
-    noHonours &&
-    !negatives.includes(PIG) &&
-    onlyLowHeartNegatives &&
-    singletonSideSuit &&
-    s.clubs >= 2 &&
-    s.clubs <= 4
-  ) {
-    return {
-      grade: 'S',
-      reasons: [
-        '无任何A/K/Q/J顶张，不会被逼赢墩',
-        '单张/缺门旁门可把♣10转给赢墩的敌方，亮变只走转出路线',
-      ],
-    };
-  }
-  const clubTop = s.hasClubA || s.hasClubK || has(hand, encodeClub(12)) || has(hand, encodeClub(11));
-  /*
-   * Low-negative four/five-card club route (2026-12-10 feedback on deal 1_3_2).
-   *
-   * North holds ♠27 ♥458 ♦378Q ♣56 10 Q. The old veto treated ♥5/♥8 as
-   * "negative difficulties" and refused the light, but they are only −10 each:
-   * even a worst-case self-capture is (−20)×4 = −80. With no A/K anywhere,
-   * North cannot be forced to win an early trick; the doubleton spade becomes
-   * a void after two spade rounds; and a four-card club suit headed by ♣Q gives
-   * a real transfer route. Lighting turns an opponent capture into ×4 on their
-   * pile and a partner capture into ×4 on a pile that can already hold the lit
-   * sheep. Waiting for a spotless no-negative hand gives up that amplification.
-   */
-  const noAceOrKing = hand.every((card) => cardRank(card) < 13);
-  const lowHeartNegatives = negatives.every(
-    (card) => cardSuit(card) === '♥' && cardRank(card) <= 10,
-  );
-  const shortSideSuit = (['♠', '♥', '♦'] as const).some(
-    (suit) => s.suitLengths[suit] <= 2,
-  );
-  if (
-    negatives.length > 0 &&
-    !negatives.includes(PIG) &&
-    noAceOrKing &&
-    lowHeartNegatives &&
-    negatives.length <= 3 &&
-    shortSideSuit &&
-    s.clubs >= 4 &&
-    s.clubs <= 5 &&
-    clubTop
-  ) {
-    return {
-      grade: 'S',
-      reasons: [
-        '无A/K顶张，不会被逼赢墩',
-        `仅${negatives.length}张低分红桃，最坏自收×4可控`,
-        '梅花4~5张含变帽，♣10可经短旁门转给赢墩方放大',
-      ],
-    };
-  }
   if (negatives.length > 0) {
-    /*
-     * The original self-drop rule is explicit: light + self-drop requires no
-     * difficulties and clubs <= 3. A hand that still carries the pig or
-     * negative hearts cannot use that route, and speculating on a ×4
-     * transformer with an already negative pile is exactly the tail risk the
-     * rule forbids. Keep it unlit even in an otherwise favourable window.
-     */
     return {
       grade: 'V',
+      route: 'none',
       reasons: [
         `持有${negatives.map((card) => cardLabel(card)).join('、')}等负分困难张`,
         '不满足亮变自己落硬条件（无困难且♣≤3），×4风险过高',
       ],
+      policyVetoReasons: ['TRANSFORMER_NEGATIVE_HEART_VETO'],
+      riskWarnings: ['SELF_CAPTURE_X4_RISK'],
     };
   }
 
+  const clubCap =
+    s.hasClubA || s.hasClubK || has(hand, encodeClub(12)) || has(hand, encodeClub(11));
   const sideControl = hasSideControl(hand, '♣');
   const shortSuit = hasSideShortSuitExcluding(s, '♣');
   const solo = s.scoringCardsExcludingTransformer === 0;
@@ -371,44 +393,100 @@ function gradeTransformer(hand: readonly CardCode[], s: HandStructure): Graded {
     .filter((card) => card !== TRANSFORMER && isScoringCard(card))
     .every((card) => cardSuit(card) === '♥' && cardRank(card) <= 4);
 
-  if (solo && s.clubs >= 2 && s.clubs <= 3 && sideControl && shortSuit) {
-    return { grade: 'S', reasons: ['除♣10外无计分牌，梅花2~3张', '有旁门控制与脱手门'] };
+  if (s.clubs >= 5) {
+    if ((s.hasClubA || s.hasClubK) && sideControl && shortSuit) {
+      return {
+        grade: 'B',
+        route: 'longTransformer',
+        reasons: [`梅花${s.clubs}张含变帽`, '有旁门控制与短门可垫，自收×4风险可控'],
+        riskWarnings: ['SELF_CAPTURE_X4_RISK'],
+      };
+    }
+    return {
+      grade: 'V',
+      route: 'none',
+      reasons: ['无别门控制或无短门可垫，♣10大概率自收×4'],
+      policyVetoReasons: ['TRANSFORMER_NO_EXIT_PATH'],
+      riskWarnings: ['SELF_CAPTURE_X4_RISK'],
+    };
+  }
+
+  if (s.clubs === 4) {
+    if (clubCap) {
+      return {
+        grade: 'C',
+        route: 'longTransformer',
+        reasons: ['梅花4张有变帽但脱手路径不完整，通常不亮'],
+        riskWarnings: ['SELF_CAPTURE_X4_RISK'],
+      };
+    }
+    return { grade: 'D', route: 'none', reasons: ['梅花4张无变帽，结构未命中'] };
+  }
+
+  if (s.clubs <= 1) {
+    return {
+      grade: 'V',
+      route: 'none',
+      reasons: ['单张♣10默认不亮'],
+      policyVetoReasons: ['TRANSFORMER_SINGLETON'],
+    };
+  }
+
+  // T1: clubs 2~3, no negative goods.
+  if (solo && sideControl && shortSuit) {
+    return {
+      grade: 'S',
+      route: 'soloTransformer',
+      reasons: ['除♣10外无计分牌，梅花2~3张', '有旁门控制与脱手门，赌独拿+100'],
+    };
   }
   if (solo) {
-    return { grade: 'C', reasons: ['独拿结构成立但脱手路线不完整'] };
+    return {
+      grade: 'C',
+      route: 'soloTransformer',
+      reasons: ['独拿结构成立但脱手路线不完整'],
+      riskWarnings: ['SELF_CAPTURE_X4_RISK'],
+    };
   }
-  if (onlyZeroHearts && shortSuit && sideControl) {
-    return { grade: 'A', reasons: ['接近独拿，仅含♥2~♥4零分红桃', '有垫牌路线'] };
-  }
-  if (s.clubs >= 5 && (s.hasClubA || s.hasClubK) && sideControl && shortSuit) {
-    return { grade: 'B', reasons: ['带负分但梅花≥5且有变帽', '有旁门控制与短门可垫'] };
-  }
-  if (s.clubs <= 1) {
-    return { grade: 'V', reasons: ['单张♣10默认不亮'] };
-  }
-  if (s.clubs <= 3 && !clubTop) {
-    return { grade: 'V', reasons: ['带负分且梅花≤3无变帽，自收×4风险高'] };
+  if (onlyZeroHearts && sideControl && shortSuit) {
+    return {
+      grade: 'A',
+      route: 'soloTransformer',
+      reasons: ['接近独拿，仅含♥2~♥4零分红桃', '有垫牌路线'],
+    };
   }
   if (!sideControl && !shortSuit) {
-    return { grade: 'V', reasons: ['无旁门控制且无短门可垫，♣10大概率自收×4'] };
+    return {
+      grade: 'V',
+      route: 'none',
+      reasons: ['无旁门控制且无短门可垫，♣10大概率自收×4'],
+      policyVetoReasons: ['TRANSFORMER_NO_EXIT_PATH'],
+      riskWarnings: ['SELF_CAPTURE_X4_RISK'],
+    };
   }
-  if (s.clubs === 4 && clubTop) {
-    return { grade: 'C', reasons: ['梅花4张有变帽但脱手路径不完整'] };
-  }
-  return { grade: 'D', reasons: ['未命中亮变有利结构'] };
+  return {
+    grade: 'C',
+    route: 'soloTransformer',
+    reasons: ['无困难张且梅花≤3，但独拿/脱手条件不完整，通常不亮'],
+    riskWarnings: ['SELF_CAPTURE_X4_RISK'],
+  };
 }
 
 function gradePig(
   hand: readonly CardCode[],
   s: HandStructure,
   posture: LightingPosture,
+  leadOrderPosition: 1 | 2 | 3 | 4 | null,
 ): Graded {
-  if (
-    (posture.kind === 'OWN_DANGER' || posture.kind === 'OWN_BUFFER') &&
-    !s.singleSpade
-  ) {
-    return { grade: 'V', reasons: ['己方濒危/缓冲且非单张亮猪，禁自我放大'] };
+  if (posture.kind === 'OWN_DANGER' && !s.singleSpade) {
+    return {
+      grade: 'V',
+      route: 'none',
+      reasons: ['己方濒危且非单张亮猪，禁自我放大（窝猪-400风险）'],
+      policyVetoReasons: ['PIG_OWN_DANGER'],
+    };
   }
+
   const controls = Number(s.hasSpadeA) + Number(s.hasSpadeK);
   const handControls = hand.filter((card) => cardRank(card) >= 13).length;
   const middle = hand.filter(
@@ -416,47 +494,41 @@ function gradePig(
   ).length;
   const sideProtectedExits = protectedExits(hand, '♠');
   const sideControl = hasSideControl(hand, '♠');
-  const sideShort = hasSideShortSuitExcluding(s, '♠');
+  const lowSideDitchCards = hand.filter(
+    (card) => cardSuit(card) !== '♠' && cardRank(card) <= 10,
+  ).length;
 
-  /*
-   * Long-spade workbench with two short, controlled minor suits.
-   *
-   * Typical shape: six spades including the pig, plus ♣AK and ♦A in two-card
-   * suits and enough low side cards to ditch. The simple long-suit
-   * template above requires five low protected exits, which incorrectly vetoes
-   * this hand. Here the side controls are not exits but tempo: cash them,
-   * empty the two-card suits, then use the resulting voids to shed the pig (or
-   * ♥Q) when partner leads those suits back. We therefore grade the light S
-   * even in an even score window, because the route is structural rather than
-   * a speculative "trap" bet.
-   */
-  const controlledShortMinors = (['♣', '♦'] as const).filter((suit) => {
+  // Clear-suit pig variants: two short side suits with A/K tempo, enough low
+  // cards to ditch. The A/K in a short suit is tempo, not self-capture risk.
+  const controlledShortSideSuits = (['♥', '♦', '♣'] as const).filter((suit) => {
     const suitCards = hand.filter((card) => cardSuit(card) === suit);
     return suitCards.length > 0 &&
       suitCards.length <= 2 &&
       suitCards.some((card) => cardRank(card) >= 13);
   });
-  const lowSideDitchCards = hand.filter(
-    (card) => cardSuit(card) !== '♠' && cardRank(card) <= 10,
-  ).length;
-  if (
-    s.spades >= 6 &&
-    controls <= 2 &&
-    controlledShortMinors.length >= 2 &&
-    lowSideDitchCards >= 2 &&
-    sideControl &&
-    !s.singleSpade
-  ) {
+  const clearSuitRoute = controlledShortSideSuits.length >= 2 && lowSideDitchCards >= 2;
+
+  // The 5-3-3-2 exclusion is a route V and outranks the clear-suit template.
+  if (isFiveThreeThreeTwo(s) && sideProtectedExits < 4) {
+    return {
+      grade: 'V',
+      route: 'none',
+      reasons: ['五张猪5-3-3-2且受保护旁门脱手张不足4张，脱手路线不足'],
+      policyVetoReasons: ['PIG_SHORT_SUIT_NO_EXIT'],
+    };
+  }
+
+  if (s.spades >= 6 && clearSuitRoute && !s.singleSpade) {
     return {
       grade: 'S',
+      route: 'clearSuitPig',
       reasons: [
         '黑桃≥6长套护猪',
-        `两门短套含A/K控制（${controlledShortMinors.join('、')}）`,
+        `两门短旁门含A/K控制（${controlledShortSideSuits.join('、')}）`,
         `旁门低张${lowSideDitchCards}张可垫，先清短套再卖猪`,
       ],
     };
   }
-
   if (
     s.spades >= 6 &&
     controls <= 1 &&
@@ -465,43 +537,26 @@ function gradePig(
     sideControl &&
     !s.singleSpade
   ) {
-    return { grade: 'S', reasons: ['黑桃≥6长套弱手', `控制${controls}、中间张${middle}`, '有旁门上手与保护张'] };
+    return {
+      grade: 'S',
+      route: 'sellPig',
+      reasons: [
+        '黑桃≥6长套弱手',
+        `控制${controls}、中间张${middle}`,
+        '有旁门上手与保护张',
+      ],
+    };
   }
-
-  /*
-   * Five-spade pig with two controlled two-card side suits.
-   *
-   * Typical shape: ♠QT532 + ♥K7 + ♦AJ + ♣A982. The hand cannot use the
-   * six-spade S template, and its low protected-exit count misses the
-   * classic A template, yet it has a concrete sell route: cash the side
-   * controls, empty the two short suits to create voids, then ditch the pig.
-   * Grading it A lets a structural route light in an even score window while
-   * still leaving ordinary B-grade pigs behind the favorable-window gate.
-   */
-  const controlledShortSideSuits = (['♥', '♦', '♣'] as const).filter((suit) => {
-    const suitCards = hand.filter((card) => cardSuit(card) === suit);
-    return suitCards.length > 0 &&
-      suitCards.length <= 2 &&
-      suitCards.some((card) => cardRank(card) >= 13);
-  });
-  if (
-    s.spades >= 5 &&
-    controls <= 2 &&
-    handControls <= 3 &&
-    controlledShortSideSuits.length >= 2 &&
-    lowSideDitchCards >= 2 &&
-    sideControl &&
-    !s.singleSpade
-  ) {
+  if (s.spades >= 5 && handControls <= 3 && clearSuitRoute && !s.singleSpade) {
     return {
       grade: 'A',
+      route: 'clearSuitPig',
       reasons: [
-        '黑桃≥5，两门旁门≤2张且均含A/K控制',
+        '黑桃≥5，两门旁门≤2张且含A/K控制',
         `旁门低张${lowSideDitchCards}张可垫，清门后卖猪`,
       ],
     };
   }
-
   if (
     s.spades >= 5 &&
     controls <= 2 &&
@@ -510,37 +565,72 @@ function gradePig(
     sideControl &&
     !s.singleSpade
   ) {
-    return { grade: 'A', reasons: ['黑桃≥5弱手', `控制${controls}、中间张${middle}`, '有旁门上手与保护张'] };
+    return {
+      grade: 'A',
+      route: 'sellPig',
+      reasons: [
+        '黑桃≥5弱手',
+        `控制${controls}、中间张${middle}`,
+        '有旁门上手与保护张',
+      ],
+    };
   }
-  if (s.spades === 4 && sideShort && (s.hasSpadeA || s.hasSpadeK || sideControl)) {
-    return { grade: 'B', reasons: ['黑桃4张含♠Q且有单缺门', '猪门有A/K级保护或别门强控'] };
+  if (
+    s.spades === 4 &&
+    hasSideSingletonOrVoid(s, '♠') &&
+    (s.hasSpadeA || s.hasSpadeK || sideControl)
+  ) {
+    return {
+      grade: 'B',
+      route: 'sellPig',
+      reasons: ['黑桃4张含♠Q且有单缺门', '猪门有A/K级保护或别门强控'],
+    };
   }
   if (s.spades >= 5 && middle <= 5 && sideProtectedExits >= 4 && sideControl) {
-    return { grade: 'B', reasons: ['黑桃≥5但trap中等'] };
+    return { grade: 'B', route: 'sellPig', reasons: ['黑桃≥5但trap中等，提高评分不强制'] };
   }
   if (s.singleSpade) {
-    return { grade: 'C', reasons: ['单张♠Q例外赌博；自收仍-200不记窝猪'] };
+    const warning = leadOrderPosition === 2 || leadOrderPosition === 3
+      ? `单张♠Q位于第${leadOrderPosition}家，顺位降档`
+      : '单张♠Q例外赌博；自收仍-200不记窝猪';
+    return {
+      grade: 'C',
+      route: 'singlePigGamble',
+      reasons: [warning, leadOrderPosition === null ? '首引者未知，不降档' : '按顺位评估'],
+      riskWarnings: ['SINGLE_HIGH_CARD_FIRST_LEAD'],
+    };
   }
   if (s.spades === 4 && !s.hasSpadeA && !s.hasSpadeK && !sideControl) {
-    return { grade: 'V', reasons: ['无保护四张亮猪且无别门强控'] };
+    return {
+      grade: 'V',
+      route: 'none',
+      reasons: ['无保护四张亮猪且无别门强控'],
+      policyVetoReasons: ['PIG_NO_EXIT_PATH'],
+    };
   }
   if (handControls >= 4 || middle >= 5) {
-    return { grade: 'V', reasons: ['强手（控制≥4或中间张≥5），亮猪易自收'] };
-  }
-  if (middle >= 5 && sideProtectedExits < 5) {
-    return { grade: 'V', reasons: ['trap_risk高：中间张多且脱手不足'] };
+    return {
+      grade: 'V',
+      route: 'none',
+      reasons: ['强手（控制≥4或中间张≥5），亮猪易自收'],
+      policyVetoReasons: ['PIG_STRONG_HAND'],
+    };
   }
   if (s.spades === 4) {
-    return { grade: 'C', reasons: ['黑桃4张但保护不足、trap偏高'] };
+    return { grade: 'C', route: 'sellPig', reasons: ['黑桃4张但保护不足、trap偏高'] };
   }
-  return { grade: 'D', reasons: ['未命中亮猪有利结构'] };
+  return { grade: 'D', route: 'none', reasons: ['未命中亮猪有利结构'] };
+}
+
+function sideControlCount(hand: readonly CardCode[], exclude: Suit): number {
+  return hand.filter((card) => {
+    const suit = cardSuit(card);
+    return suit !== exclude && (cardRank(card) === 14 || cardRank(card) === 13);
+  }).length;
 }
 
 function hasSideControl(hand: readonly CardCode[], exclude: Suit): boolean {
-  return hand.some((card) => {
-    const suit = cardSuit(card);
-    return suit !== exclude && (cardRank(card) === 14 || cardRank(card) === 13);
-  });
+  return sideControlCount(hand, exclude) > 0;
 }
 
 function hasSideShortSuit(s: HandStructure): boolean {
@@ -555,19 +645,18 @@ function hasSideShortSuitExcluding(s: HandStructure, exclude: Suit): boolean {
   );
 }
 
+/** A side suit with at most one card: a concrete singleton/void exit. */
+function hasSideSingletonOrVoid(s: HandStructure, exclude: Suit): boolean {
+  return (['♠', '♥', '♦', '♣'] as const).some(
+    (suit) => suit !== exclude && s.suitLengths[suit] <= 1,
+  );
+}
+
 /**
- * Speculative B-grade lights need a favorable score window. V1.5.1 §7.2 and
- * §7.4 describe B as "综合评估/提高评分，不强制"，not an unconditional light.
- *
- * Phase 1 A/B showed that lighting B-grade hearts or pigs at even scores
- * amplified the table-wide negative variance: both teams end up doubling red
- * hearts or the pig without a compensating structural edge. The 2026-12-06
- * tuning run moved B-grade heart/pig lights behind this gate and cut bankrupt
- * rounds from 17 to 1 over the 100-seed fixture.
+ * Speculative B-grade lights need a favorable score window. V1.8 §7.2/§7.3:
+ * B is "综合评估/提高评分，不强制"; C is only considered in a comeback window.
  */
 function isFavorableWindow(posture: LightingPosture): boolean {
-  // OWN_SAFE deliberately stays out: the later generic gate only allows
-  // structurally safe S/A lights in that window.
   return posture.kind === 'OWN_SURGE' || posture.kind === 'OPP_DANGER';
 }
 
@@ -576,38 +665,56 @@ function postureAllows(
   grade: LightGrade,
   posture: LightingPosture,
   mandatory = false,
-): { readonly allowed: boolean; readonly note?: string } {
+): GateResult {
   // The five-card key-suit convention is a team agreement, not a speculative
   // posture bet, so it runs before every score-window gate.
   if (mandatory) return { allowed: true };
   if (grade === 'V') return { allowed: false, note: '策略否决' };
   if (grade === 'D') return { allowed: false, note: '低期望档' };
-  if (card === HEART_A && grade === 'B' && !isFavorableWindow(posture)) {
-    return { allowed: false, note: '红桃B档需旁门上手与有利分数窗口' };
-  }
-  if (card === PIG && grade === 'B' && !isFavorableWindow(posture)) {
-    return { allowed: false, note: '猪B档仅在有利分数窗口提高评分' };
-  }
-
-  const noGift = posture.kind === 'OPP_SURGE' || posture.kind === 'OPP_BUFFER' || posture.kind === 'OPP_SAFE';
-  if (card === SHEEP && noGift) {
-    return { allowed: false, note: '敌方冲线/保命窗口禁亮羊，避免送分' };
-  }
-  if (
-    card === TRANSFORMER &&
-    grade !== 'S' &&
-    posture.kind !== 'OWN_SURGE' &&
-    posture.kind !== 'OWN_SAFE'
-  ) {
-    return { allowed: false, note: '变牌高变×4：仅独拿S档或己方安全/冲线窗口考虑' };
-  }
   if (grade === 'C' && posture.kind !== 'OWN_DANGER' && posture.kind !== 'OPP_DANGER') {
     return { allowed: false, note: 'C档仅在濒危赌博窗口考虑' };
   }
   if (grade === 'B' && posture.kind === 'OWN_SAFE') {
     return { allowed: false, note: '己方保命窗口只亮结构稳赚（S/A）' };
   }
+  if (card === HEART_A && grade === 'B' && !isFavorableWindow(posture)) {
+    return { allowed: false, note: '红桃B档需旁门上手与有利分数窗口' };
+  }
+  if (card === PIG && grade === 'B' && !isFavorableWindow(posture)) {
+    return { allowed: false, note: '猪B档仅在有利分数窗口提高评分' };
+  }
+  if (
+    card === SHEEP &&
+    (posture.kind === 'OPP_SURGE' ||
+      posture.kind === 'OPP_DANGER' ||
+      posture.kind === 'OPP_SAFE')
+  ) {
+    return { allowed: false, note: '敌方冲线/濒危/保命窗口禁亮羊，避免送分' };
+  }
+  if (card === HEART_A && posture.kind === 'OWN_DANGER' && grade !== 'A' && grade !== 'S') {
+    return { allowed: false, note: '己方濒危且无收红路线，不亮红桃' };
+  }
+  if (card === TRANSFORMER) {
+    if (posture.kind === 'OWN_DANGER') {
+      return { allowed: false, note: '己方濒危时不亮变，避免×4自我放大' };
+    }
+    if (grade === 'B' && !isFavorableWindow(posture)) {
+      return { allowed: false, note: '变B档（长套带帽）需有利分数窗口' };
+    }
+  }
   return { allowed: true };
+}
+
+function recommendationFor(
+  grade: LightGrade,
+  allowed: boolean,
+  mandatory: boolean,
+): LightingRecommendation {
+  if (mandatory) return 'force';
+  if (!allowed) return grade === 'V' ? 'forbid' : 'not_recommended';
+  if (grade === 'S' || grade === 'A' || grade === 'B') return 'recommend';
+  if (grade === 'C') return 'neutral';
+  return 'not_recommended';
 }
 
 function gradeFor(
@@ -615,25 +722,61 @@ function gradeFor(
   hand: readonly CardCode[],
   s: HandStructure,
   posture: LightingPosture,
+  fiveCardConvention: boolean,
+  leadOrderPosition: 1 | 2 | 3 | 4 | null,
 ): Graded {
-  const base = card === PIG
-    ? gradePig(hand, s, posture)
-    : card === SHEEP
-      ? gradeSheep(s)
-      : card === TRANSFORMER
-        ? gradeTransformer(hand, s)
-        : gradeHearts(hand, s, posture);
-  const rule = mandatoryRule(card, hand, s, posture);
+  let base: Graded;
+  if (card === PIG) {
+    base = gradePig(hand, s, posture, leadOrderPosition);
+    if (s.singleSpade && (leadOrderPosition === 2 || leadOrderPosition === 3) && base.grade === 'C') {
+      base = {
+        ...base,
+        grade: 'D',
+        reasons: [...base.reasons, `第${leadOrderPosition}家顺位降档，单张♠Q赌博期望下降`],
+      };
+    }
+  } else if (card === SHEEP) {
+    base = gradeSheep(s);
+  } else if (card === TRANSFORMER) {
+    base = gradeTransformer(hand, s);
+  } else {
+    base = gradeHearts(hand, s, posture);
+  }
+
+  const rule = mandatoryRule(card, hand, s, posture, fiveCardConvention);
   if (rule === null) return base;
   if (rule.mode === 'forbid') {
-    return { grade: 'V', reasons: [rule.reason, ...base.reasons] };
+    return {
+      grade: 'V',
+      route: base.route,
+      reasons: [rule.reason, ...base.reasons],
+      policyVetoReasons: ['FIVE_CARD_CONVENTION_FORBID', ...(base.policyVetoReasons ?? [])],
+      riskWarnings: base.riskWarnings,
+    };
   }
   const grade: LightGrade =
     base.grade === 'V' || base.grade === 'C' || base.grade === 'D' ? 'A' : base.grade;
+  const forcedRoute: LightingRoute =
+    base.route === 'none'
+      ? card === PIG
+        ? s.spades >= 5
+          ? 'sellPig'
+          : 'none'
+        : card === HEART_A
+          ? 'collectHearts'
+          : card === TRANSFORMER
+            ? s.clubs >= 5
+              ? 'longTransformer'
+              : 'soloTransformer'
+            : base.route
+      : base.route;
   return {
     grade,
+    route: forcedRoute,
     reasons: [rule.reason, ...base.reasons],
     mandatory: true,
+    policyVetoReasons: base.policyVetoReasons,
+    riskWarnings: base.riskWarnings,
   };
 }
 
@@ -642,9 +785,122 @@ function assertHand(hand: readonly CardCode[]): void {
   for (const card of hand) cardRank(card);
 }
 
+/* -------------------------------------------------------------------------- */
+/* Auto reveal (V1.8 §9)                                                      */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Compute the auto-reveal three-state for a candidate set.
+ *
+ * `m` is the observed count of cards submitted by other seats (a lower bound),
+ * `k` the viewer's candidate size. When `m + k >= 3` the reveal will be a
+ * four-card full reveal (R-24) and every un-submitted key card in the viewer's
+ * hand is forced. When fewer than three cards are active and no other seat is
+ * pending, no auto reveal can occur. Otherwise the outcome is POSSIBLE and we
+ * do not fabricate a point probability from hidden hand information.
+ */
+function computeAutoReveal(
+  hand: readonly CardCode[],
+  candidate: readonly CardCode[],
+  context: LightingContext,
+): AutoRevealEffect {
+  const others = context.lightingStatus.filter((entry) => entry.seat !== context.seat);
+  const submittedCardsByOthers = others.reduce((sum, entry) => sum + entry.count, 0);
+  const pendingOtherSeats = others
+    .filter((entry) => !entry.submitted)
+    .map((entry) => entry.seat);
+  const forcedAutoCards = KEY_CARDS.filter(
+    (card) => hand.includes(card) && !candidate.includes(card),
+  );
+
+  if (submittedCardsByOthers + candidate.length >= 3) {
+    return {
+      certainty: 'CERTAIN_AUTO',
+      forcedAutoCards,
+      submittedCardsByOthers,
+      pendingOtherSeats,
+    };
+  }
+  if (pendingOtherSeats.length === 0) {
+    return {
+      certainty: 'CERTAIN_NO_AUTO',
+      forcedAutoCards: [],
+      submittedCardsByOthers,
+      pendingOtherSeats,
+    };
+  }
+  return {
+    certainty: 'POSSIBLE',
+    forcedAutoCards: [],
+    ci: [0, 1],
+    submittedCardsByOthers,
+    pendingOtherSeats,
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Hand safety (V1.8 §6.2)                                                    */
+/* -------------------------------------------------------------------------- */
+
+function clampRisk(value: number): number {
+  return Math.max(0, Math.min(100, Math.round(value)));
+}
+
+function buildHandSafety(hand: readonly CardCode[], s: HandStructure): HandSafetyProfile {
+  const bySuit = {} as Record<Suit, SuitSafety>;
+  for (const suit of SUITS) {
+    const suitCards = hand.filter((card) => cardSuit(card) === suit);
+    const controls = suitCards.filter((card) => cardRank(card) >= 13).length;
+    const exits = suitCards.filter((card) => cardRank(card) <= 10).length;
+    const middle = suitCards.filter((card) => cardRank(card) >= 7 && cardRank(card) <= 10).length;
+    bySuit[suit] = {
+      length: suitCards.length,
+      controls,
+      protectedExits: exits,
+      middleCards: middle,
+      selfCaptureRisk: clampRisk(suitCards.length * 6 + middle * 8 - controls * 10 - exits * 3),
+    };
+  }
+
+  const middleExposure = hand.filter((card) => {
+    const rank = cardRank(card);
+    return rank >= 7 && rank <= 10;
+  }).length;
+  const negativeHearts = hand.filter(
+    (card) => cardSuit(card) === '♥' && cardRank(card) >= 5,
+  ).length;
+  const totalExits = protectedExits(hand, '♠') + s.spades;
+  const entryDeficit = Math.max(0, 2 - sideControlCount(hand, '♠'));
+  const totalControls = hand.filter((card) => cardRank(card) >= 13).length;
+  const controlDeficit = Math.max(0, 2 - totalControls);
+  const selfCaptureRisk = clampRisk(
+    middleExposure * 9 + negativeHearts * 7 + (s.spades >= 5 ? 10 : 0) - totalExits * 3,
+  );
+
+  return {
+    global: {
+      selfCaptureRisk,
+      forcedCaptureRisk: clampRisk(totalControls * 12 + (s.spades >= 5 ? 10 : 0)),
+      exitFailureRisk: clampRisk(24 - totalExits * 3 + middleExposure * 2),
+      middleExposure,
+      entryDeficit,
+      controlDeficit,
+      opponentFullRedPressure: clampRisk(s.hearts * 7 - totalControls * 4),
+      varianceExposure: clampRisk(middleExposure * 6 + negativeHearts * 8 + totalControls * 4),
+    },
+    bySuit,
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Combination review (V1.8 §10)                                              */
+/* -------------------------------------------------------------------------- */
+
 function reviewCombination(
   candidates: readonly LightingCandidate[],
   hand: readonly CardCode[],
+  s: HandStructure,
+  maxRecommendedCount: number,
 ): { readonly selected: readonly LightingCandidate[]; readonly reasons: readonly string[] } {
   const reasons: string[] = [];
   let pool = [...candidates];
@@ -706,18 +962,26 @@ function reviewCombination(
       reasons.push('猪+红均为五张套强制亮，保留双亮');
     } else if (heartA.mandatory) {
       drop(PIG, '五张红桃强制亮：放弃非强制猪，避免负向方差叠加');
+    } else if (pig.mandatory) {
+      drop(HEART_A, '五张猪强制亮：放弃非强制红桃以控方差');
     } else {
-      drop(HEART_A, '猪+红默认不同亮：红桃翻倍会放大猪的负向方差');
+      const shortSuits = SUITS.filter((suit) => s.suitLengths[suit] <= 2).length;
+      const lowExits = hand.filter((card) => cardRank(card) <= 8).length;
+      if (shortSuits >= 2 && lowExits >= 2) {
+        reasons.push('猪+红同亮：两门短套与低张提供两次卖出窗口');
+      } else {
+        drop(HEART_A, '猪+红默认不同亮：红桃翻倍会放大猪的负向方差');
+      }
     }
   }
 
   pool = [...byCard.values()].sort(compareCandidates);
-  if (pool.length > MAX_DEFAULT_LIGHTS) {
+  if (pool.length > maxRecommendedCount) {
     const mandatory = pool.filter((candidate) => candidate.mandatory);
     const optional = pool.filter((candidate) => !candidate.mandatory);
-    const optionalSlots = Math.max(0, MAX_DEFAULT_LIGHTS - mandatory.length);
+    const optionalSlots = Math.max(0, maxRecommendedCount - mandatory.length);
     for (const candidate of optional.slice(optionalSlots)) {
-      drop(candidate.card, `产品护栏：常规最多亮${MAX_DEFAULT_LIGHTS}张`);
+      drop(candidate.card, `产品护栏：当前姿态最多推荐${maxRecommendedCount}张`);
     }
     pool = [...mandatory, ...optional.slice(0, optionalSlots)].sort(compareCandidates);
   }
@@ -730,15 +994,80 @@ function compareCandidates(left: LightingCandidate, right: LightingCandidate): n
   return left.card - right.card;
 }
 
+/* -------------------------------------------------------------------------- */
+/* Entry point                                                                */
+/* -------------------------------------------------------------------------- */
+
+function gradeRank(grade: LightGrade): number {
+  return GRADE_SCORE[grade];
+}
+
+function highestGrade(evaluations: readonly LightingCandidateEvaluation[]): LightGrade | null {
+  if (evaluations.length === 0) return null;
+  return evaluations
+    .map(({ grade }) => grade)
+    .sort((left, right) => gradeRank(right) - gradeRank(left))[0] ?? null;
+}
+
+function toDomainEvaluation(
+  evaluation: LightingEvaluation,
+): LightingDecisionEvaluation {
+  const selected = new Set(evaluation.selected);
+  const selectedEvaluations = evaluation.candidates.filter(({ card }) => selected.has(card));
+  const lGrade = highestGrade(selectedEvaluations);
+  const recommendation: LightingRecommendation =
+    selectedEvaluations.some(({ mandatory }) => mandatory)
+      ? 'force'
+      : selectedEvaluations.length > 0
+        ? 'recommend'
+        : evaluation.candidates.length === 0
+          ? 'neutral'
+          : evaluation.candidates.every(({ recommendation }) => recommendation === 'forbid')
+            ? 'forbid'
+            : 'not_recommended';
+  return {
+    heuristic: true,
+    lGrade,
+    recommendation,
+    posture: evaluation.posture.kind,
+    autoReveal: {
+      certainty: evaluation.autoReveal.certainty,
+      forcedAutoCards: evaluation.autoReveal.forcedAutoCards,
+      ...(evaluation.autoReveal.autoRevealProbability === undefined
+        ? {}
+        : { autoRevealProbability: evaluation.autoReveal.autoRevealProbability }),
+      ...(evaluation.autoReveal.ci === undefined ? {} : { ci: evaluation.autoReveal.ci }),
+    },
+    effectiveCards: evaluation.effectiveSelected,
+    maxRecommendedCount: evaluation.maxRecommendedCount,
+    leaderUnknown: evaluation.leaderUnknown,
+    candidates: evaluation.candidates.map((candidate) => ({
+      card: candidate.card,
+      grade: candidate.grade,
+      route: candidate.route,
+      recommendation: candidate.recommendation,
+      reasons: candidate.reasons,
+      policyVetoReasons: candidate.policyVetoReasons,
+      riskWarnings: candidate.riskWarnings,
+    })),
+    riskWarnings: evaluation.riskWarnings,
+    degradedMode: evaluation.degradedMode,
+  };
+}
+
 /**
- * V1.5-lite lighting decision. Requires a public LightingContext; the session
- * wrapper falls back to baseline when it is missing or when this throws.
+ * V1.8 lighting decision.
+ *
+ * The returned `cards` are only the policy recommendation. Hard-rule legality
+ * remains with the rule engine, and `evaluation` carries the structured
+ * L-Grade/auto-reveal/warning detail for UI and replays.
  */
-export function chooseLightingV15(
+export function evaluateLightingV15(
   hand: readonly CardCode[],
   context: LightingContext,
   extension: StrategyExtensionProfile | null = null,
-): LightingDecision {
+  options: LightingChoiceOptions = {},
+): LightingEvaluation {
   assertHand(hand);
   const posture = evaluateLightingPosture(context.teamScores, context.seat, context.dealNumber);
   const structure = structureOf(hand);
@@ -751,58 +1080,176 @@ export function chooseLightingV15(
     litCards: [],
     redDoubled: false,
   });
-  const candidates: LightingCandidate[] = [];
+
+  const fiveCardConvention =
+    options.fiveCardConvention ??
+    extension?.lightingPolicy?.fiveCardConvention ??
+    false;
+  const maxRecommendedCount =
+    options.maxRecommendedCount ??
+    extension?.lightingPolicy?.maxRecommendedCount ??
+    (posture.kind === 'OWN_DANGER' ? 3 : MAX_DEFAULT_LIGHTS);
+  const firstLeader = context.firstLeader ?? null;
+  const leadOrderPosition = context.leadOrderPosition ?? null;
+  /*
+   * Missing optional context fields mean "not publicly known", not "known to
+   * be null". Direct callers often omit both; treat that as the uniform prior
+   * instead of silently downgrading (or upgrading) the single-♠Q gamble.
+   */
+  const leaderUnknown = firstLeader === null && leadOrderPosition === null;
+
+  const evaluations: LightingCandidateEvaluation[] = [];
+  const pool: LightingCandidate[] = [];
   const notes: string[] = [];
 
   for (const card of KEY_CARDS) {
     if (!has(hand, card)) continue;
-    const graded = gradeFor(card, hand, structure, posture);
+    const graded = gradeFor(
+      card,
+      hand,
+      structure,
+      posture,
+      fiveCardConvention,
+      leadOrderPosition,
+    );
     const gate = postureAllows(card, graded.grade, posture, graded.mandatory);
-    if (!gate.allowed) {
-      notes.push(
-        `${card} ${graded.grade}：${graded.reasons.join('；')}；不亮（${gate.note ?? '阈值不允许'}）`,
-      );
-      continue;
-    }
+    const recommendation = recommendationFor(graded.grade, gate.allowed, graded.mandatory === true);
+    const candidateSet = [card];
+    const autoReveal = computeAutoReveal(hand, candidateSet, context);
+    const effectiveSet = [...candidateSet, ...autoReveal.forcedAutoCards];
+    const riskWarnings = [...(graded.riskWarnings ?? [])];
+    const policyVetoReasons = [
+      ...(graded.policyVetoReasons ?? []),
+      ...(gradeIsGated(graded.grade, gate) ? [`POSTURE_GATE_${posture.kind}`] : []),
+    ];
+
     const extensionBias = extension?.lightingBias[card] ?? 0;
     const dynamicBias = dynamicLightingBias(card, dynamicFeatures);
     const score =
       GRADE_SCORE[graded.grade] * POSTURE_WEIGHT[posture.kind] +
       extensionBias * 0.5 +
-      dynamicBias;
-    candidates.push({
+      dynamicBias +
+      (graded.mandatory === true ? 0.5 : 0);
+
+    const reasons = [
+      `档位${graded.grade}`,
+      `路线${graded.route}`,
+      ...graded.reasons,
+      ...(graded.mandatory === true ? ['五张套约定：强制亮牌'] : []),
+      ...(policyVetoReasons.length > 0 ? [`否决码：${policyVetoReasons.join('、')}`] : []),
+      `姿态${posture.kind}`,
+      ...(extensionBias > 0 ? [`扩展偏好+${extensionBias}`] : []),
+      ...(dynamicBias !== 0
+        ? [`动态结构${dynamicBias > 0 ? '+' : ''}${dynamicBias.toFixed(1)}`]
+        : []),
+    ];
+
+    const evaluation: LightingCandidateEvaluation = {
       card,
       grade: graded.grade,
+      route: graded.route,
       score,
       mandatory: graded.mandatory === true,
-      reasons: [
-        `档位${graded.grade}`,
-        ...graded.reasons,
-        ...(graded.mandatory === true ? ['五张套约定：强制亮牌'] : []),
-        `姿态${posture.kind}`,
-        ...(extensionBias > 0 ? [`扩展偏好+${extensionBias}`] : []),
-        ...(dynamicBias !== 0
-          ? [`动态结构${dynamicBias > 0 ? '+' : ''}${dynamicBias.toFixed(1)}`]
-          : []),
-      ],
-    });
+      recommendation,
+      heuristic: true,
+      reasons,
+      policyVetoReasons,
+      riskWarnings,
+      effectiveSet,
+      autoReveal,
+    };
+    evaluations.push(evaluation);
+
+    if (gate.allowed && recommendation !== 'forbid') {
+      pool.push(evaluation);
+    } else {
+      notes.push(
+        `${card} ${graded.grade}：${graded.reasons.join('；')}；不亮（${gate.note ?? '策略闸门'}）`,
+      );
+    }
   }
 
-  const reviewed = reviewCombination(candidates, hand);
+  const reviewed = reviewCombination(pool, hand, structure, maxRecommendedCount);
   const selected = reviewed.selected;
+  const selectedCards = selected.map(({ card }) => card);
+  const finalAutoReveal = computeAutoReveal(hand, selectedCards, context);
+  const effectiveSelected = [...selectedCards, ...finalAutoReveal.forcedAutoCards];
+  const handSafety = buildHandSafety(hand, structure);
+  const riskWarnings = [...new Set(evaluations.flatMap(({ riskWarnings: warnings }) => warnings))];
+  const forcedCombinationNotes: string[] = [];
+  if (finalAutoReveal.forcedAutoCards.length > 0) {
+    if (
+      finalAutoReveal.forcedAutoCards.includes(TRANSFORMER) &&
+      !selectedCards.includes(TRANSFORMER)
+    ) {
+      riskWarnings.push('SELF_CAPTURE_X4_RISK');
+      forcedCombinationNotes.push('全亮将自动补亮♣10，需按×4风险复核有效亮牌组合');
+    }
+    if (
+      finalAutoReveal.forcedAutoCards.includes(PIG) &&
+      selectedCards.includes(SHEEP)
+    ) {
+      forcedCombinationNotes.push('全亮将自动补亮♠Q：猪+羊组合需按对手分别收下复核');
+    }
+    if (
+      finalAutoReveal.forcedAutoCards.includes(PIG) &&
+      !selectedCards.includes(PIG)
+    ) {
+      forcedCombinationNotes.push('全亮将自动补亮♠Q：窝猪-400风险需计入有效亮牌集');
+    }
+  }
+
   const reasons = [
-    `V1.5-lite 亮牌：姿态=${posture.kind}，己方=${posture.ownScore}，敌方=${posture.opponentScore}${posture.lateDeal ? '，逼近20副' : ''}`,
-    ...candidates.map(
-      (candidate) => `${candidate.card} ${candidate.grade}: ${candidate.reasons.join('；')}`,
+    `V1.8 亮牌：姿态=${posture.kind}，己方=${posture.ownScore}，敌方=${posture.opponentScore}${posture.lateDeal ? '，逼近20副' : ''}，五张套约定=${fiveCardConvention ? '开' : '关'}`,
+    ...evaluations.map(
+      ({ card, grade, route, reasons: detail }) =>
+        `${cardLabel(card)} ${grade}/${route}: ${detail.join('；')}`,
     ),
     ...notes,
     ...reviewed.reasons,
-    selected.length === 0 ? '结论：不亮' : `结论：亮 ${selected.map(({ card }) => card).join('、')}`,
-    '参数版本：V1.5.1-lite',
+    `自动亮：${finalAutoReveal.certainty}${
+      finalAutoReveal.forcedAutoCards.length > 0
+        ? `，强制补亮${finalAutoReveal.forcedAutoCards.map(cardLabel).join('、')}`
+        : ''
+    }${finalAutoReveal.certainty === 'POSSIBLE' ? '，待概率服务混合自动亮世界（不虚构点估计）' : ''}`,
+    ...forcedCombinationNotes,
+    selected.length === 0
+      ? '结论：不亮'
+      : `结论：亮 ${selectedCards.map(cardLabel).join('、')}`,
+    '参数版本：V1.8-heuristic（L-Grade 启发式，未校准 ΔUtility）',
   ];
 
   return {
-    cards: selected.map(({ card }) => card),
+    candidates: evaluations,
+    selected: selectedCards,
     reasons,
+    posture,
+    fiveCardConvention,
+    maxRecommendedCount,
+    leaderUnknown,
+    heuristic: true,
+    degradedMode: 'NO_UTILITY',
+    autoReveal: finalAutoReveal,
+    effectiveSelected,
+    handSafety,
+    riskWarnings,
+  };
+}
+
+function gradeIsGated(grade: LightGrade, gate: GateResult): boolean {
+  return !gate.allowed && grade !== 'V' && grade !== 'D';
+}
+
+export function chooseLightingV15(
+  hand: readonly CardCode[],
+  context: LightingContext,
+  extension: StrategyExtensionProfile | null = null,
+  options: LightingChoiceOptions = {},
+): LightingDecision {
+  const evaluation = evaluateLightingV15(hand, context, extension, options);
+  return {
+    cards: evaluation.selected,
+    reasons: evaluation.reasons,
+    evaluation: toDomainEvaluation(evaluation),
   };
 }

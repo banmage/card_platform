@@ -8,6 +8,17 @@ import {
 
 export const STRATEGY_PROFILE_SCHEMA_VERSION = 1 as const;
 
+/**
+ * Table/Profile lighting policy (V1.8 §8.7). These knobs are strategy
+ * conventions, never hard rules: they cannot change the legal lighting set.
+ * `fiveCardConvention` is deliberately off by default.
+ */
+export interface LightingPolicyProfile {
+  readonly fiveCardConvention: boolean;
+  /** Product guardrail only; R-20 still allows up to four cards. */
+  readonly maxRecommendedCount?: number;
+}
+
 export interface StrategyExtensionProfile {
   readonly schemaVersion: typeof STRATEGY_PROFILE_SCHEMA_VERSION;
   readonly id: string;
@@ -15,6 +26,7 @@ export interface StrategyExtensionProfile {
   readonly version: string;
   readonly description: string;
   readonly lightingBias: Readonly<Partial<Record<CardCode, number>>>;
+  readonly lightingPolicy?: LightingPolicyProfile;
   readonly playBias: Readonly<{
     preserveKeyCards: number;
     preferLowerRank: number;
@@ -66,6 +78,28 @@ function readPlayBias(value: unknown): StrategyExtensionProfile['playBias'] {
   };
 }
 
+function readLightingPolicy(value: unknown): LightingPolicyProfile {
+  if (!isRecord(value)) throw new TypeError('lightingPolicy must be an object');
+  const allowed = new Set(['fiveCardConvention', 'maxRecommendedCount']);
+  for (const key of Object.keys(value)) {
+    if (!allowed.has(key)) throw new TypeError(`Unsupported lightingPolicy field: ${key}`);
+  }
+  const fiveCardConvention = value.fiveCardConvention ?? false;
+  if (typeof fiveCardConvention !== 'boolean') {
+    throw new TypeError('lightingPolicy.fiveCardConvention must be a boolean');
+  }
+  const rawMax = value.maxRecommendedCount;
+  if (rawMax !== undefined) {
+    if (!Number.isInteger(rawMax) || (rawMax as number) < 1 || (rawMax as number) > 4) {
+      throw new RangeError('lightingPolicy.maxRecommendedCount must be an integer from 1 to 4');
+    }
+  }
+  return {
+    fiveCardConvention,
+    ...(rawMax === undefined ? {} : { maxRecommendedCount: rawMax as number }),
+  };
+}
+
 function readSignalBias(value: unknown): Partial<Record<string, number>> {
   if (!isRecord(value)) throw new TypeError('signalBias must be an object');
   const result: Partial<Record<string, number>> = {};
@@ -99,6 +133,7 @@ export function parseStrategyExtensionProfile(json: string): StrategyExtensionPr
     'version',
     'description',
     'lightingBias',
+    'lightingPolicy',
     'playBias',
     'signalBias',
   ]);
@@ -133,6 +168,9 @@ export function parseStrategyExtensionProfile(json: string): StrategyExtensionPr
     version,
     description,
     lightingBias: Object.freeze(readLightingBias(parsed.lightingBias ?? {})),
+    ...(parsed.lightingPolicy === undefined
+      ? {}
+      : { lightingPolicy: Object.freeze(readLightingPolicy(parsed.lightingPolicy)) }),
     playBias: Object.freeze(readPlayBias(parsed.playBias ?? {})),
     signalBias: Object.freeze(readSignalBias(parsed.signalBias ?? {})),
   });

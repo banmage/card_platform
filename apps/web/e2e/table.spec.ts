@@ -312,6 +312,8 @@ test.describe('phase-1 table vertical slice', () => {
     await page.locator('.welcome-panel').getByRole('button', { name: '新建对局' }).click();
 
     await expect(page.getByText('亮牌阶段')).toBeVisible();
+    await expect(page.locator('.lighting-recommendation-grade')).toContainText(/^L-[SABCDV]$/);
+    await expect(page.locator('.lighting-recommendation-heuristic')).toHaveText('启发式，未校准');
     const selectedLight = page.locator('.hand.pos-S .card-slot.light-selected');
     await expect(selectedLight).toHaveCount(1);
     await expect(selectedLight).toHaveAttribute('title', /羊/);

@@ -1,6 +1,31 @@
-import type { CardCode } from '@card-platform/pig-domain';
+import type { CardCode, Suit } from '@card-platform/pig-domain';
+import type { LightingPosture } from './posture';
 
 export type LightGrade = 'S' | 'A' | 'B' | 'C' | 'D' | 'V';
+
+/** Policy-layer recommendation, separate from hard-rule legality. */
+export type LightingRecommendation =
+  | 'force'
+  | 'recommend'
+  | 'neutral'
+  | 'forbid'
+  | 'not_recommended';
+
+/** V1.8 §8.2/§8.5 route labels used in explanations and route warnings. */
+export type LightingRoute =
+  | 'collectSheep'
+  | 'sellSheep'
+  | 'collectHearts'
+  | 'sellHeartAce'
+  | 'gambleHeartAce'
+  | 'soloTransformer'
+  | 'longTransformer'
+  | 'sellPig'
+  | 'clearSuitPig'
+  | 'singlePigGamble'
+  | 'none';
+
+export type AutoRevealCertainty = 'CERTAIN_AUTO' | 'CERTAIN_NO_AUTO' | 'POSSIBLE';
 
 export interface LightingCandidate {
   readonly card: CardCode;
@@ -8,6 +33,10 @@ export interface LightingCandidate {
   readonly score: number;
   /** Five-card key-suit convention: must survive posture gates and combo review. */
   readonly mandatory?: boolean;
+  readonly route?: LightingRoute;
+  readonly recommendation?: LightingRecommendation;
+  readonly policyVetoReasons?: readonly string[];
+  readonly riskWarnings?: readonly string[];
   readonly reasons: readonly string[];
 }
 
@@ -32,7 +61,68 @@ export interface HandStructure {
   readonly singleSpade: boolean;
 }
 
+/** V1.8 §9.3: auto-reveal effect for the viewer's candidate set. */
+export interface AutoRevealEffect {
+  readonly certainty: AutoRevealCertainty;
+  /** Only non-empty for CERTAIN_AUTO; cards the viewer holds but did not submit. */
+  readonly forcedAutoCards: readonly CardCode[];
+  /**
+   * Only set when a probability is actually derivable from public submission
+   * counts (e.g. the viewer is the last seat to submit). POSSIBLE leaves it
+   * undefined instead of fabricating a point estimate.
+   */
+  readonly autoRevealProbability?: number;
+  readonly ci?: readonly [number, number];
+  readonly submittedCardsByOthers: number;
+  readonly pendingOtherSeats: readonly string[];
+}
+
+/** Structural hand-safety view (V1.8 §6.2); not a probability. */
+export interface SuitSafety {
+  readonly length: number;
+  readonly controls: number;
+  readonly protectedExits: number;
+  readonly middleCards: number;
+  readonly selfCaptureRisk: number;
+}
+
+export interface HandSafetyProfile {
+  readonly global: {
+    readonly selfCaptureRisk: number;
+    readonly forcedCaptureRisk: number;
+    readonly exitFailureRisk: number;
+    readonly middleExposure: number;
+    readonly entryDeficit: number;
+    readonly controlDeficit: number;
+    readonly opponentFullRedPressure: number;
+    readonly varianceExposure: number;
+  };
+  readonly bySuit: Readonly<Record<Suit, SuitSafety>>;
+}
+
+export interface LightingCandidateEvaluation extends LightingCandidate {
+  readonly route: LightingRoute;
+  readonly recommendation: LightingRecommendation;
+  readonly heuristic: true;
+  readonly policyVetoReasons: readonly string[];
+  readonly riskWarnings: readonly string[];
+  /** Candidate set ∪ forced auto-reveal cards for this single candidate. */
+  readonly effectiveSet: readonly CardCode[];
+  readonly autoReveal: AutoRevealEffect;
+}
+
 export interface LightingEvaluation {
-  readonly candidates: readonly LightingCandidate[];
+  readonly candidates: readonly LightingCandidateEvaluation[];
+  readonly selected: readonly CardCode[];
   readonly reasons: readonly string[];
+  readonly posture: LightingPosture;
+  readonly fiveCardConvention: boolean;
+  readonly maxRecommendedCount: number;
+  readonly leaderUnknown: boolean;
+  readonly heuristic: true;
+  readonly degradedMode: 'NO_UTILITY';
+  readonly autoReveal: AutoRevealEffect;
+  readonly effectiveSelected: readonly CardCode[];
+  readonly handSafety: HandSafetyProfile;
+  readonly riskWarnings: readonly string[];
 }

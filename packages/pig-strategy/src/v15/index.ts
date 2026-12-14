@@ -19,7 +19,7 @@ export {
   type AbReport,
   type AbSeedResult,
 } from './ab';
-export { chooseLightingV15 } from './lighting';
+export { chooseLightingV15, evaluateLightingV15, type LightingChoiceOptions } from './lighting';
 export {
   choosePlayV15,
   choosePlayV15WithTrace,

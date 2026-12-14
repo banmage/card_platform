@@ -14,6 +14,47 @@ import type { TeamValues } from './scoring';
 export interface LightingDecision {
   readonly cards: readonly CardCode[];
   readonly reasons: readonly string[];
+  /**
+   * Structured policy-layer detail. Optional so the fallback/baseline strategy
+   * and older callers keep the minimal contract. It never changes legality.
+   */
+  readonly evaluation?: LightingDecisionEvaluation;
+}
+
+export type LightingRecommendation =
+  | 'force'
+  | 'recommend'
+  | 'neutral'
+  | 'forbid'
+  | 'not_recommended';
+
+export type AutoRevealCertainty = 'CERTAIN_AUTO' | 'CERTAIN_NO_AUTO' | 'POSSIBLE';
+
+export interface LightingDecisionEvaluation {
+  readonly heuristic: boolean;
+  readonly lGrade: 'S' | 'A' | 'B' | 'C' | 'D' | 'V' | null;
+  readonly recommendation: LightingRecommendation;
+  readonly posture: string;
+  readonly autoReveal: {
+    readonly certainty: AutoRevealCertainty;
+    readonly forcedAutoCards: readonly CardCode[];
+    readonly autoRevealProbability?: number;
+    readonly ci?: readonly [number, number];
+  };
+  readonly effectiveCards: readonly CardCode[];
+  readonly maxRecommendedCount: number;
+  readonly leaderUnknown: boolean;
+  readonly candidates: readonly {
+    readonly card: CardCode;
+    readonly grade: 'S' | 'A' | 'B' | 'C' | 'D' | 'V';
+    readonly route: string;
+    readonly recommendation: LightingRecommendation;
+    readonly reasons: readonly string[];
+    readonly policyVetoReasons: readonly string[];
+    readonly riskWarnings: readonly string[];
+  }[];
+  readonly riskWarnings: readonly string[];
+  readonly degradedMode?: string;
 }
 
 /**
@@ -28,6 +69,14 @@ export interface LightingContext {
   readonly roundNumber: number;
   readonly dealNumber: number;
   readonly lightingStatus: readonly PublicLightingStatus[];
+  /**
+   * Public first-leader fact. On a round's first deal only the ♠3 holder can
+   * know it; from the second deal on it follows the previous deal's ♠Q
+   * collector. `null` means "not publicly known" and must not be guessed.
+   */
+  readonly firstLeader?: Seat | null;
+  /** Viewer's play order relative to the first leader, if publicly known. */
+  readonly leadOrderPosition?: 1 | 2 | 3 | 4 | null;
 }
 
 export interface PlayDecisionContext {

@@ -5,12 +5,14 @@ import {
   SEATS,
   SHEEP,
   TRANSFORMER,
+  encodeCard,
   type CardCode,
   type Seat,
 } from '../src/cards';
 import { dealHands, shuffleWithDealSeed } from '../src/shuffle';
 import {
   createLightingState,
+  deriveLightingLeaderFacts,
   getOwnLightingSubmission,
   getPublicLightingStatus,
   revealLighting,
@@ -128,5 +130,54 @@ describe('lighting submission and reveal', () => {
       if (!allFour.submissions[seat]) allFour = submitLighting(allFour, seat, []);
     }
     expect(revealLighting(allFour, true).revealedLights?.every(({ isAuto }) => !isAuto)).toBe(true);
+  });
+});
+
+describe('public first-leader facts for lighting', () => {
+  const emptyCaptured = (): Record<Seat, readonly CardCode[]> => ({
+    S: [],
+    E: [],
+    N: [],
+    W: [],
+  });
+
+  it('reveals the first deal leader only to the ♠3 holder', () => {
+    const spade3 = encodeCard('♠', 3);
+    expect(deriveLightingLeaderFacts('S', [spade3], 1, null)).toEqual({
+      firstLeader: 'S',
+      leadOrderPosition: 1,
+    });
+    expect(deriveLightingLeaderFacts('N', [PIG], 1, null)).toEqual({
+      firstLeader: null,
+      leadOrderPosition: null,
+    });
+  });
+
+  it('derives the play order from the previous deal ♠Q collector', () => {
+    const captured = emptyCaptured();
+    captured.E = [PIG];
+    expect(deriveLightingLeaderFacts('S', [PIG], 2, captured)).toEqual({
+      firstLeader: 'E',
+      leadOrderPosition: 4,
+    });
+    expect(deriveLightingLeaderFacts('N', [PIG], 2, captured)).toEqual({
+      firstLeader: 'E',
+      leadOrderPosition: 2,
+    });
+    expect(deriveLightingLeaderFacts('E', [PIG], 2, captured)).toEqual({
+      firstLeader: 'E',
+      leadOrderPosition: 1,
+    });
+  });
+
+  it('stays unknown when the previous collector is unavailable', () => {
+    expect(deriveLightingLeaderFacts('S', [PIG], 2, emptyCaptured())).toEqual({
+      firstLeader: null,
+      leadOrderPosition: null,
+    });
+    expect(deriveLightingLeaderFacts('S', [PIG], 2, null)).toEqual({
+      firstLeader: null,
+      leadOrderPosition: null,
+    });
   });
 });

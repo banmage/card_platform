@@ -5,6 +5,7 @@ import {
   SHEEP,
   TRANSFORMER,
   assertDeckComplete,
+  encodeCard,
   type CardCode,
   type Seat,
 } from './cards';
@@ -155,6 +156,45 @@ export function getPublicLightingStatus(state: LightingState): PublicLightingSta
       count: submission?.cards.length ?? 0,
     };
   });
+}
+
+export interface LightingLeaderFacts {
+  readonly firstLeader: Seat | null;
+  readonly leadOrderPosition: 1 | 2 | 3 | 4 | null;
+}
+
+/**
+ * Derive only the publicly knowable first-leader facts for the lighting phase.
+ *
+ * - A round's first deal: the viewer knows the lead only when holding ♠3.
+ * - Later deals: the previous deal's ♠Q collector leads (R-13). The collector
+ *   is public, so the whole play order is public too.
+ *
+ * The engine's internal `leaderSeat` must not be used here: on a first deal it
+ * would reveal who holds ♠3, which is hidden information.
+ */
+export function deriveLightingLeaderFacts(
+  seat: Seat,
+  hand: readonly CardCode[],
+  dealNumber: number,
+  previousDealCaptured: Readonly<Record<Seat, readonly CardCode[]>> | null,
+): LightingLeaderFacts {
+  if (dealNumber <= 1) {
+    if (hand.includes(encodeCard('♠', 3))) {
+      return { firstLeader: seat, leadOrderPosition: 1 };
+    }
+    return { firstLeader: null, leadOrderPosition: null };
+  }
+  if (!previousDealCaptured) {
+    return { firstLeader: null, leadOrderPosition: null };
+  }
+  const leader = SEATS.find((candidate) => previousDealCaptured[candidate].includes(PIG));
+  if (!leader) return { firstLeader: null, leadOrderPosition: null };
+  const offset = (SEATS.indexOf(seat) - SEATS.indexOf(leader) + SEATS.length) % SEATS.length;
+  return {
+    firstLeader: leader,
+    leadOrderPosition: (offset + 1) as 1 | 2 | 3 | 4,
+  };
 }
 
 export function revealLighting(
