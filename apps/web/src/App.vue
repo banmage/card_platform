@@ -1506,7 +1506,6 @@ watch(singleLegalCardKey, () => {
     </div>
     <header class="page-header" :class="{ 'has-game': gameState }">
       <div class="brand">
-        <p class="eyebrow">GONGZHU · SINGLE PLAYER</p>
         <h1>
           <button
             class="brand-home-button"
@@ -1514,7 +1513,7 @@ watch(singleLegalCardKey, () => {
             title="返回开始的设置页面"
             @click="returnToStart"
           >
-            拱猪游戏
+            拱猪🐷GongZhu
           </button>
         </h1>
       </div>
@@ -1534,19 +1533,8 @@ watch(singleLegalCardKey, () => {
         <span class="header-phase">{{ phaseLabel }}</span>
         <span class="header-message">{{ gameState.message }}</span>
       </div>
-      <div v-else class="home-nav" aria-label="主页导航">
-        <template v-if="homeView === 'play'">
-          <span class="build-status">MVP 可玩</span>
-          <button
-            class="header-tool-button"
-            type="button"
-            @click="openManage('systems')"
-          >
-            策略与信号
-          </button>
-        </template>
+      <div v-else-if="homeView !== 'play'" class="home-nav" aria-label="主页导航">
         <button
-          v-else
           class="header-tool-button"
           type="button"
           @click="closeManage"
@@ -1742,17 +1730,6 @@ watch(singleLegalCardKey, () => {
                     : '新建对局'
               }}
             </button>
-            <div class="start-links">
-              <button
-                class="header-tool-button welcome-import-button"
-                type="button"
-                :disabled="gameBusy"
-                title="选择导出的牌局 JSON，进行亮牌与出牌试打"
-                @click="chooseImportFile"
-              >
-                导入牌局试打
-              </button>
-            </div>
           </div>
 
           <div class="team-config">
@@ -1893,13 +1870,13 @@ watch(singleLegalCardKey, () => {
       <section class="home-categories" aria-label="功能分类">
         <article class="home-category">
           <button class="home-category-button" type="button" @click="openManage('systems')">
-            管理策略与信号
+            策略与信号
           </button>
           <p>策略决定怎么打，信号决定怎么读或表达；任何编辑都会生成新版本。</p>
         </article>
         <article class="home-category">
           <button class="home-category-button" type="button" @click="openManage('parameters')">
-            配置参数化策略
+            策略配置
           </button>
           <p>维护参数包、Profile revision 与下局绑定，用于实验与快速调参。</p>
         </article>
@@ -1908,6 +1885,18 @@ watch(singleLegalCardKey, () => {
             策略训练
           </button>
           <p>A/B 交换南北重打同一副牌，记录冻结的策略与信号快照。</p>
+        </article>
+        <article class="home-category">
+          <button
+            class="home-category-button"
+            type="button"
+            :disabled="gameBusy"
+            title="选择导出的牌局 JSON，进行亮牌与出牌分析"
+            @click="chooseImportFile"
+          >
+            牌局分析
+          </button>
+          <p>导入导出的牌局 JSON，进行亮牌与出牌分析。</p>
         </article>
       </section>
     </template>

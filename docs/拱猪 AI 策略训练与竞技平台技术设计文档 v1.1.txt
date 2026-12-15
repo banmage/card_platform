@@ -12,7 +12,7 @@
 | v0.1~v0.3 | 六子系统、裁判/策略分离、Game Kernel + Game Plugin、通用对局模型、InformationPolicy、多版本体系 |
 | v0.3.1 | 双业务体系、完整插件契约、字段级信息授权、编译期注册、策略重演基线、WASI 具体化、部署拓扑、监控、PLAT-23~33 |
 | v1.0 | 修复交叉引用、matchPair 可变副数（全局 seedSet）、canonicalizeAction、统一过滤管道、requestId/actionHash、decisionSeed 仅 DECIDE 传策略、回退链、VersionBinding、验收分级、沙箱分阶段 |
-| **v1.1** | ① **seedSet 按局分配**（Round k 从 `seedSet[k][0]` 起），解决局边界错位；② `canonicalize` 拆为无状态纯语法 + 插件 `validateAction`，策略侧错误脱敏；③ `decisionPoint` 格式定义、含 `matchId`、`secretDecisionKey` 每场独立；④ delta 投递语义、`deltaFromSeq/deltaToSeq`、新实例强制 FULL；⑤ 暗亮“已提交数量”引 R-22、`TEAM_ONLY` MVP 拒绝、`fallbackStatus` 枚举；⑥ 交叉引用修正；⑦ MVP 减负：CRL/密钥管理移 V1、加“MVP 简化判据”列、SLO 标暂定；⑧ 快照加密与计时恢复；⑨ 基线 AI 始终 FULL/成本单独/版本保留；⑩ 事件字段可见性、版本范围语义、术语区分“搭档/团队” |
+| **v1.1** | ① **seedSet 按局分配**（Round k 从 `seedSet[k][0]` 起），解决局边界错位；② `canonicalize` 拆为无状态纯语法 + 插件 `validateAction`，策略侧错误脱敏；③ `decisionPoint` 格式定义、含 `matchId`、`secretDecisionKey` 每场独立；④ delta 投递语义、`deltaFromSeq/deltaToSeq`、新实例强制 FULL；⑤ 暗亮提交可见性按隐藏口径、`TEAM_ONLY` MVP 拒绝、`fallbackStatus` 枚举；⑥ 交叉引用修正；⑦ MVP 减负：CRL/密钥管理移 V1、加“MVP 简化判据”列、SLO 标暂定；⑧ 快照加密与计时恢复；⑨ 基线 AI 始终 FULL/成本单独/版本保留；⑩ 事件字段可见性、版本范围语义、术语区分“搭档/团队” |
 | **v1.1-r1（评审修订）** | ① 拆分 `FALLBACK_BASELINE` 与 `DEFAULT` 两种角色；② `VersionBinding`/`DecisionRecord` 增加 `profileRevisionId`、`paramsHash`、`engineKind`、`interpreterApiVersion`、`interpreterVersion`；③ 补充 `disable`/`uninstall`/`purge` 卸载语义与引用计数；④ 引入 `declarative` 纯数据策略包，`strategy.wasm` 不再强制；⑤ `requestId` 改由 Runtime/Action Gateway 分配；⑥ 亮牌回退优先空集，否则规范最小合法项；⑦ 修正 `roundIndex` 与 `seedSet[k]` 下标映射；⑧ 训练/评估请求使用 `StrategyRef`，支持同包不同 Profile 对比 |
 
 ---
@@ -388,8 +388,8 @@ EventFieldVisibility
 | 他人手牌具体牌 | REFEREE_ONLY | R-111 |
 | 他人手牌张数 | PUBLIC | 公开可数 |
 | 已出牌、已收牌、已亮牌 | PUBLIC | R-35~R-37 |
-| 暗亮阶段“已提交数量/牌背” | PUBLIC | **R-22 明确**：“其他玩家只能看到已提交数量/牌背” |
-| 暗亮具体牌种 | OWNER_ONLY（提交者） | R-22 |
+| 暗亮阶段他人提交存在性/数量/牌背 | HIDDEN | 隐私口径：统一揭晓前不可见（硬规则 v1.0.2 R-21） |
+| 暗亮具体牌种 | OWNER_ONLY（提交者） | 硬规则 v1.0.2 R-21 |
 | `dealSeed`、牌堆顺序 | REFEREE_ONLY | R-111 |
 
 ### 6.8 `originalHand`、训练数据与 `litCards` 拆分
@@ -1071,7 +1071,7 @@ v1.1 在 v1.0 基础上修复 P0/P1 关键项：
 2. **canonicalize 拆分**：无状态纯语法 `canonicalize(action)` + 插件 `validateAction`；策略 SDK 复用；策略侧错误脱敏。
 3. **decisionPoint 格式**：含 `matchId`/`roundIndex`/`boardIndex`/`phase`/`trickIndex?`/`seat`/`purpose`；`secretDecisionKey` 每场独立。
 4. **delta 投递语义**：自上次成功调用以来全部事件；`deltaFromSeq`/`deltaToSeq` 写入 `DecisionRecord`；新实例首次 `FULL`。
-5. **P0-5 核对**：暗亮“已提交数量/牌背”PUBLIC 引 R-22；`TEAM_ONLY` MVP 拒绝非空；`fallbackStatus` 枚举。
+5. **P0-5 核对**：暗亮阶段他人提交存在性/数量/牌背按隐藏口径，仅本人可见自己的提交；`TEAM_ONLY` MVP 拒绝非空；`fallbackStatus` 枚举。
 6. **交叉引用修正**：补第 8、12 章；14.5→14.4；恢复位置列。
 7. **MVP 减负**：CRL/密钥管理移 V1；MVP 只 checksum + 本地签名；加 MVP 简化判据列；SLO 标暂定。
 8. **快照加密与计时恢复**：快照服务端加密、仅裁判/审计访问；恢复后重新发起调用并重置墙钟保护，确定性预算不受影响。

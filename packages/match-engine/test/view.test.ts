@@ -28,6 +28,43 @@ describe('projectMatchView information isolation', () => {
     expect(observer.hand).toBeNull();
   });
 
+  it('masks lighting submissions per viewer until the reveal', async () => {
+    const controller = await MatchController.create({
+      mode: 'MULTI_SEAT',
+      seed: SEED,
+      humanSeats: ['S', 'E'],
+    });
+    controller.submitLighting('S', []);
+    const state = controller.state;
+    expect(state.phase).toBe('LIGHTING');
+
+    const south = projectMatchView(
+      { state, lightingStatus: controller.lightingStatusFor('S') },
+      { kind: 'SEAT', seat: 'S' },
+    );
+    const east = projectMatchView(
+      { state, lightingStatus: controller.lightingStatusFor('E') },
+      { kind: 'SEAT', seat: 'E' },
+    );
+    const observer = projectMatchView(
+      { state, lightingStatus: controller.lightingStatusFor(null) },
+      { kind: 'OBSERVER' },
+    );
+
+    expect(south.lightingStatus.find((entry) => entry.seat === 'S')?.submitted).toBe(true);
+    expect(
+      south.lightingStatus
+        .filter((entry) => entry.seat !== 'S')
+        .every((entry) => !entry.submitted && entry.count === 0),
+    ).toBe(true);
+    expect(
+      east.lightingStatus.every((entry) => !entry.submitted && entry.count === 0),
+    ).toBe(true);
+    expect(
+      observer.lightingStatus.every((entry) => !entry.submitted && entry.count === 0),
+    ).toBe(true);
+  });
+
   it('withholds original deal hands and deal seeds before match end', async () => {
     const controller = await lightingState();
     const view = projectMatchView(

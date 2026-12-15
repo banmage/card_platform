@@ -109,6 +109,48 @@ describe('dynamic analysis dialog view', () => {
     expect(total).toBeCloseTo(1, 5);
   });
 
+
+  it('builds the 39-card style external table, seat outlook and void matrix', () => {
+    const view = buildDynamicAnalysisView(stateWith());
+    expect(view).not.toBeNull();
+    if (view === null) return;
+
+    expect(view.externalCards).toHaveLength(47);
+    expect(view.counts.externalPlayed).toBe(1);
+    expect(view.counts.externalTotal).toBe(47);
+    expect(view.counts.externalKey).toBe(2);
+    expect(view.externalCards.some((row) => row.card === SHEEP)).toBe(false);
+    expect(view.externalCards.some((row) => row.card === TRANSFORMER)).toBe(false);
+    expect(view.externalCards.some((row) => row.card === SPADE_A)).toBe(false);
+
+    const pig = view.externalCards.find((row) => row.card === PIG);
+    expect(pig?.isKey).toBe(true);
+    expect(pig?.statusLabel).toBe('已亮·东·未打出');
+    expect(pig?.mostLikely).toBe('东');
+    expect(pig?.probabilities.find((entry) => entry.seat === 'E')?.probability).toBe(1);
+    expect(pig?.firstLead).toBe('已解除');
+
+    expect(view.seatOutlooks.map((row) => row.seat)).toEqual(['S', 'E', 'N', 'W']);
+    const east = view.seatOutlooks.find((row) => row.seat === 'E');
+    const south = view.seatOutlooks.find((row) => row.seat === 'S');
+    expect(east?.pig).toBe(1);
+    expect(south?.pig).toBe(0);
+    for (const row of view.seatOutlooks) {
+      percentRange(row.fullHearts.value);
+      percentRange(row.slam.value);
+      expect(row.heartsNegative).toBeLessThanOrEqual(0);
+    }
+
+    expect(view.voidMatrix).toHaveLength(4);
+    expect(view.voidMatrix.every((row) => row.cells.length === 3)).toBe(true);
+    expect(view.myHandGroups).toHaveLength(4);
+    expect(view.reveal.activeCount).toBe(1);
+    expect(view.reveal.autoCount).toBe(0);
+    expect(view.reveal.totalCount).toBe(1);
+    expect(view.reveal.allLit).toBe(false);
+    expect(view.firstLeadBySuit.find((row) => row.suit === '♠')?.released).toBe(true);
+  });
+
   it('returns null outside the play phase or without an own hand', () => {
     expect(buildDynamicAnalysisView(stateWith({ phase: 'LIGHTING' }))).toBeNull();
     expect(buildDynamicAnalysisView(stateWith({ hand: [] }))).toBeNull();

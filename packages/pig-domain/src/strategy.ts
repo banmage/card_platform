@@ -58,8 +58,13 @@ export interface LightingDecisionEvaluation {
 }
 
 /**
- * Public lighting-phase observation. Contains no hidden hands and no other
- * players' unrevealed cards. `lightingStatus` is the public submission status.
+ * Receiver-facing lighting-phase observation. Contains no hidden hands and no
+ * other players' unrevealed cards.
+ *
+ * `lightingStatus` is seat-projected: while lighting is hidden it exposes only
+ * the viewer's own submission, with every other seat reported as not submitted
+ * and zero cards. Never reconstruct or guess another seat's submission from
+ * this field.
  */
 export interface LightingContext {
   readonly seat: Seat;

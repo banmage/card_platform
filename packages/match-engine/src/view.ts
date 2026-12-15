@@ -16,6 +16,11 @@ export interface MatchViewSource {
   readonly actionDeadline?: number | null;
   /** Stable id of the open decision for the viewed seat, if any. */
   readonly decisionId?: string | null;
+  /**
+   * Seat-projected lighting submission status. Callers with authoritative
+   * access must pass this so hidden submissions are not copied from `state`.
+   */
+  readonly lightingStatus?: MatchGameState['lightingStatus'];
 }
 
 /**
@@ -129,7 +134,7 @@ export function projectMatchView(source: MatchViewSource, viewer: MatchViewer): 
     strategyId: state.strategyId,
     strategyVersion: state.strategyVersion,
     strategyConfigurationHash: state.strategyConfigurationHash,
-    lightingStatus: state.lightingStatus,
+    lightingStatus: source.lightingStatus ?? state.lightingStatus,
     lastDecision: state.lastDecision,
     actionDeadline: source.actionDeadline ?? null,
     decisionId: source.decisionId ?? null,

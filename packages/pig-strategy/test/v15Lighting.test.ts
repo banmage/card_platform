@@ -9,7 +9,7 @@ import {
   type LightingContext,
   type TeamValues,
 } from '@card-platform/pig-domain';
-import { chooseLightingV15 } from '../src/v15/lighting';
+import { chooseLightingV15, evaluateLightingV15 } from '../src/v15/lighting';
 import { evaluateLightingPosture } from '../src/v15/posture';
 import { createStrategySession } from '../src/strategySession';
 import { MatchController } from '@card-platform/pig-domain';
@@ -559,49 +559,42 @@ describe('V1.8 route, auto-reveal and guardrail behaviour', () => {
     ).toEqual([HEART_A]);
   });
 
-  it('marks the auto-reveal three states and exposes forced cards (L-AC-06~08)', () => {
+  it('derives auto reveal only from the viewer candidate under hidden lighting (L-AC-06~08)', () => {
     const hand = [SHEEP, PIG, C('♦', 14), C('♦', 13), C('♦', 12), C('♦', 2), C('♦', 3),
       C('♠', 2), C('♠', 3), C('♠', 4), C('♥', 2), C('♥', 3), C('♣', 2)];
 
-    const autoCtx: LightingContext = {
+    const hidden: LightingContext = {
       ...ctx(),
+      lightingStatus: [
+        { seat: 'S', submitted: false, count: 0 },
+        { seat: 'E', submitted: false, count: 0 },
+        { seat: 'N', submitted: false, count: 0 },
+        { seat: 'W', submitted: false, count: 0 },
+      ],
+    };
+    const hiddenEval = evaluateLightingV15(hand, hidden);
+    expect(hiddenEval.autoReveal.certainty).toBe('POSSIBLE');
+    expect(hiddenEval.autoReveal.forcedAutoCards).toEqual([]);
+    expect(hiddenEval.autoReveal.autoRevealProbability).toBeUndefined();
+    expect(hiddenEval.autoReveal.ci).toEqual([0, 1]);
+    expect(hiddenEval.autoReveal.submittedCardsByOthers).toBe(0);
+    expect([...hiddenEval.autoReveal.pendingOtherSeats].sort()).toEqual(['E', 'N', 'W']);
+
+    // A context that still carries other-seat counts (a stale or buggy caller)
+    // must not change any auto-reveal output.
+    const leaky: LightingContext = {
+      ...hidden,
       lightingStatus: [
         { seat: 'S', submitted: false, count: 0 },
         { seat: 'E', submitted: true, count: 1 },
         { seat: 'N', submitted: true, count: 1 },
-        { seat: 'W', submitted: true, count: 0 },
+        { seat: 'W', submitted: true, count: 1 },
       ],
     };
-    const auto = chooseLightingV15(hand, autoCtx);
-    expect(auto.evaluation?.autoReveal.certainty).toBe('CERTAIN_AUTO');
-    expect(auto.evaluation?.autoReveal.forcedAutoCards).toEqual([PIG]);
-    expect(auto.evaluation?.effectiveCards).toEqual(expect.arrayContaining([SHEEP, PIG]));
-
-    const noAutoCtx: LightingContext = {
-      ...ctx(),
-      lightingStatus: [
-        { seat: 'S', submitted: false, count: 0 },
-        { seat: 'E', submitted: true, count: 0 },
-        { seat: 'N', submitted: true, count: 0 },
-        { seat: 'W', submitted: true, count: 0 },
-      ],
-    };
-    expect(chooseLightingV15(hand, noAutoCtx).evaluation?.autoReveal.certainty)
-      .toBe('CERTAIN_NO_AUTO');
-
-    const possibleCtx: LightingContext = {
-      ...ctx(),
-      lightingStatus: [
-        { seat: 'S', submitted: false, count: 0 },
-        { seat: 'E', submitted: true, count: 1 },
-        { seat: 'N', submitted: false, count: 0 },
-        { seat: 'W', submitted: true, count: 0 },
-      ],
-    };
-    const possible = chooseLightingV15(hand, possibleCtx).evaluation?.autoReveal;
-    expect(possible?.certainty).toBe('POSSIBLE');
-    expect(possible?.autoRevealProbability).toBeUndefined();
-    expect(possible?.ci).toEqual([0, 1]);
+    const leakyEval = evaluateLightingV15(hand, leaky);
+    expect(leakyEval.autoReveal).toEqual(hiddenEval.autoReveal);
+    // Hidden lighting can never prove "no auto reveal" either.
+    expect(leakyEval.autoReveal.certainty).not.toBe('CERTAIN_NO_AUTO');
   });
 
   it('downgrades a single ♠Q in the second/third seat and keeps null un-downgraded', () => {

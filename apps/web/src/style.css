@@ -203,19 +203,6 @@ button:disabled {
   letter-spacing: 0.12em;
 }
 
-.start-links {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.start-links .header-tool-button,
-.start-links .training-launch-button {
-  flex: 1;
-  min-height: 36px;
-  justify-content: center;
-}
-
 .inline-link {
   border: 0;
   background: transparent;
@@ -343,7 +330,7 @@ button:disabled {
 
 .home-categories {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 14px;
   margin: 0 0 18px;
 }
@@ -780,10 +767,6 @@ button:disabled {
   color: #b1612a;
 }
 
-.welcome-import-button {
-  width: 100%;
-}
-
 .training-launch-button {
   min-height: 42px;
   width: 100%;
@@ -1059,16 +1042,6 @@ h1 {
   border-radius: 4px;
   outline: 3px solid #78a989;
   outline-offset: 3px;
-}
-
-.build-status {
-  border: 1px solid #d5e4d8;
-  border-radius: 999px;
-  background: #e7f1e8;
-  color: #27623e;
-  padding: 8px 13px;
-  font-size: 12px;
-  font-weight: 700;
 }
 
 .welcome-panel {

@@ -341,6 +341,7 @@ export class MatchRuntime {
       {
         state: this.controller.state,
         hands: this.controller.authoritativeHands(),
+        lightingStatus: this.controller.lightingStatusFor(seat),
         ...(decision ? { actionDeadline: decision.actionDeadline, decisionId: decision.decisionId } : {}),
       },
       { kind: 'SEAT', seat },
@@ -349,7 +350,11 @@ export class MatchRuntime {
 
   viewForObserver(): MatchView {
     return projectMatchView(
-      { state: this.controller.state, hands: this.controller.authoritativeHands() },
+      {
+        state: this.controller.state,
+        hands: this.controller.authoritativeHands(),
+        lightingStatus: this.controller.lightingStatusFor(null),
+      },
       { kind: 'OBSERVER' },
     );
   }
@@ -375,7 +380,7 @@ export class MatchRuntime {
       wins: state.wins,
       roundNumber: state.roundNumber,
       dealNumber: state.dealNumber,
-      lightingStatus: state.lightingStatus,
+      lightingStatus: this.controller.lightingStatusFor(seat),
       ...leaderFacts,
     };
   }
@@ -405,7 +410,7 @@ export class MatchRuntime {
       playedCards: state.playedCards,
       handCounts: state.handCounts,
       leaderSeat: state.leaderSeat,
-      lightingStatus: state.lightingStatus,
+      lightingStatus: this.controller.lightingStatusFor(seat),
       revealedLights: state.litCards,
     };
   }
@@ -445,8 +450,7 @@ export class MatchRuntime {
 
     try {
       if (state.phase === 'LIGHTING') {
-        const submitted = state.lightingStatus.find((entry) => entry.seat === seat)?.submitted;
-        if (submitted) {
+        if (this.controller.hasSubmittedLighting(seat)) {
           failProtocol('INVALID_ACTION', `Seat ${seat} has already submitted lighting`);
         }
         const choice = strategy.chooseLighting(hand, this.buildLightingContext(seat));
@@ -581,10 +585,7 @@ export class MatchRuntime {
       let changed = false;
       for (const seat of this.controller.humanSeatList) {
         if (this.controller.state.phase !== 'LIGHTING') break;
-        const submitted = this.controller.state.lightingStatus.find(
-          (entry) => entry.seat === seat,
-        )?.submitted;
-        if (submitted) continue;
+        if (this.controller.hasSubmittedLighting(seat)) continue;
         const decision = this.ensureDecision(seat, now);
         if (!decision || decision.settledBy !== null) continue;
         if (now >= decision.actionDeadline) {
@@ -661,8 +662,7 @@ export class MatchRuntime {
     const state = this.controller.state;
     if (!this.controller.humanSeatList.includes(seat)) return null;
     if (state.phase === 'LIGHTING') {
-      const submitted = state.lightingStatus.find((entry) => entry.seat === seat)?.submitted;
-      if (submitted) return null;
+      if (this.controller.hasSubmittedLighting(seat)) return null;
       return {
         key: `light:${state.roundNumber}:${state.dealNumber}:${seat}`,
         timeoutMs: this.lightingTimeoutMs,
@@ -754,8 +754,7 @@ export class MatchRuntime {
   ): Promise<void> {
     const state = this.controller.state;
     if (state.phase === 'LIGHTING') {
-      const submitted = state.lightingStatus.find((entry) => entry.seat === seat)?.submitted;
-      if (submitted) {
+      if (this.controller.hasSubmittedLighting(seat)) {
         this.control.timeoutDecision(seat, decision.decisionId, now, {
           phase: 'LIGHTING',
           applied: false,

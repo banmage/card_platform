@@ -19,7 +19,7 @@ import {
   assertLightingDecisionIsLegal,
   createLightingState,
   deriveLightingLeaderFacts,
-  getPublicLightingStatus,
+  getLightingStatusForViewer,
   revealLighting,
   submitLighting,
   type LightingState,
@@ -472,6 +472,7 @@ export class MatchController {
   private readonly humanSeats: ReadonlySet<Seat>;
   private readonly primaryStrategy: StrategySession;
   private readonly autoCompleteFastFinish: boolean;
+  private readonly lightingViewer: Seat | null;
   private fastFinishInProgress = false;
   private lightingState: LightingState;
   private trial: {
@@ -498,6 +499,11 @@ export class MatchController {
     this.primaryStrategy = strategies.S;
     this.lightingState = lightingState;
     this.autoCompleteFastFinish = autoCompleteFastFinish;
+    // The client-only web table has a single human seat. When multiple humans
+    // share a controller (server mode), no shared viewer exists and the wire
+    // projection masks lighting submissions per seat.
+    this.lightingViewer =
+      humanSeats.size === 1 ? ([...humanSeats][0] ?? null) : null;
     this.trial = trial;
   }
 
@@ -824,6 +830,19 @@ export class MatchController {
     return this.strategies[seat];
   }
 
+  /**
+   * Receiver-facing lighting submission status. Other seats stay hidden until
+   * the reveal; pass `null` for an observer view.
+   */
+  lightingStatusFor(seat: Seat | null): PublicLightingStatus[] {
+    return getLightingStatusForViewer(this.lightingState, seat);
+  }
+
+  /** Authoritative duplicate-submit guard; never use the masked state for this. */
+  hasSubmittedLighting(seat: Seat): boolean {
+    return this.lightingState.submissions[seat] !== undefined;
+  }
+
   submitHumanLighting(cards: readonly CardCode[]): MatchGameState {
     return this.submitLighting('S', cards);
   }
@@ -833,7 +852,7 @@ export class MatchController {
     if (!this.humanSeats.has(seat)) {
       throw new Error(`Seat ${seat} is not controlled by a human`);
     }
-    if (this.currentState.lightingStatus.find((entry) => entry.seat === seat)?.submitted) {
+    if (this.lightingState.submissions[seat] !== undefined) {
       throw new Error(`Seat ${seat} has already submitted lighting`);
     }
     this.commitLighting(seat, cards);
@@ -893,7 +912,8 @@ export class MatchController {
       wins: state.wins,
       roundNumber: state.roundNumber,
       dealNumber: state.dealNumber,
-      lightingStatus: getPublicLightingStatus(this.lightingState),
+      // Each seat only sees its own submission while lighting is hidden.
+      lightingStatus: getLightingStatusForViewer(this.lightingState, seat),
       ...leaderFacts,
     };
   }
@@ -927,7 +947,7 @@ export class MatchController {
         ]),
       ) as Record<Seat, number>,
       leaderSeat: state.leaderSeat,
-      lightingStatus: state.lightingStatus,
+      lightingStatus: getLightingStatusForViewer(this.lightingState, seat),
       revealedLights: state.litCards,
     };
   }
@@ -1186,7 +1206,7 @@ export class MatchController {
       strategyId: args.primaryStrategy.strategyId,
       strategyVersion: args.primaryStrategy.strategyVersion,
       strategyConfigurationHash: args.primaryStrategy.configurationHash,
-      lightingStatus: getPublicLightingStatus(lightingState),
+      lightingStatus: getLightingStatusForViewer(lightingState, null),
       lastDecision: null,
       message: `试打：第 ${args.setup.roundNumber} 局 · 第 ${args.setup.dealNumber} 副：提交亮牌`,
       matchResult: null,
@@ -1248,7 +1268,7 @@ export class MatchController {
       strategyId: args.primaryStrategy.strategyId,
       strategyVersion: args.primaryStrategy.strategyVersion,
       strategyConfigurationHash: args.primaryStrategy.configurationHash,
-      lightingStatus: getPublicLightingStatus(lightingState),
+      lightingStatus: getLightingStatusForViewer(lightingState, null),
       lastDecision: null,
       message: `第 ${args.roundNumber} 局 · 第 ${args.dealNumber} 副：提交亮牌`,
       matchResult: null,
@@ -1261,7 +1281,7 @@ export class MatchController {
     this.lightingState = submitLighting(this.lightingState, seat, cards);
     this.currentState = {
       ...state,
-      lightingStatus: getPublicLightingStatus(this.lightingState),
+      lightingStatus: getLightingStatusForViewer(this.lightingState, this.lightingViewer),
       message: `第 ${state.roundNumber} 局 · 第 ${state.dealNumber} 副：亮牌已提交`,
     };
   }
@@ -1275,11 +1295,15 @@ export class MatchController {
         this.buildLightingContext(seat),
       );
       this.lightingState = submitLighting(this.lightingState, seat, decision.cards);
-      // Refresh public status after every submission so later AI seats see the
-      // latest public submission count rather than the pre-loop snapshot.
+      // Refresh the projected status after every submission. Later AI seats
+      // rebuild their context through the seat projection, so this never leaks
+      // an earlier seat's submission.
       this.currentState = {
         ...this.currentState,
-        lightingStatus: getPublicLightingStatus(this.lightingState),
+        lightingStatus: getLightingStatusForViewer(
+          this.lightingState,
+          this.lightingViewer,
+        ),
       };
     }
   }
@@ -1301,7 +1325,10 @@ export class MatchController {
       this.lightingState = submitLighting(this.lightingState, seat, cards);
       this.currentState = {
         ...this.currentState,
-        lightingStatus: getPublicLightingStatus(this.lightingState),
+        lightingStatus: getLightingStatusForViewer(
+          this.lightingState,
+          this.lightingViewer,
+        ),
       };
     }
   }
@@ -1320,7 +1347,10 @@ export class MatchController {
         this.lightingState = submitLighting(this.lightingState, seat, []);
         this.currentState = {
           ...this.currentState,
-          lightingStatus: getPublicLightingStatus(this.lightingState),
+          lightingStatus: getLightingStatusForViewer(
+            this.lightingState,
+            this.lightingViewer,
+          ),
         };
       }
       return;
@@ -1339,7 +1369,10 @@ export class MatchController {
       this.lightingState = submitLighting(this.lightingState, seat, cards);
       this.currentState = {
         ...this.currentState,
-        lightingStatus: getPublicLightingStatus(this.lightingState),
+        lightingStatus: getLightingStatusForViewer(
+          this.lightingState,
+          this.lightingViewer,
+        ),
       };
     }
   }
@@ -1351,6 +1384,10 @@ export class MatchController {
       ...this.currentState,
       phase: 'PLAYING',
       litCards: this.lightingState.revealedLights ?? [],
+      lightingStatus: getLightingStatusForViewer(
+        this.lightingState,
+        this.lightingViewer,
+      ),
       turnSeat: this.currentState.leaderSeat,
       message: `第 ${this.currentState.roundNumber} 局 · 第 ${this.currentState.dealNumber} 副：开始出牌`,
     };

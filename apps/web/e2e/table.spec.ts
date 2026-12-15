@@ -11,7 +11,7 @@ async function openSystemManager(
   page: import('@playwright/test').Page,
   tab: 'systems' | 'parameters' = 'systems',
 ): Promise<void> {
-  await page.getByRole('button', { name: '策略与信号', exact: true }).click();
+  await page.getByRole('button', { name: '策略与信号' }).click();
   if (tab === 'parameters') {
     await page.getByRole('tab', { name: '参数化策略' }).click();
   }
@@ -167,7 +167,7 @@ test.describe('phase-1 table vertical slice', () => {
     await expect(page.locator('.seat-north .seat-info-tip')).toContainText('影响选牌');
 
     // Publishing a new version affects the next match, never the frozen one.
-    await page.getByRole('button', { name: '拱猪游戏' }).click();
+    await page.getByRole('button', { name: '拱猪🐷GongZhu' }).click();
     await expect(page.getByRole('heading', { name: '开始一场拱猪' })).toBeVisible();
     await openSystemManager(page);
     await panel.getByRole('tab', { name: '信号系统' }).click();
@@ -290,6 +290,11 @@ test.describe('phase-1 table vertical slice', () => {
     await page.goto(`/?seed=${FIXED_SEED}`);
     await page.locator('.welcome-panel').getByRole('button', { name: '新建对局' }).click();
     await expect(page.getByText('亮牌阶段')).toBeVisible();
+    // Hidden lighting: no seat may expose a submission, a lit card or a card
+    // back before the atomic reveal.
+    await expect(page.locator('.seat-lit-cards')).toHaveCount(0);
+    await expect(page.locator('.lit-card')).toHaveCount(0);
+    await expect(page.getByText('已亮', { exact: true })).toHaveCount(0);
     await page.getByRole('button', { name: '不亮' }).click();
     await expect(page.getByText('出牌阶段')).toBeVisible();
     // Wait until the AI turn loop settles on the human decision point; this
@@ -338,6 +343,27 @@ test.describe('phase-1 table vertical slice', () => {
     await expect(tip.locator('.recommendation-tip-headline')).not.toBeEmpty();
     // 详细视角已移到「动态分析」弹窗，牌桌气泡只保留卡牌与一句结论。
     await expect(page.getByRole('button', { name: '动态分析' })).toBeVisible();
+  });
+
+  test('opens the dynamic holding analysis with external cards and seat outlooks', async ({ page }) => {
+    const seed = '0'.repeat(62) + '23';
+    await page.goto(`/?seed=${seed}`);
+    await page.locator('.welcome-panel').getByRole('button', { name: '新建对局' }).click();
+    await expect(page.getByText('亮牌阶段')).toBeVisible();
+    await page.getByRole('button', { name: '提交亮牌' }).click();
+    await expect(page.getByText('出牌阶段')).toBeVisible();
+    await expect(page.getByText(/轮到你出牌/)).toBeVisible();
+
+    await page.getByRole('button', { name: '动态分析' }).click();
+    await expect(page.getByRole('dialog', { name: '动态持牌分析' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: '当前出牌动态' })).toBeVisible();
+    await expect(page.locator('.external-table tbody tr.external-row')).toHaveCount(39);
+    await expect(page.locator('.seat-outlook-table tbody tr')).toHaveCount(4);
+
+    await page.getByLabel('筛选外部牌').selectOption('key');
+    await expect(page.locator('.external-table tbody tr.external-row')).toHaveCount(3);
+    await page.locator('.external-table tbody tr.external-row').first().click();
+    await expect(page.locator('.detail-hero')).toBeVisible();
   });
 
   test('edits a profile into a new revision and deletes only that revision', async ({ page }) => {
@@ -414,7 +440,7 @@ test.describe('phase-1 table vertical slice', () => {
 
   test('returns to the setup page from the brand title at any time', async ({ page }) => {
     await page.goto(`/?seed=${FIXED_SEED}`);
-    const home = page.getByRole('button', { name: '拱猪游戏' });
+    const home = page.getByRole('button', { name: '拱猪🐷GongZhu' });
     await expect(home).toBeVisible();
 
     // Clicking on the setup page keeps the setup page visible.
@@ -483,7 +509,7 @@ test.describe('phase-1 table vertical slice', () => {
     );
 
     const chooserPromise = page.waitForEvent('filechooser');
-    await page.getByRole('button', { name: '导入牌局试打' }).click();
+    await page.getByRole('button', { name: '牌局分析' }).click();
     const chooser = await chooserPromise;
     await chooser.setFiles({
       name: 'trial-deal.json',
@@ -495,6 +521,64 @@ test.describe('phase-1 table vertical slice', () => {
     await expect(page.locator('.header-match-number')).toHaveText('试打');
     await expect(page.locator('.header-match-info')).toContainText('第 1 副');
     await expect(page.locator('.trial-import-dialog')).toHaveCount(0);
+  });
+
+  test('publicly displays every actively and automatically lit card after lighting completes', async ({
+    page,
+  }) => {
+    await page.goto(`/?seed=${FIXED_SEED}`);
+    const fixture = JSON.parse(readFileSync(TRIAL_FIXTURE, 'utf8')) as {
+      deals: Array<Record<string, unknown>>;
+      [key: string]: unknown;
+    };
+    const firstDeal = fixture.deals[0];
+    if (!firstDeal) throw new Error('missing trial fixture deal');
+    const singleDeal = Buffer.from(
+      JSON.stringify({
+        ...fixture,
+        scope: 'deal',
+        deals: [
+          {
+            ...firstDeal,
+            litCards: [
+              { seat: 'S', card: 35, isAuto: false },
+              { seat: 'S', card: 47, isAuto: false },
+              { seat: 'N', card: 25, isAuto: false },
+            ],
+          },
+        ],
+      }),
+    );
+
+    const chooserPromise = page.waitForEvent('filechooser');
+    await page.getByRole('button', { name: '牌局分析' }).click();
+    const chooser = await chooserPromise;
+    await chooser.setFiles({
+      name: 'trial-public-lights.json',
+      mimeType: 'application/json',
+      buffer: singleDeal,
+    });
+
+    await expect(page.locator('.card-table')).toBeVisible();
+    await expect(page.getByText('亮牌阶段')).toBeVisible();
+    // Hidden until the human completes the lighting phase, even though AI
+    // seats have already submitted their imported lighting choices.
+    await expect(page.locator('.seat-lit-cards')).toHaveCount(0);
+    await expect(page.locator('.lit-card')).toHaveCount(0);
+    await expect(page.locator('.hand.pos-S .card-slot.light-selected')).toHaveCount(2);
+
+    await page.getByRole('button', { name: '提交亮牌' }).click();
+    await expect(page.getByText('出牌阶段')).toBeVisible();
+
+    const southLit = page.locator('.seat-lit-cards[aria-label="S 家亮出的牌"]');
+    const northLit = page.locator('.seat-lit-cards[aria-label="N 家亮出的牌"]');
+    await expect(southLit.locator('.lit-card')).toHaveCount(2);
+    await expect(northLit.locator('.lit-card')).toHaveCount(2);
+    await expect(southLit.locator('.pc[aria-label="♦J 羊"]')).toBeVisible();
+    await expect(southLit.locator('.pc[aria-label="♣10 变压器"]')).toBeVisible();
+    await expect(northLit.locator('.pc[aria-label="♥A 红桃A"]')).toBeVisible();
+    await expect(northLit.locator('.pc[aria-label="♠Q 猪 自动亮牌"]')).toBeVisible();
+    await expect(northLit.locator('.auto-tag')).toHaveCount(1);
   });
 
   test('replays an imported deal and restarts it for manual play', async ({ page }) => {
@@ -512,7 +596,7 @@ test.describe('phase-1 table vertical slice', () => {
     );
 
     const chooserPromise = page.waitForEvent('filechooser');
-    await page.getByRole('button', { name: '导入牌局试打' }).click();
+    await page.getByRole('button', { name: '牌局分析' }).click();
     const chooser = await chooserPromise;
     await chooser.setFiles({
       name: 'trial-replay.json',

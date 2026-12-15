@@ -13,6 +13,7 @@ import { dealHands, shuffleWithDealSeed } from '../src/shuffle';
 import {
   createLightingState,
   deriveLightingLeaderFacts,
+  getLightingStatusForViewer,
   getOwnLightingSubmission,
   getPublicLightingStatus,
   revealLighting,
@@ -66,6 +67,64 @@ describe('lighting submission and reveal', () => {
     });
     expect(getPublicLightingStatus(submitted).some((status) => 'cards' in status)).toBe(false);
     expect(getPublicLightingStatus(state).every((status) => !status.submitted)).toBe(true);
+  });
+
+  it('masks other seats until reveal in viewer-facing status', async () => {
+    const { state, ownerOf } = await setup();
+    const firstOwner = ownerOf(PIG);
+    const secondCard = LIGHTS.find((card) => ownerOf(card) !== firstOwner);
+    if (secondCard === undefined) throw new Error('Expected two different key-card owners');
+    const secondOwner = ownerOf(secondCard);
+    const viewer = SEATS.find((seat) => seat !== firstOwner && seat !== secondOwner);
+    if (viewer === undefined) throw new Error('Expected an uninvolved viewer seat');
+
+    let submitted = submitLighting(state, firstOwner, [PIG]);
+    submitted = submitLighting(submitted, secondOwner, [secondCard]);
+
+    const viewerStatus = getLightingStatusForViewer(submitted, viewer);
+    expect(viewerStatus.every((entry) => !entry.submitted && entry.count === 0)).toBe(true);
+
+    const ownerStatus = getLightingStatusForViewer(submitted, firstOwner);
+    expect(ownerStatus).toContainEqual({ seat: firstOwner, submitted: true, count: 1 });
+    expect(
+      ownerStatus
+        .filter((entry) => entry.seat !== firstOwner)
+        .every((entry) => !entry.submitted && entry.count === 0),
+    ).toBe(true);
+
+    expect(
+      getLightingStatusForViewer(submitted, null).every(
+        (entry) => !entry.submitted && entry.count === 0,
+      ),
+    ).toBe(true);
+
+    const revealed = revealLighting(timeoutUnsubmittedLighting(submitted), true);
+    expect(
+      getLightingStatusForViewer(revealed, viewer).every((entry) => entry.submitted),
+    ).toBe(true);
+  });
+
+  it('releases every lit card and submission count publicly once revealed', async () => {
+    const { state, ownerOf } = await setup();
+    let submitted = submitCardsByOwner(state, LIGHTS.slice(0, 3), ownerOf);
+    submitted = timeoutUnsubmittedLighting(submitted);
+    const revealed = revealLighting(submitted, true);
+    const publicStatus = getPublicLightingStatus(revealed);
+
+    expect(publicStatus.every((entry) => entry.submitted)).toBe(true);
+    expect(publicStatus.reduce((sum, entry) => sum + entry.count, 0)).toBe(3);
+    for (const seat of SEATS) {
+      expect(getLightingStatusForViewer(revealed, seat)).toEqual(publicStatus);
+    }
+    expect(getLightingStatusForViewer(revealed, null)).toEqual(publicStatus);
+
+    const lights = revealed.revealedLights ?? [];
+    expect(lights).toHaveLength(4);
+    expect(lights.filter(({ isAuto }) => !isAuto)).toHaveLength(3);
+    expect(lights.filter(({ isAuto }) => isAuto)).toHaveLength(1);
+    for (const light of lights) {
+      expect(revealed.hands[light.seat]).toContain(light.card);
+    }
   });
 
   it('accepts a pass, but rejects duplicate, unheld, and non-lightable cards', async () => {

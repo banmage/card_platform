@@ -379,7 +379,7 @@ PigObservation extends Observation
 
 **约束**：
 
-- `myPendingLighting` 仅本人可见；他人只见“已提交数量/牌背”（R-22）；
+- `myPendingLighting` 仅本人可见；他人提交存在性、数量、牌背与牌种在统一揭晓前均不可见（硬规则 v1.0.2 R-21）；
 - `revealedLitCards` 只含已揭晓亮牌；未揭晓不出现；
 - `originalHand` 由 InformationPolicy 配置决定；排名赛默认关闭；
 - 手牌张数等衍生信息按 TDD v1.1 第 6.7 节。

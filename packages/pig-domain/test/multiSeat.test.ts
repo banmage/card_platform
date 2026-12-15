@@ -20,8 +20,7 @@ async function playHumanSeatsToEnd(match: MatchController): Promise<void> {
     }
     if (state.phase === 'LIGHTING') {
       for (const seat of match.humanSeatList) {
-        const submitted = state.lightingStatus.find((entry) => entry.seat === seat)?.submitted;
-        if (!submitted) match.submitLighting(seat, []);
+        if (!match.hasSubmittedLighting(seat)) match.submitLighting(seat, []);
       }
       continue;
     }
@@ -64,16 +63,17 @@ describe('multi-seat match controller', () => {
     expect(match.handFor('E')).toHaveLength(13);
     expect(match.authoritativeHands().N).toHaveLength(13);
 
+    // AI seats submit before the humans, but the shared state must not reveal
+    // whether any other seat has lit while lighting is still hidden.
     const lighting = match.state.lightingStatus;
-    expect(lighting.find((entry) => entry.seat === 'S')?.submitted).toBe(false);
-    expect(lighting.find((entry) => entry.seat === 'E')?.submitted).toBe(false);
-    expect(lighting.find((entry) => entry.seat === 'N')?.submitted).toBe(true);
-    expect(lighting.find((entry) => entry.seat === 'W')?.submitted).toBe(true);
+    expect(lighting.every((entry) => entry.submitted === false && entry.count === 0)).toBe(true);
 
     match.submitLighting('S', []);
     expect(match.state.phase).toBe('LIGHTING');
+    expect(match.state.lightingStatus.every((entry) => !entry.submitted)).toBe(true);
     match.submitLighting('E', []);
     expect(match.state.phase).toBe('PLAYING');
+    expect(match.state.lightingStatus.every((entry) => entry.submitted)).toBe(true);
 
     await playHumanSeatsToEnd(match);
     const final = match.state;

@@ -1,6 +1,7 @@
 import {
   HEART_A,
   PIG,
+  SEATS,
   SHEEP,
   TRANSFORMER,
   cardLabel,
@@ -790,41 +791,31 @@ function assertHand(hand: readonly CardCode[]): void {
 /* -------------------------------------------------------------------------- */
 
 /**
- * Compute the auto-reveal three-state for a candidate set.
+ * Compute the auto-reveal certainty for a candidate set.
  *
- * `m` is the observed count of cards submitted by other seats (a lower bound),
- * `k` the viewer's candidate size. When `m + k >= 3` the reveal will be a
- * four-card full reveal (R-24) and every un-submitted key card in the viewer's
- * hand is forced. When fewer than three cards are active and no other seat is
- * pending, no auto reveal can occur. Otherwise the outcome is POSSIBLE and we
- * do not fabricate a point probability from hidden hand information.
+ * Hidden lighting never exposes another seat's submission existence or card
+ * count, so only the viewer's own candidate is admissible. Lighting three or
+ * more of the four key cards guarantees a full reveal (R-24): the fourth is lit
+ * by another seat or by the engine. Any smaller candidate stays `POSSIBLE`;
+ * `CERTAIN_NO_AUTO` is unreachable while other submissions are hidden and is
+ * therefore never emitted. Every other seat is reported as pending, and the
+ * reported submission count is always the public lower bound of zero, even if a
+ * caller passes unmasked status.
  */
 function computeAutoReveal(
   hand: readonly CardCode[],
   candidate: readonly CardCode[],
   context: LightingContext,
 ): AutoRevealEffect {
-  const others = context.lightingStatus.filter((entry) => entry.seat !== context.seat);
-  const submittedCardsByOthers = others.reduce((sum, entry) => sum + entry.count, 0);
-  const pendingOtherSeats = others
-    .filter((entry) => !entry.submitted)
-    .map((entry) => entry.seat);
-  const forcedAutoCards = KEY_CARDS.filter(
-    (card) => hand.includes(card) && !candidate.includes(card),
-  );
+  const submittedCardsByOthers = 0;
+  const pendingOtherSeats = SEATS.filter((seat) => seat !== context.seat);
 
-  if (submittedCardsByOthers + candidate.length >= 3) {
+  if (candidate.length >= 3) {
     return {
       certainty: 'CERTAIN_AUTO',
-      forcedAutoCards,
-      submittedCardsByOthers,
-      pendingOtherSeats,
-    };
-  }
-  if (pendingOtherSeats.length === 0) {
-    return {
-      certainty: 'CERTAIN_NO_AUTO',
-      forcedAutoCards: [],
+      forcedAutoCards: KEY_CARDS.filter(
+        (card) => hand.includes(card) && !candidate.includes(card),
+      ),
       submittedCardsByOthers,
       pendingOtherSeats,
     };

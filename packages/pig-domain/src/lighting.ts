@@ -32,6 +32,14 @@ export interface PublicLightingStatus {
   readonly count: number;
 }
 
+/**
+ * What a receiver may know about one seat's lighting submission.
+ *
+ * `submitted` and `count` are seat-projected: during hidden lighting only the
+ * viewer's own seat can be true, and every other seat is reported as
+ * `{ submitted: false, count: 0 }` regardless of the authoritative state.
+ */
+
 export interface LightingState {
   readonly phase: LightingPhase;
   readonly hands: Readonly<Record<Seat, readonly CardCode[]>>;
@@ -147,9 +155,44 @@ export function getOwnLightingSubmission(
   return state.submissions[seat]?.cards;
 }
 
+/**
+ * Authoritative submission status for every seat.
+ *
+ * This is engine bookkeeping. During `SUBMITTING` it reveals who has already
+ * submitted and how many cards they chose, so it must never be sent to a
+ * player-facing view. Use {@link getLightingStatusForViewer} for that.
+ */
 export function getPublicLightingStatus(state: LightingState): PublicLightingStatus[] {
   return SEATS.map((seat) => {
     const submission = state.submissions[seat];
+    return {
+      seat,
+      submitted: submission !== undefined,
+      count: submission?.cards.length ?? 0,
+    };
+  });
+}
+
+/**
+ * Receiver-facing lighting status.
+ *
+ * In the hidden lighting phase a viewer may only see its own submission. Every
+ * other seat is reported exactly as if it had not submitted, with a zero card
+ * count, so neither the existence nor the size of another seat's lighting can
+ * be inferred from the payload. Once lighting is revealed every submission is
+ * public.
+ *
+ * Pass `viewer = null` for observers and for shared state that has no single
+ * viewer; they see nothing until the reveal.
+ */
+export function getLightingStatusForViewer(
+  state: LightingState,
+  viewer: Seat | null,
+): PublicLightingStatus[] {
+  if (state.phase === 'REVEALED') return getPublicLightingStatus(state);
+  return SEATS.map((seat) => {
+    const submission =
+      viewer !== null && seat === viewer ? state.submissions[seat] : undefined;
     return {
       seat,
       submitted: submission !== undefined,

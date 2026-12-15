@@ -47,7 +47,7 @@ function createLog(): ObservationLog {
 }
 
 describe('strategy public observation', () => {
-  it('passes public lighting context and refreshes submission counts per AI seat', async () => {
+  it('hides other seats\' lighting submissions from every AI decision context', async () => {
     const log = createLog();
     const match = await MatchController.create({
       mode: 'FOUR_AI',
@@ -67,19 +67,23 @@ describe('strategy public observation', () => {
       expect(context.roundNumber).toBe(1);
       expect(context.dealNumber).toBe(1);
       expect(context.lightingStatus).toHaveLength(4);
+      // Hidden lighting: no seat may observe another seat's submission or
+      // card count, regardless of AI submission order.
+      expect(
+        context.lightingStatus.every(
+          (entry) => entry.submitted === false && entry.count === 0,
+        ),
+      ).toBe(true);
       expect('hands' in context).toBe(false);
     }
 
-    const counts = log.lighting.map(
-      (context) => context.lightingStatus.reduce((sum, entry) => sum + entry.count, 0),
+    const snapshots = new Set(
+      log.lighting.map((context) => JSON.stringify(context.lightingStatus)),
     );
-    const expectedCounts = log.lightingDecisions.map((_, index) =>
-      log.lightingDecisions
-        .slice(0, index)
-        .reduce((sum, cards) => sum + cards.length, 0),
-    );
-    expect(counts).toEqual(expectedCounts);
-    expect(new Set(counts).size).toBeGreaterThan(1);
+    expect(snapshots.size).toBe(1);
+
+    // After the reveal the same state exposes all submissions.
+    expect(match.state.lightingStatus.every((entry) => entry.submitted)).toBe(true);
   });
 
   it('passes only public play state, never hidden hands', async () => {

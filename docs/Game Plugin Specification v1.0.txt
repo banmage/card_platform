@@ -612,11 +612,13 @@ PluginError
 
 | 级别 | 含义 | 拱猪使用 |
 |---|---|---|
-| `PUBLIC` | 所有玩家、观战者可见 | 已出牌、已收牌、已亮牌、公开分数、手牌张数、暗亮“已提交数量/牌背”（R-22） |
+| `PUBLIC` | 所有玩家、观战者可见 | 已出牌、已收牌、已亮牌、公开分数、手牌张数 |
 | `OWNER_ONLY` | 仅归属者本人可见 | 自己手牌、`myPendingLighting` |
 | `REFEREE_ONLY` | 仅裁判/审计可见 | 他人手牌、牌堆、`dealSeed`、完整 `GameState` |
 
 `TEAM_ONLY`/`SEAT_PRIVATE`/`AUDIT_ONLY` 在 MVP 拒绝非空。
+
+暗亮阶段他人提交存在性、数量、牌背与牌种按 `HIDDEN` 处理，统一揭晓前不进入任何公开投影；仅提交者本人通过 `OWNER_ONLY` 看到自己的提交（硬规则 v1.0.2 R-21）。
 
 ### 9.3 字段覆盖要求
 
@@ -641,7 +643,7 @@ buildPublicView(state, viewer):
 
 - 每座位 `Observation` 检查他人私密信息；
 - 公开/审计事件泄漏测试；
-- 暗亮揭晓前边界测试（R-22：他人只见“已提交数量/牌背”）；
+- 暗亮揭晓前边界测试（硬规则 v1.0.2 R-21：他人提交存在性/数量/牌背/牌种均不可见）；
 - 观战者/玩家/训练系统权限差异；
 - 验收 PLAT-23。
 
@@ -844,7 +846,7 @@ PigObservation extends Observation
 | 事件 | 可见性 | 说明 |
 |---|---|---|
 | `CardsDealt` | `REFEREE_ONLY`（手牌）/ `PUBLIC`（张数） | 发牌 |
-| `LightingDeclared` | `OWNER_ONLY`（具体牌）/ `PUBLIC`（已提交数量/牌背，R-22） | 暗亮提交 |
+| `LightingDeclared` | `OWNER_ONLY`（提交者自己的完整提交；他人不可见） | 暗亮提交 |
 | `LightingRevealed` | `PUBLIC` | 统一揭晓、自动亮 |
 | `CardPlayed` | `PUBLIC` | 出牌 |
 | `TrickCompleted` | `PUBLIC` | 墩结算 |
@@ -870,7 +872,7 @@ PigObservation extends Observation
 | PIG-13 | 副数上限 | 20 副兜底；普通阈值优先（R-78/R-83） |
 | PIG-14 | 5 局制 | 必须打满 5 局（R-90） |
 | PIG-15 | 盘终裁决 | R-94~R-97 顺序 |
-| PIG-16 | 信息隔离 | 暗亮前他人只见“已提交数量/牌背”（R-22） |
+| PIG-16 | 信息隔离 | 暗亮前他人提交存在性/数量/牌背/牌种均不可见（硬规则 v1.0.2 R-21） |
 | PIG-17 | 确定性 | 同输入同输出；跨平台一致 |
 | PIG-18 | 回放 | 事件回放重建状态一致 |
 | PIG-19 | 特征目录 | `pig.features/1` 特征测试向量一致；未知特征安装期拒绝 |

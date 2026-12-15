@@ -1,8 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
+  HEART_A,
+  PIG,
+  SHEEP,
+  TRANSFORMER,
   createFallbackStrategySession,
   getLegalCards,
   pickTimeoutCard,
+  type CardCode,
   type MatchGameState,
   type Seat,
 } from '@card-platform/pig-domain';
@@ -23,6 +28,19 @@ function principalOf(seat: Seat): string {
   return `p-${seat.toLowerCase()}`;
 }
 
+function lightsHeldKeyCards() {
+  const base = createFallbackStrategySession();
+  return {
+    ...base,
+    chooseLighting(hand: readonly CardCode[]) {
+      return {
+        cards: [PIG, SHEEP, TRANSFORMER, HEART_A].filter((card) => hand.includes(card)),
+        reasons: ['test: light every key card in hand'],
+      };
+    },
+  };
+}
+
 async function runToEnd(runtime: MatchRuntime): Promise<MatchGameState> {
   let guard = 0;
   while (runtime.state.phase !== 'MATCH_END') {
@@ -34,7 +52,9 @@ async function runToEnd(runtime: MatchRuntime): Promise<MatchGameState> {
     }
     if (state.phase === 'LIGHTING') {
       for (const seat of runtime.humanSeats) {
-        const submitted = state.lightingStatus.find((entry) => entry.seat === seat)?.submitted;
+        const submitted = runtime
+          .viewForSeat(seat)
+          .lightingStatus.find((entry) => entry.seat === seat)?.submitted;
         if (!submitted) runtime.submitLighting(principalOf(seat), []);
       }
       continue;
@@ -91,6 +111,55 @@ describe('MatchRuntime multi-seat integration', () => {
     expect(final.phase).toBe('MATCH_END');
     expect(final.rounds).toHaveLength(5);
     expect(final.deals).toHaveLength(5);
+  });
+
+  it('makes every actively and automatically lit card public once lighting completes', async () => {
+    const seatsWithLighting = seats().map((seat) =>
+      seat.kind === 'AI' ? { ...seat, strategy: lightsHeldKeyCards() } : seat,
+    );
+    const runtime = await MatchRuntime.create({
+      matchId: 'match-lighting-public',
+      seats: seatsWithLighting,
+      seed: SEED,
+      dealLimit: 1,
+    });
+
+    expect(runtime.state.phase).toBe('LIGHTING');
+    for (const view of [runtime.viewForPrincipal('p-s'), runtime.viewForObserver()]) {
+      expect(view.litCards).toEqual([]);
+      expect(view.lightingStatus.every((entry) => !entry.submitted && entry.count === 0)).toBe(
+        true,
+      );
+    }
+
+    runtime.submitLighting('p-s', []);
+    expect(runtime.state.phase).toBe('LIGHTING');
+    const beforeReveal = runtime.viewForPrincipal('p-e');
+    expect(beforeReveal.litCards).toEqual([]);
+    expect(
+      beforeReveal.lightingStatus.every((entry) => !entry.submitted && entry.count === 0),
+    ).toBe(true);
+
+    runtime.submitLighting('p-e', []);
+    expect(runtime.state.phase).toBe('PLAYING');
+
+    const revealed = runtime.state.litCards;
+    expect(revealed.some(({ seat, isAuto }) => seat !== 'S' && seat !== 'E' && !isAuto)).toBe(true);
+    expect(revealed.some(({ isAuto }) => isAuto)).toBe(true);
+    const publicStatus = runtime.state.lightingStatus;
+    expect(publicStatus.every((entry) => entry.submitted)).toBe(true);
+    expect(publicStatus.reduce((sum, entry) => sum + entry.count, 0)).toBe(
+      revealed.filter(({ isAuto }) => !isAuto).length,
+    );
+
+    for (const view of [
+      runtime.viewForPrincipal('p-s'),
+      runtime.viewForPrincipal('p-e'),
+      runtime.viewForObserver(),
+    ]) {
+      expect(view.litCards).toEqual(revealed);
+      expect(view.lightingStatus).toEqual(publicStatus);
+    }
   });
 
   it('rejects actions from the wrong principal, seat or phase', async () => {
@@ -215,7 +284,11 @@ describe('MatchRuntime multi-seat integration', () => {
     clock = decision!.actionDeadline;
     await runtime.tick(clock);
 
-    expect(runtime.state.lightingStatus.find((entry) => entry.seat === 'S')?.submitted).toBe(true);
+    expect(
+      runtime
+        .viewForSeat('S')
+        .lightingStatus.find((entry) => entry.seat === 'S')?.submitted,
+    ).toBe(true);
     expect(runtime.controlEvents).toEqual(
       expect.arrayContaining([
         expect.objectContaining({

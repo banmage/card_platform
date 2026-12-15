@@ -63,17 +63,20 @@ export interface HandStructure {
 
 /** V1.8 §9.3: auto-reveal effect for the viewer's candidate set. */
 export interface AutoRevealEffect {
+  /** `CERTAIN_NO_AUTO` is unreachable while other submissions are hidden. */
   readonly certainty: AutoRevealCertainty;
   /** Only non-empty for CERTAIN_AUTO; cards the viewer holds but did not submit. */
   readonly forcedAutoCards: readonly CardCode[];
   /**
-   * Only set when a probability is actually derivable from public submission
-   * counts (e.g. the viewer is the last seat to submit). POSSIBLE leaves it
-   * undefined instead of fabricating a point estimate.
+   * Only set when a probability is actually derivable from public information.
+   * Hidden lighting never reveals other submissions, so this stays undefined
+   * for `POSSIBLE` instead of fabricating a point estimate.
    */
   readonly autoRevealProbability?: number;
   readonly ci?: readonly [number, number];
+  /** Public lower bound only: always 0 during hidden lighting. */
   readonly submittedCardsByOthers: number;
+  /** Always every other seat during hidden lighting; none are known settled. */
   readonly pendingOtherSeats: readonly string[];
 }
 
