@@ -5,6 +5,7 @@ import {
   cardLabel,
   cardRank,
   cardSuit,
+  isKeyCard,
   type CardCode,
   type MatchGameState,
   type Seat,
@@ -287,6 +288,10 @@ function isHardVoid(suit: Suit, seat: OpponentSeat): boolean {
 
 function rowIsLit(row: OverviewRow): boolean {
   return row.external ? row.external.litBy !== null : litCardSet.value.has(row.card);
+}
+
+function rowIsKey(row: OverviewRow): boolean {
+  return row.external ? row.external.isKey : isKeyCard(row.card);
 }
 
 function rowIsAutoLit(row: OverviewRow): boolean {
@@ -668,7 +673,7 @@ function selectRow(row: DynamicExternalCard): void {
                         class="external-row"
                         :class="{
                           'is-selected': row.external !== null && selectedCard === row.card,
-                          'is-key': row.external?.isKey ?? false,
+                          'is-key': rowIsKey(row),
                           'is-uncertain': row.external?.certaintyLevel === 'low',
                           'is-lit': rowIsLit(row),
                           'is-viewer': row.external === null,
@@ -939,7 +944,7 @@ function selectRow(row: DynamicExternalCard): void {
           <section class="dynamic-section seat-outlook">
             <div class="section-heading">
               <h4>座席终局事件参考</h4>
-              <span>采样事件 + 当前持有概率</span>
+              <span>采样事件 + 终局归属估计</span>
             </div>
             <div class="seat-outlook-scroll">
               <table class="seat-outlook-table">
@@ -997,20 +1002,6 @@ function selectRow(row: DynamicExternalCard): void {
                           class="seat-prob-fill"
                           :style="outlookBarStyle(row.slam.value, row.seat)"
                         />
-                      </span>
-                    </td>
-                  </tr>
-                  <tr>
-                    <th>持猪概率</th>
-                    <td
-                      v-for="row in view.seatOutlooks"
-                      :key="`hold-pig-${row.seat}`"
-                      class="seat-prob-cell"
-                      :class="{ 'is-self': row.isSelf }"
-                    >
-                      <span class="seat-prob-value">{{ percent(row.pig) }}</span>
-                      <span class="seat-prob-track" aria-hidden="true">
-                        <span class="seat-prob-fill" :style="outlookBarStyle(row.pig)" />
                       </span>
                     </td>
                   </tr>
@@ -1103,7 +1094,7 @@ function selectRow(row: DynamicExternalCard): void {
               </table>
             </div>
             <p class="micro-hint">
-              “持猪”是当前持有概率；“得羊”是在采样牌局中按出牌顺序、控制张（如 ♦A/♦K）与花色张数推演后的终局归属估计，同一张牌四家概率之和为 100%；亮牌只锁定当前持有者，并不等于终局必归该家。“得猪/得变”仍按当前持牌结构估计。已收货只列公开已收的红心与猪/羊/变；红心负分按“已收红心 + 当前持红面值”估算，♥A 亮后翻倍；座席分数预估按采样世界中的当前持牌视作终局收货并结合亮牌/变压器/满贯规则估算。
+              “得羊”是在采样牌局中按出牌顺序、控制张（如 ♦A/♦K）与花色张数推演后的终局归属估计，同一张牌四家概率之和为 100%；亮牌只锁定当前持有者，并不等于终局必归该家。“得猪/得变”仍按当前持牌结构估计。已收货只列公开已收的红心与猪/羊/变；红心负分按“已收红心 + 当前持红面值”估算，♥A 亮后翻倍；座席分数预估按采样世界中的当前持牌视作终局收货并结合亮牌/变压器/满贯规则估算。
             </p>
           </section>
           </div>

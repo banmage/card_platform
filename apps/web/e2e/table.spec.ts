@@ -357,11 +357,27 @@ test.describe('phase-1 table vertical slice', () => {
     await expect(page.locator('.dynamic-analysis-sub')).toContainText('亮牌阶段');
     await expect(page.locator('.status-strip')).toHaveCount(0);
     await expect(page.locator('.external-table tbody tr.external-row')).toHaveCount(52);
-    await expect(page.locator('.seat-outlook-table tbody tr')).toHaveCount(9);
+    await expect(page.locator('.seat-outlook-table tbody tr')).toHaveCount(8);
 
     await page.getByRole('button', { name: '关闭动态分析' }).click();
     await expect(page.getByRole('dialog', { name: '动态持牌分析' })).not.toBeVisible();
     await expect(page.getByRole('button', { name: '提交亮牌' })).toBeVisible();
+  });
+
+  test('underlines a viewer-held key card in the card overview', async ({ page }) => {
+    await page.goto(`/?seed=${FIXED_SEED}`);
+    await page.locator('.welcome-panel').getByRole('button', { name: '新建对局' }).click();
+    await expect(page.getByText('亮牌阶段')).toBeVisible();
+
+    await page.getByRole('button', { name: '动态分析' }).click();
+    await expect(page.getByRole('dialog', { name: '动态持牌分析' })).toBeVisible();
+    const viewerPigRow = page
+      .locator('.external-table tbody tr.external-row.is-viewer')
+      .filter({ hasText: '♠Q' });
+    await expect(viewerPigRow).toHaveCount(1);
+    await expect(viewerPigRow).toHaveClass(/is-key/);
+    await expect(viewerPigRow.locator('.suit-mark')).toHaveCSS('text-decoration-line', 'underline');
+    await expect(viewerPigRow.locator('.card-rank')).toHaveCSS('text-decoration-line', 'underline');
   });
 
   test('opens the dynamic holding analysis with external cards and seat outlooks', async ({ page }) => {
@@ -415,7 +431,7 @@ test.describe('phase-1 table vertical slice', () => {
         );
       }),
     ).toBe(true);
-    await expect(page.locator('.seat-outlook-table .seat-prob-fill')).toHaveCount(24);
+    await expect(page.locator('.seat-outlook-table .seat-prob-fill')).toHaveCount(20);
     await expect(page.locator('.seat-outlook-table tbody')).not.toContainText('持羊概率');
     await expect(page.locator('.seat-outlook-table tbody')).not.toContainText('持变概率');
     await expect(page.locator('.structure-table thead')).not.toContainText('理论范围');
@@ -486,7 +502,7 @@ test.describe('phase-1 table vertical slice', () => {
       page.locator('.seat-outlook-table tbody tr').filter({ hasText: '已收货' }).locator('th'),
     ).toHaveText('已收货');
     await expect(page.locator('.seat-outlook-table tbody')).toContainText('座席分数预估');
-    await expect(page.locator('.seat-outlook-table tbody tr')).toHaveCount(9);
+    await expect(page.locator('.seat-outlook-table tbody tr')).toHaveCount(8);
 
     await page.getByLabel('搜索牌名').fill('猪');
     await expect(page.locator('.external-table tbody tr.external-row')).toHaveCount(1);

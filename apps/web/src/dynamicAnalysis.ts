@@ -1742,7 +1742,7 @@ export function buildDynamicAnalysisView(
       scaleMax: 100,
       scaleLabel: '0–100',
       barPercent: clamp01(features.controlScore / 100) * 100,
-      note: '综合各门顶张、连张、长度与上手/跟牌控制；0 为无控制，100 为满控。',
+      note: '综合各门顶张、连张、长度与上手/跟牌控制。',
     },
     {
       id: 'trap',
@@ -1752,7 +1752,7 @@ export function buildDynamicAnalysisView(
       scaleMax: 1,
       scaleLabel: '0–1',
       barPercent: clamp01(features.trapFeatures.trapDanger) * 100,
-      note: '综合中间张（7–10）暴露、短门被打穿、控制与上手缺口；0 为无风险，1 为最高风险。',
+      note: '综合中间张（7–10）暴露、短门被打穿、控制与上手缺口。',
     },
     {
       id: 'escape',
@@ -1763,7 +1763,7 @@ export function buildDynamicAnalysisView(
       scaleLabel: '0–100',
       barPercent:
         clamp01(features.escapeFeatures.staticEscapeScore / 100) * 100,
-      note: '综合相对低牌受保护比例与缺门/短门可垫牌空间；0 为难以脱手，100 为脱手空间充足。',
+      note: '综合相对低牌受保护比例与缺门/短门可垫牌空间。',
     },
   ];
 
