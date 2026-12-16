@@ -2,6 +2,9 @@
 import { computed, ref, watch } from 'vue';
 import {
   HAND_SUIT_ORDER,
+  cardLabel,
+  cardRank,
+  cardSuit,
   type CardCode,
   type MatchGameState,
   type Seat,
@@ -10,7 +13,6 @@ import {
 import {
   buildDynamicAnalysisView,
   type DynamicExternalCard,
-  type DynamicKeyCardRow,
 } from '../dynamicAnalysis';
 
 const props = defineProps<{
@@ -30,16 +32,35 @@ const OPPONENT_NAMES: Record<OpponentSeat, string> = {
   N: '北',
   W: '西',
 };
+const SEAT_CHARS: Record<Seat, string> = {
+  S: '南',
+  E: '东',
+  N: '北',
+  W: '西',
+};
 
 const view = computed(() =>
   props.modelValue && props.state ? buildDynamicAnalysisView(props.state) : null,
 );
 
+const playedCardCount = computed(() => props.state?.playedCards.length ?? 0);
+const unplayedCardCount = computed(() => 52 - playedCardCount.value);
+
+const litCardSet = computed(
+  () => new Set<CardCode>((props.state?.litCards ?? []).map((light) => light.card)),
+);
+
+const autoLitCardSet = computed(
+  () =>
+    new Set<CardCode>(
+      (props.state?.litCards ?? [])
+        .filter((light) => light.isAuto)
+        .map((light) => light.card),
+    ),
+);
+
 const selectedCard = ref<CardCode | null>(null);
 const query = ref('');
-const filter = ref('all');
-const suitFilter = ref('all');
-const sort = ref('card');
 
 interface HistoryPoint {
   readonly key: string;
@@ -78,9 +99,11 @@ watch(
     const point: HistoryPoint = {
       key: pointKey,
       label:
-        props.state.currentTrick.length === 0
-          ? `第 ${props.state.trickNumber} 墩开始`
-          : `第 ${props.state.trickNumber} 墩 · 第 ${props.state.currentTrick.length + 1} 手前`,
+        props.state.phase === 'LIGHTING'
+          ? '亮牌阶段'
+          : props.state.currentTrick.length === 0
+            ? `第 ${props.state.trickNumber} 墩开始`
+            : `第 ${props.state.trickNumber} 墩 · 第 ${props.state.currentTrick.length + 1} 手前`,
       probabilities,
     };
     const existing = history.value.findIndex((entry) => entry.key === pointKey);
@@ -111,6 +134,34 @@ interface ChangeInfo {
 
 function topProbability(row: DynamicExternalCard): number {
   return Math.max(...row.probabilities.map((entry) => entry.probability));
+}
+
+function isRedSuit(suit: Suit): boolean {
+  return suit === '♥' || suit === '♦';
+}
+
+function rankLabel(rank: number): string {
+  const labels: Record<number, string> = { 11: 'J', 12: 'Q', 13: 'K', 14: 'A' };
+  return labels[rank] ?? String(rank);
+}
+
+function firstLeadReleased(suit: Suit): boolean {
+  return view.value?.firstLeadBySuit.find((entry) => entry.suit === suit)?.released ?? false;
+}
+
+function rowMatchesQuery(row: DynamicExternalCard, term: string): boolean {
+  if (term.length === 0) return true;
+  const haystack = [
+    row.label,
+    row.keyName ?? '',
+    row.statusLabel,
+    row.mostLikely,
+    row.firstLead,
+    ...row.evidence,
+  ]
+    .join(' ')
+    .toLowerCase();
+  return haystack.includes(term);
 }
 
 function leaderSeat(
@@ -148,7 +199,7 @@ function changeFor(row: DynamicExternalCard): ChangeInfo | null {
   const currentLeader = leaderSeat(row.probabilities);
   const previousLeader = historyLeader(previousProbability);
   if (
-    row.reliability !== 'high' &&
+    row.certainty < 1 &&
     currentLeader !== null &&
     previousLeader !== null &&
     currentLeader !== previousLeader
@@ -178,91 +229,80 @@ function changeLabelFor(row: DynamicExternalCard): string {
   return changeFor(row)?.label ?? '';
 }
 
-function maxProbability(row: DynamicExternalCard): number {
-  return topProbability(row);
+
+const visibleGroups = computed<OverviewGroup[]>(() => {
+  const currentView = view.value;
+  if (!currentView) return [];
+  const term = query.value.trim().toLowerCase();
+  const viewerCards = props.state?.hand ?? [];
+  return SUITS.map((suit) => {
+    const rows: OverviewRow[] = [
+      ...currentView.externalCards
+        .filter((row) => !row.isPlayed && row.suit === suit)
+        .map((row) => ({
+          card: row.card,
+          seq: 0,
+          suit,
+          rank: row.rank,
+          external: row,
+        })),
+      ...viewerCards
+        .filter((card) => cardSuit(card) === suit)
+        .map((card) => ({
+          card,
+          seq: 0,
+          suit,
+          rank: cardRank(card),
+          external: null,
+        })),
+    ]
+      .sort((left, right) => right.rank - left.rank)
+      // The sequence numbers count the cards still left in this suit, so they
+      // always restart at 1 after any card of the suit has been played.
+      .map((row, index) => ({ ...row, seq: index + 1 }))
+      .filter((row) =>
+        row.external
+          ? rowMatchesQuery(row.external, term)
+          : viewerCardMatchesQuery(row.card, term),
+      );
+    return { suit, rows };
+  }).filter((group) => group.rows.length > 0);
+});
+
+const hardVoidSeats = computed<Record<Suit, ReadonlySet<Seat>>>(() => {
+  const result = Object.fromEntries(
+    SUITS.map((suit) => [suit, new Set<Seat>()]),
+  ) as Record<Suit, Set<Seat>>;
+  for (const row of view.value?.voidMatrix ?? []) {
+    for (const cell of row.cells) {
+      if (cell.status === 'hard') result[row.suit].add(cell.seat);
+    }
+  }
+  return result;
+});
+
+function isHardVoid(suit: Suit, seat: OpponentSeat): boolean {
+  return hardVoidSeats.value[suit].has(seat);
 }
 
-const visibleGroups = computed<{ suit: Suit | null; rows: DynamicExternalCard[] }[]>(() => {
-  const rows = view.value?.externalCards ?? [];
+function rowIsLit(row: OverviewRow): boolean {
+  return row.external ? row.external.litBy !== null : litCardSet.value.has(row.card);
+}
+
+function rowIsAutoLit(row: OverviewRow): boolean {
+  return row.external ? row.external.isAutoLit : autoLitCardSet.value.has(row.card);
+}
+
+const playedRows = computed<DynamicExternalCard[]>(() => {
+  const rows = (view.value?.externalCards ?? []).filter((row) => row.isPlayed);
   const term = query.value.trim().toLowerCase();
-  let filtered = rows.filter((row) => {
-    if (suitFilter.value !== 'all' && row.suit !== suitFilter.value) return false;
-    switch (filter.value) {
-      case 'key':
-        if (!row.isKey) return false;
-        break;
-      case 'unplayed':
-        if (row.isPlayed) return false;
-        break;
-      case 'played':
-        if (!row.isPlayed) return false;
-        break;
-      case 'uncertain':
-        if (row.reliability === 'high') return false;
-        if (row.reliability === 'medium' && maxProbability(row) >= 0.7) return false;
-        break;
-      case 'changed':
-        if (changeFor(row) === null) return false;
-        break;
-      default:
-        break;
-    }
-    if (term.length === 0) return true;
-    const haystack = [
-      row.label,
-      row.keyName ?? '',
-      row.statusLabel,
-      row.mostLikely,
-      row.firstLead,
-      ...row.evidence,
-    ]
-      .join(' ')
-      .toLowerCase();
-    return haystack.includes(term);
-  });
-
-  filtered = [...filtered].sort((left, right) => {
-    switch (sort.value) {
-      case 'E':
-      case 'N':
-      case 'W': {
-        const leftValue =
-          left.probabilities.find((entry) => entry.seat === sort.value)?.probability ?? 0;
-        const rightValue =
-          right.probabilities.find((entry) => entry.seat === sort.value)?.probability ?? 0;
-        return rightValue - leftValue;
-      }
-      case 'reliability': {
-        const rank = { high: 0, medium: 1, low: 2 };
-        const difference = rank[left.reliability] - rank[right.reliability];
-        return difference !== 0 ? difference : maxProbability(right) - maxProbability(left);
-      }
-      case 'change': {
-        const difference =
-          (changeFor(right)?.magnitude ?? 0) - (changeFor(left)?.magnitude ?? 0);
-        return difference !== 0
-          ? difference
-          : SUITS.indexOf(left.suit) - SUITS.indexOf(right.suit) ||
-            right.rank - left.rank;
-      }
-      default:
-        if (left.isPlayed !== right.isPlayed) return left.isPlayed ? 1 : -1;
-        if (left.isKey !== right.isKey) return left.isKey ? -1 : 1;
-        return (
-          SUITS.indexOf(left.suit) - SUITS.indexOf(right.suit) ||
-          right.rank - left.rank
-        );
-    }
-  });
-
-  if (sort.value !== 'card') {
-    return filtered.length > 0 ? [{ suit: null, rows: filtered }] : [];
-  }
-
-  return SUITS.map((suit) => ({
-    suit,
-    rows: filtered.filter((row) => row.suit === suit),
-  })).filter((group) => group.rows.length > 0);
+  return rows
+    .filter((row) => rowMatchesQuery(row, term))
+    .sort(
+      (left, right) =>
+        SUITS.indexOf(left.suit) - SUITS.indexOf(right.suit) ||
+        right.rank - left.rank,
+    );
 });
 
 const relatedSuit = computed(() => {
@@ -320,11 +360,101 @@ function points(value: number): string {
   return rounded > 0 ? `+${rounded}` : String(rounded);
 }
 
-function keyTop(row: DynamicKeyCardRow): string {
-  const top = [...row.probabilities].sort(
-    (left, right) => right.probability - left.probability,
-  )[0];
-  return top ? `${top.name} ${percent(top.probability)}` : '—';
+/**
+ * Opponent full-red/slam risk tint: light red for a low probability, deepening
+ * to dark red as the threat approaches certainty. Only East and West (the
+ * viewer's opponents) are tinted.
+ */
+function riskColor(seat: Seat, value: number): string | undefined {
+  if (seat !== 'E' && seat !== 'W') return undefined;
+  const t = Math.max(0, Math.min(1, value));
+  const light = [219, 138, 138];
+  const deep = [139, 0, 0];
+  const channels = light.map((channel, index) =>
+    Math.round(channel + ((deep[index] ?? 0) - channel) * t),
+  );
+  return `rgb(${channels.join(', ')})`;
+}
+
+function outlookBarStyle(value: number, seat?: Seat): Record<string, string> {
+  const clamped = Math.max(0, Math.min(1, value));
+  const style: Record<string, string> = {
+    width: `${Math.round(clamped * 100)}%`,
+  };
+  if (seat !== undefined) {
+    const color = riskColor(seat, clamped);
+    if (color !== undefined) style.background = color;
+  }
+  return style;
+}
+
+function seatChar(seat: Seat): string {
+  return SEAT_CHARS[seat];
+}
+
+interface OverviewRow {
+  readonly card: CardCode;
+  readonly seq: number;
+  readonly suit: Suit;
+  readonly rank: number;
+  /** null means the card is still in the viewer's own hand. */
+  readonly external: DynamicExternalCard | null;
+}
+
+interface OverviewGroup {
+  readonly suit: Suit;
+  readonly rows: readonly OverviewRow[];
+}
+
+function viewerCardMatchesQuery(card: CardCode, term: string): boolean {
+  if (term.length === 0) return true;
+  return cardLabel(card).toLowerCase().includes(term);
+}
+
+function isFirstLeadLocked(row: OverviewRow): boolean {
+  const lit = row.external ? row.external.litBy !== null : litCardSet.value.has(row.card);
+  return lit && !firstLeadReleased(row.suit);
+}
+
+function rowSeatProbability(row: OverviewRow, seat: OpponentSeat): number | null {
+  if (!row.external) return null;
+  return row.external.probabilities.find((entry) => entry.seat === seat)?.probability ?? null;
+}
+
+function externalSeatProbability(row: DynamicExternalCard, seat: OpponentSeat): number {
+  return row.probabilities.find((entry) => entry.seat === seat)?.probability ?? 0;
+}
+
+function isExternalSeatTop(row: DynamicExternalCard, seat: OpponentSeat): boolean {
+  const entry = row.probabilities.find((item) => item.seat === seat);
+  return entry ? isTopProbability(row, entry) : false;
+}
+
+function rowSeatIsTop(row: OverviewRow, seat: OpponentSeat): boolean {
+  const external = row.external;
+  if (!external) return false;
+  const entry = external.probabilities.find((item) => item.seat === seat);
+  return entry ? isTopProbability(external, entry) : false;
+}
+
+function selectOverviewRow(row: OverviewRow): void {
+  if (row.external) selectRow(row.external);
+}
+
+function maxProbability(row: DynamicExternalCard): number {
+  if (row.isPendingTrick) return 0;
+  return row.probabilities.reduce(
+    (best, entry) => Math.max(best, entry.probability),
+    0,
+  );
+}
+
+function isTopProbability(
+  row: DynamicExternalCard,
+  entry: { readonly probability: number },
+): boolean {
+  const best = maxProbability(row);
+  return best > 0 && Math.abs(entry.probability - best) < 1e-9;
 }
 
 function selectRow(row: DynamicExternalCard): void {
@@ -344,17 +474,13 @@ function selectRow(row: DynamicExternalCard): void {
         <header class="dynamic-analysis-header">
           <div>
             <p class="dynamic-analysis-kicker">动态持牌分析</p>
-            <h3>当前出牌动态</h3>
+            <h3>
+              {{ state?.phase === 'LIGHTING' ? '亮牌前牌情动态' : '当前出牌动态' }}
+            </h3>
             <p v-if="state" class="dynamic-analysis-sub">
               第 {{ state.roundNumber }} 局 · 第 {{ state.dealNumber }} 副 ·
-              第 {{ state.trickNumber }} 墩
-              <span v-if="view"> · {{ view.modelVersion }} · {{ view.sampleCount }} 个采样世界</span>
+              {{ state.phase === 'LIGHTING' ? '亮牌阶段' : `第 ${state.trickNumber} 墩 · 第 ${state.currentTrick.length + 1} 手` }}
             </p>
-            <div v-if="view" class="header-badges">
-              <span class="header-badge is-warning">仅推断，非确定事实；合法出牌以规则引擎为准</span>
-              <span class="header-badge">{{ view.probabilityMode }}</span>
-              <span class="header-badge">{{ view.privacyNote }}</span>
-            </div>
           </div>
           <button
             class="dynamic-analysis-close"
@@ -367,151 +493,147 @@ function selectRow(row: DynamicExternalCard): void {
         </header>
 
         <div v-if="!view" class="dynamic-analysis-empty">
-          当前没有可分析的出牌状态（需要处于出牌阶段且能看到南家手牌）。
+          当前没有可分析的牌情（需要处于亮牌或出牌阶段且能看到南家手牌）。
         </div>
 
         <div v-else class="dynamic-analysis-body">
-          <section class="status-strip" aria-label="牌局状态">
-            <div class="status-cell">
-              <span>局况</span>
-              <strong>第 {{ state?.roundNumber }} 局 · 第 {{ state?.dealNumber }} 副</strong>
-              <small>第 {{ state?.trickNumber }} 墩 · 第 {{ (state?.currentTrick.length ?? 0) + 1 }} 手</small>
+          <aside class="analysis-left" aria-label="确定信息区">
+            <section class="panel-card structure-panel" aria-label="我方手牌分析">
+            <div class="section-heading">
+              <h4>我方手牌分析</h4>
+              <span>相对理论刻度</span>
             </div>
-            <div class="status-cell">
-              <span>亮牌摘要</span>
-              <strong>主动亮牌 {{ view.reveal.activeCount }} · 自动 {{ view.reveal.autoCount }} · 最终 {{ view.reveal.totalCount }}</strong>
-              <small>全亮：{{ view.reveal.allLit ? '是' : '否' }}</small>
+            <table class="structure-table">
+              <thead>
+                <tr>
+                  <th>指标</th>
+                  <th>当前值</th>
+                  <th>占比或概率</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="metric in view.structure.metrics" :key="metric.id">
+                  <th>{{ metric.label }}</th>
+                  <td class="structure-value">{{ metric.displayValue }}</td>
+                  <td class="structure-bar-cell">
+                    <span class="structure-track" aria-hidden="true">
+                      <span
+                        class="structure-fill"
+                        :class="`structure-fill-${metric.id}`"
+                        :style="{ width: `${metric.barPercent}%` }"
+                      />
+                    </span>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+            <div class="structure-notes">
+              <p v-for="metric in view.structure.metrics" :key="`note-${metric.id}`">
+                <strong>{{ metric.label }}：</strong>{{ metric.note }}
+              </p>
             </div>
-            <div class="status-cell">
-              <span>亮牌归属</span>
-              <strong v-if="view.reveal.entries.length === 0">无公开亮牌</strong>
-              <strong v-else class="reveal-entry-line">
-                <span
-                  v-for="entry in view.reveal.entries"
-                  :key="`${entry.card}-${entry.seat}`"
-                  class="reveal-chip"
-                  :class="{ 'is-auto': entry.isAuto }"
-                >
-                  {{ entry.keyName }}·{{ entry.name }}<template v-if="entry.isAuto">（自动）</template>
-                </span>
-              </strong>
-              <small>只显示已公开亮牌，不含未揭晓提交。</small>
-            </div>
-            <div class="status-cell">
-              <span>外部牌</span>
-              <strong>{{ view.counts.externalTotal }} 张 · 未打出 {{ view.counts.externalRemaining }}</strong>
-              <small>已打出 {{ view.counts.externalPlayed }} · 关键牌 {{ view.counts.externalKey }}</small>
-            </div>
-          </section>
+            </section>
 
-          <section class="dynamic-summary" aria-label="手牌结构摘要">
-            <div class="summary-card">
-              <span>控制分</span>
-              <strong>{{ Math.round(view.structure.controlScore) }}</strong>
-            </div>
-            <div class="summary-card">
-              <span>陷阱风险</span>
-              <strong>{{ view.structure.trapDanger.toFixed(2) }}</strong>
-            </div>
-            <div class="summary-card">
-              <span>脱手潜力</span>
-              <strong>{{ Math.round(view.structure.escapeScore) }}</strong>
-            </div>
-            <div class="summary-card summary-card-wide">
-              <span>红桃结构</span>
-              <strong>{{ view.structure.fullRedLabel }}</strong>
-              <small>{{ view.structure.fullRedNote }}</small>
-            </div>
-          </section>
-
-          <div class="analysis-board">
-            <aside class="analysis-left" aria-label="确定信息区">
-              <section class="panel-card">
+            <section class="panel-card analysis-hand">
                 <div class="panel-heading">
                   <h4>南家手牌</h4>
                   <span>{{ state?.hand.length ?? 0 }} 张</span>
                 </div>
                 <div v-for="group in view.myHandGroups" :key="group.suit" class="suit-hand-group">
-                  <span class="suit-label">{{ group.suit }}</span>
+                  <span class="suit-label" :class="{ 'is-red-suit': isRedSuit(group.suit) }">
+                    {{ group.suit }}
+                  </span>
                   <div class="hand-chip-list">
                     <span
                       v-for="card in group.cards"
                       :key="card.card"
                       class="hand-chip"
-                      :class="{ 'is-key': card.isKey, 'is-lit': card.lit }"
+                      :class="{
+                        'is-key': card.isKey,
+                        'is-lit': card.lit,
+                        'is-red-suit': isRedSuit(group.suit),
+                      }"
                     >
                       {{ card.label }}
-                      <small v-if="card.keyName">{{ card.keyName }}</small>
-                      <i v-if="card.lit">{{ card.auto ? '自动亮' : '亮' }}</i>
                     </span>
                   </div>
                 </div>
               </section>
 
-              <section class="panel-card">
+              <section class="panel-card analysis-key">
                 <div class="panel-heading">
                   <h4>关键牌摘要</h4>
-                  <span>公开归属</span>
+                  <span>持有 · 首引</span>
                 </div>
-                <ul class="key-mini-list">
-                  <li v-for="key in view.keyCards" :key="key.id">
-                    <strong>{{ key.name }}</strong>
-                    <span v-if="key.known" class="known">{{ key.known }}</span>
-                    <span v-else class="estimated">{{ keyTop(key) }}</span>
-                  </li>
-                </ul>
-              </section>
-
-              <section class="panel-card">
-                <div class="panel-heading">
-                  <h4>缺门矩阵</h4>
-                  <span>东 / 北 / 西</span>
-                </div>
-                <table class="void-table">
+                <table class="key-card-table">
                   <thead>
                     <tr>
-                      <th>花色</th>
-                      <th v-for="seat in OPPONENT_SEATS" :key="seat">{{ OPPONENT_NAMES[seat] }}</th>
+                      <th>牌</th>
+                      <th>原持有</th>
+                      <th>首引状态</th>
+                      <th>终属</th>
                     </tr>
                   </thead>
                   <tbody>
-                    <tr v-for="row in view.voidMatrix" :key="row.suit">
-                      <th>{{ row.suit }}</th>
-                      <td
-                        v-for="cell in row.cells"
-                        :key="cell.seat"
-                        :class="`void-${cell.status}`"
-                        :title="`${cell.name}：${cell.status === 'hard' ? '硬约束缺门' : cell.status === 'soft' ? '软推断缺门' : `预计 ${cell.count.toFixed(1)} 张`}`"
-                      >
-                        {{ cell.label }}
+                    <tr
+                      v-for="key in view.keyCards"
+                      :key="key.id"
+                      :class="{ 'is-lit': key.isLit }"
+                    >
+                      <td class="key-card-cell">
+                        <span v-if="key.isAutoLit" class="auto-lit-bracket">[</span>
+                        <span
+                          class="key-card-face"
+                          :class="{ 'is-lit': key.isLit }"
+                        >
+                          <strong :class="{ 'is-red-suit': isRedSuit(key.suit) }">
+                            {{ key.label }}
+                          </strong>
+                        </span>
+                        <span v-if="key.isAutoLit" class="auto-lit-bracket">]</span>
+                      </td>
+                      <td class="key-holder-cell">
+                        {{ key.originalHolder ? seatChar(key.originalHolder) : '' }}
+                      </td>
+                      <td>
+                        <span class="firstlead-tag" :class="`firstlead-${key.firstLeadKey}`">
+                          {{ key.firstLead }}
+                        </span>
+                      </td>
+                      <td class="key-holder-cell">
+                        {{ key.finalOwner ? seatChar(key.finalOwner) : '' }}
                       </td>
                     </tr>
                   </tbody>
                 </table>
-                <p class="micro-hint">硬缺来自已观察垫牌；软缺只降低概率，不置 0。</p>
               </section>
 
-              <section class="panel-card">
+              <section class="panel-card tasks-panel" aria-label="优先任务排序">
                 <div class="panel-heading">
-                  <h4>首引状态</h4>
-                  <span>按花色</span>
+                  <h4>优先任务排序</h4>
+                  <span>{{ view.tasks.length }} 项</span>
                 </div>
-                <div v-for="row in view.firstLeadBySuit" :key="row.suit" class="firstlead-row">
-                  <strong>{{ row.suit }}</strong>
-                  <span :class="row.released ? 'is-released' : 'is-pending'">
-                    {{ row.released ? '已解除' : '未首引' }}
-                  </span>
-                  <small v-if="row.litCards.length > 0">亮牌 {{ row.litCards.join(' / ') }}</small>
-                </div>
+                <ol v-if="view.tasks.length > 0" class="task-list">
+                  <li v-for="task in view.tasks" :key="`${task.index}-${task.reason}`">
+                    <span class="task-rank">#{{ task.index }}</span>
+                    <span class="task-reason" :title="task.reason">{{ task.reason }}</span>
+                    <span class="task-priority">优先级 {{ task.priority }}</span>
+                  </li>
+                </ol>
+                <p v-else class="dynamic-muted">{{ view.noTasks }}</p>
               </section>
-            </aside>
+          </aside>
 
-            <section class="analysis-center" aria-label="外部牌逐张分布">
+          <div class="analysis-main">
+            <div class="analysis-board">
+            <section class="analysis-center" aria-label="牌张总览">
               <div class="table-panel">
                 <div class="table-heading">
                   <div>
-                    <h4>外部牌逐张分布</h4>
-                    <p>{{ view.counts.externalTotal }} 张，默认完整展示；已打出行灰显沉底。</p>
+                    <h4>牌张总览</h4>
+                    <p>
+                      52 张（未出：{{ unplayedCardCount }} 已出：{{ playedCardCount }}），主表展示未打出牌；已打出牌折叠在表尾。
+                    </p>
                   </div>
                   <div class="table-controls">
                     <input
@@ -520,26 +642,6 @@ function selectRow(row: DynamicExternalCard): void {
                       placeholder="搜索牌名"
                       aria-label="搜索牌名"
                     >
-                    <select v-model="filter" aria-label="筛选外部牌">
-                      <option value="all">全部</option>
-                      <option value="key">关键牌</option>
-                      <option value="unplayed">未打出</option>
-                      <option value="played">已打出</option>
-                      <option value="uncertain">高不确定</option>
-                      <option value="changed">本墩变化</option>
-                    </select>
-                    <select v-model="suitFilter" aria-label="按花色筛选">
-                      <option value="all">全部花色</option>
-                      <option v-for="suit in SUITS" :key="suit" :value="suit">{{ suit }}</option>
-                    </select>
-                    <select v-model="sort" aria-label="排序外部牌">
-                      <option value="card">牌序 · 关键牌置顶</option>
-                      <option value="E">东概率</option>
-                      <option value="N">北概率</option>
-                      <option value="W">西概率</option>
-                      <option value="reliability">估计可靠性</option>
-                      <option value="change">最近变化</option>
-                    </select>
                   </div>
                 </div>
 
@@ -547,107 +649,195 @@ function selectRow(row: DynamicExternalCard): void {
                   <table class="external-table">
                     <thead>
                       <tr>
-                        <th>牌</th>
-                        <th>状态</th>
+                        <th>序号</th>
+                        <th>南</th>
+                        <th>另三家持牌</th>
                         <th>东</th>
                         <th>北</th>
                         <th>西</th>
-                        <th>最可能</th>
-                        <th>持有倾向</th>
-                        <th>可靠性</th>
-                        <th>证据</th>
-                        <th>首引</th>
+                        <th>确定性</th>
                       </tr>
                     </thead>
                     <tbody
                       v-for="(group, groupIndex) in visibleGroups"
                       :key="group.suit ?? `flat-${groupIndex}`"
                     >
-                      <tr v-if="group.suit" class="suit-group-row">
-                        <th :colspan="10">{{ group.suit }} · {{ group.rows.length }} 张</th>
-                      </tr>
                       <tr
                         v-for="row in group.rows"
                         :key="row.card"
                         class="external-row"
                         :class="{
-                          'is-selected': selectedCard === row.card,
-                          'is-played': row.isPlayed,
-                          'is-key': row.isKey,
-                          'is-uncertain': row.reliability === 'low',
+                          'is-selected': row.external !== null && selectedCard === row.card,
+                          'is-key': row.external?.isKey ?? false,
+                          'is-uncertain': row.external?.certaintyLevel === 'low',
+                          'is-lit': rowIsLit(row),
+                          'is-viewer': row.external === null,
                         }"
-                        tabindex="0"
-                        :aria-selected="selectedCard === row.card"
-                        @click="selectRow(row)"
-                        @keydown.enter.prevent="selectRow(row)"
+                        :tabindex="row.external ? 0 : undefined"
+                        :aria-selected="row.external !== null && selectedCard === row.card"
+                        @click="selectOverviewRow(row)"
+                        @keydown.enter.prevent="selectOverviewRow(row)"
                       >
+                        <td class="seq-cell">{{ row.seq }}</td>
+                        <td class="viewer-cell">
+                          <template v-if="row.external === null">
+                            <span v-if="rowIsAutoLit(row)" class="auto-lit-bracket">[</span>
+                            <span class="card-face" :class="{ 'is-red': isRedSuit(row.suit) }">
+                              <span class="suit-mark">{{ row.suit }}</span>
+                              <strong class="card-rank">{{ rankLabel(row.rank) }}</strong>
+                            </span>
+                            <span v-if="rowIsAutoLit(row)" class="auto-lit-bracket">]</span>
+                            <span
+                              v-if="isFirstLeadLocked(row)"
+                              class="card-lock"
+                              role="img"
+                              aria-label="首引锁定"
+                              title="首引锁定：该花色尚未首引"
+                            >🔒</span>
+                          </template>
+                        </td>
                         <td class="card-cell">
-                          <span class="suit-mark">{{ row.suit }}</span>
-                          <strong>{{ row.label }}</strong>
-                          <span v-if="row.isKey" class="key-mark">{{ row.keyName }}</span>
-                          <span
-                            v-if="changeKindFor(row)"
-                            class="change-flag"
-                            :class="`change-${changeKindFor(row)}`"
-                          >
-                            {{ changeLabelFor(row) }}
-                          </span>
+                          <template v-if="row.external">
+                            <span v-if="rowIsAutoLit(row)" class="auto-lit-bracket">[</span>
+                            <span class="card-face" :class="{ 'is-red': isRedSuit(row.suit) }">
+                              <span class="suit-mark">{{ row.suit }}</span>
+                              <strong class="card-rank">{{ rankLabel(row.rank) }}</strong>
+                            </span>
+                            <span v-if="rowIsAutoLit(row)" class="auto-lit-bracket">]</span>
+                            <span
+                              v-if="isFirstLeadLocked(row)"
+                              class="card-lock"
+                              role="img"
+                              aria-label="首引锁定"
+                              title="首引锁定：该花色尚未首引"
+                            >🔒</span>
+                            <span
+                              v-if="changeKindFor(row.external)"
+                              class="change-flag"
+                              :class="`change-${changeKindFor(row.external)}`"
+                            >
+                              {{ changeLabelFor(row.external) }}
+                            </span>
+                          </template>
                         </td>
-                        <td>
+                        <td
+                          v-for="seat in OPPONENT_SEATS"
+                          :key="seat"
+                          class="probability-cell"
+                          :class="{ 'is-top': rowSeatIsTop(row, seat) }"
+                        >
                           <span
-                            class="status-pill"
-                            :class="{ 'is-played': row.isPlayed, 'is-lit': row.litBy !== null && !row.isPlayed }"
-                          >
-                            {{ row.statusLabel }}
-                          </span>
-                        </td>
-                        <td v-for="entry in row.probabilities" :key="entry.seat" class="probability-cell">
-                          <template v-if="row.isPendingTrick">
+                            v-if="isHardVoid(row.suit, seat)"
+                            class="void-slash"
+                            title="该座席此花色已缺门"
+                          >/</span>
+                          <template v-else-if="row.external === null">
+                            <span class="probability-blank" />
+                          </template>
+                          <template v-else-if="row.external.isPendingTrick">
                             <span class="mini-prob-value">—</span>
                           </template>
                           <template v-else>
                             <span class="mini-prob-track" aria-hidden="true">
                               <span
                                 class="mini-prob-fill"
-                                :style="{ width: `${Math.round(entry.probability * 100)}%` }"
+                                :style="{ width: `${Math.round((rowSeatProbability(row, seat) ?? 0) * 100)}%` }"
                               />
                             </span>
-                            <span class="mini-prob-value">{{ percent(entry.probability) }}</span>
+                            <span class="mini-prob-value">{{ percent(rowSeatProbability(row, seat) ?? 0) }}</span>
                           </template>
                         </td>
-                        <td class="most-likely-cell">{{ row.mostLikely }}</td>
                         <td>
-                          <span class="tendency-tag" :class="`tendency-${row.tendency}`">
-                            {{ row.tendencyLabel }}
-                          </span>
-                        </td>
-                        <td>
-                          <span class="reliability-tag" :class="`reliability-${row.reliability}`">
-                            {{ row.reliabilityLabel }}
-                          </span>
-                        </td>
-                        <td class="evidence-cell">
-                          <span v-for="tag in row.evidence.slice(0, 2)" :key="tag" class="evidence-chip">
-                            {{ tag }}
-                          </span>
-                          <span v-if="row.evidence.length > 2" class="evidence-more">
-                            +{{ row.evidence.length - 2 }}
-                          </span>
-                        </td>
-                        <td>
-                          <span class="firstlead-tag" :class="`firstlead-${row.firstLeadKey}`">
-                            {{ row.firstLead }}
+                          <span
+                            v-if="row.external === null"
+                            class="certainty-tag certainty-high"
+                          >100%</span>
+                          <span
+                            v-else
+                            class="certainty-tag"
+                            :class="`certainty-${row.external.certaintyLevel}`"
+                          >
+                            {{ row.external.certaintyLabel }}
                           </span>
                         </td>
                       </tr>
                     </tbody>
                   </table>
                   <p v-if="visibleGroups.length === 0" class="empty-table">
-                    没有符合当前筛选条件的牌。
+                    没有符合搜索条件的牌。
                   </p>
                 </div>
+
+                <details v-if="view.counts.externalPlayed > 0" class="played-details">
+                  <summary>已打出牌详情（{{ view.counts.externalPlayed }} 张）</summary>
+                  <div class="played-table-wrap">
+                    <table v-if="playedRows.length > 0" class="played-table">
+                      <thead>
+                        <tr>
+                          <th>牌</th>
+                          <th>东</th>
+                          <th>北</th>
+                          <th>西</th>
+                          <th>确定性</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <tr
+                          v-for="row in playedRows"
+                          :key="row.card"
+                          class="external-row played-row"
+                          :class="{
+                            'is-selected': selectedCard === row.card,
+                            'is-played': row.isPlayed,
+                            'is-key': row.isKey,
+                            'is-lit': row.litBy !== null,
+                          }"
+                          tabindex="0"
+                          :aria-selected="selectedCard === row.card"
+                          @click="selectRow(row)"
+                          @keydown.enter.prevent="selectRow(row)"
+                        >
+                          <td class="card-cell">
+                            <span v-if="row.isAutoLit" class="auto-lit-bracket">[</span>
+                            <span class="card-face" :class="{ 'is-red': isRedSuit(row.suit) }">
+                              <span class="suit-mark">{{ row.suit }}</span>
+                              <strong class="card-rank">{{ rankLabel(row.rank) }}</strong>
+                            </span>
+                            <span v-if="row.isAutoLit" class="auto-lit-bracket">]</span>
+                          </td>
+                          <td
+                            v-for="entry in row.probabilities"
+                            :key="entry.seat"
+                            class="probability-cell"
+                            :class="{ 'is-top': isTopProbability(row, entry) }"
+                          >
+                            <template v-if="row.isPendingTrick">
+                              <span class="mini-prob-value">—</span>
+                            </template>
+                            <template v-else>
+                              <span class="mini-prob-track" aria-hidden="true">
+                                <span
+                                  class="mini-prob-fill"
+                                  :style="{ width: `${Math.round(entry.probability * 100)}%` }"
+                                />
+                              </span>
+                              <span class="mini-prob-value">{{ percent(entry.probability) }}</span>
+                            </template>
+                          </td>
+                          <td>
+                            <span class="certainty-tag" :class="`certainty-${row.certaintyLevel}`">
+                              {{ row.certaintyLabel }}
+                            </span>
+                          </td>
+                        </tr>
+                      </tbody>
+                    </table>
+                    <p v-else class="empty-table">没有符合搜索条件的已打出牌。</p>
+                  </div>
+                </details>
+
                 <p class="micro-hint">
-                  概率为三家横向比例；未确定行合计 100%。已打出、已亮或已收走的牌为公开锁定归属。
+                  概率为另三家横向比例；未确定行合计 100%。确定性为最可能归属的概率，已亮、已打出、已收走或独家剩余花色牌为 100%。序号按各花色当前剩余牌从 A 到 2 依次计数，每打出 1 张后从 1 重新编号；南列为南家自持牌，确定性恒为 100%；另三家持牌列展示外部牌；被动亮出的牌以方括号包裹；已亮牌在该花色首引前牌后带锁标记，首引后解锁；某座席已表明某花色缺门时，该花色所有牌对应单元格显示 “/”。
                 </p>
               </div>
             </section>
@@ -660,42 +850,41 @@ function selectRow(row: DynamicExternalCard): void {
                 </div>
                 <template v-if="selectedRow">
                   <div class="detail-hero">
-                    <strong>{{ selectedRow.label }}</strong>
+                    <strong :class="{ 'is-red-suit': isRedSuit(selectedRow.suit) }">
+                      {{ selectedRow.label }}
+                    </strong>
                     <span v-if="selectedRow.keyName" class="key-mark">{{ selectedRow.keyName }}</span>
                     <small>{{ selectedRow.statusLabel }}</small>
                   </div>
 
-                  <div class="detail-probabilities">
-                    <div v-for="entry in selectedRow.probabilities" :key="entry.seat" class="detail-prob-row">
-                      <span>{{ entry.name }}</span>
-                      <span class="detail-prob-track">
-                        <span
-                          class="detail-prob-fill"
-                          :style="{ width: `${Math.round(entry.probability * 100)}%` }"
-                        />
-                      </span>
-                      <strong>{{ percent(entry.probability) }}</strong>
+                  <div class="detail-block detail-current">
+                    <h5>当前归属判断</h5>
+                    <p v-if="selectedRow.isPendingTrick" class="micro-hint">本墩待结算。</p>
+                    <div v-else class="detail-current-list">
+                      <div
+                        v-for="seat in OPPONENT_SEATS"
+                        :key="`detail-${seat}`"
+                        class="detail-current-row"
+                        :class="{ 'is-top': isExternalSeatTop(selectedRow, seat) }"
+                      >
+                        <span class="detail-current-seat">{{ OPPONENT_NAMES[seat] }}</span>
+                        <span class="detail-current-track" aria-hidden="true">
+                          <span
+                            class="detail-current-fill"
+                            :style="{ width: `${Math.round(externalSeatProbability(selectedRow, seat) * 100)}%` }"
+                          />
+                        </span>
+                        <span class="detail-current-value">
+                          {{ percent(externalSeatProbability(selectedRow, seat)) }}
+                        </span>
+                      </div>
                     </div>
                   </div>
 
-                  <dl class="detail-meta">
-                    <div>
-                      <dt>最可能</dt>
-                      <dd>{{ selectedRow.mostLikely }}</dd>
-                    </div>
-                    <div>
-                      <dt>持有倾向</dt>
-                      <dd>{{ selectedRow.tendencyLabel }}</dd>
-                    </div>
-                    <div>
-                      <dt>估计可靠性</dt>
-                      <dd>{{ selectedRow.reliabilityLabel }}</dd>
-                    </div>
-                    <div>
-                      <dt>首引</dt>
-                      <dd>{{ selectedRow.firstLead }}</dd>
-                    </div>
-                  </dl>
+                  <div class="detail-block">
+                    <h5>状态与首引</h5>
+                    <p>首引：{{ selectedRow.firstLead }}</p>
+                  </div>
 
                   <div class="detail-block">
                     <h5>主要证据</h5>
@@ -745,7 +934,7 @@ function selectRow(row: DynamicExternalCard): void {
                 <p v-else class="micro-hint">点击中央主表中的任意一张牌查看详情。</p>
               </section>
             </aside>
-          </div>
+            </div>
 
           <section class="dynamic-section seat-outlook">
             <div class="section-heading">
@@ -756,115 +945,168 @@ function selectRow(row: DynamicExternalCard): void {
               <table class="seat-outlook-table">
                 <thead>
                   <tr>
-                    <th>座席</th>
-                    <th>全H概率</th>
-                    <th>满贯概率</th>
-                    <th>持猪概率</th>
-                    <th>持羊概率</th>
-                    <th>持变概率</th>
-                    <th>红心负分预估</th>
+                    <th>指标</th>
+                    <th
+                      v-for="row in view.seatOutlooks"
+                      :key="row.seat"
+                      :class="{ 'is-self': row.isSelf }"
+                    >
+                      {{ seatChar(row.seat) }}
+                    </th>
                   </tr>
                 </thead>
                 <tbody>
-                  <tr v-for="row in view.seatOutlooks" :key="row.seat" :class="{ 'is-self': row.isSelf }">
-                    <th>{{ row.name }}</th>
-                    <td>
-                      {{ percent(row.fullHearts.value) }}
-                      <small>{{ percent(row.fullHearts.ci95[0]) }}–{{ percent(row.fullHearts.ci95[1]) }}</small>
+                  <tr>
+                    <th>全H概率</th>
+                    <td
+                      v-for="row in view.seatOutlooks"
+                      :key="`full-${row.seat}`"
+                      class="seat-prob-cell"
+                      :class="{ 'is-self': row.isSelf }"
+                    >
+                      <span
+                        class="seat-prob-value"
+                        :style="{ color: riskColor(row.seat, row.fullHearts.value) }"
+                      >
+                        {{ percent(row.fullHearts.value) }}
+                      </span>
+                      <span class="seat-prob-track" aria-hidden="true">
+                        <span
+                          class="seat-prob-fill"
+                          :style="outlookBarStyle(row.fullHearts.value, row.seat)"
+                        />
+                      </span>
                     </td>
-                    <td>
-                      {{ percent(row.slam.value) }}
-                      <small>{{ percent(row.slam.ci95[0]) }}–{{ percent(row.slam.ci95[1]) }}</small>
+                  </tr>
+                  <tr>
+                    <th>满贯概率</th>
+                    <td
+                      v-for="row in view.seatOutlooks"
+                      :key="`slam-${row.seat}`"
+                      class="seat-prob-cell"
+                      :class="{ 'is-self': row.isSelf }"
+                    >
+                      <span
+                        class="seat-prob-value"
+                        :style="{ color: riskColor(row.seat, row.slam.value) }"
+                      >
+                        {{ percent(row.slam.value) }}
+                      </span>
+                      <span class="seat-prob-track" aria-hidden="true">
+                        <span
+                          class="seat-prob-fill"
+                          :style="outlookBarStyle(row.slam.value, row.seat)"
+                        />
+                      </span>
                     </td>
-                    <td>{{ percent(row.pig) }}</td>
-                    <td>{{ percent(row.sheep) }}</td>
-                    <td>{{ percent(row.transformer) }}</td>
-                    <td>{{ points(row.heartsNegative) }}</td>
+                  </tr>
+                  <tr>
+                    <th>持猪概率</th>
+                    <td
+                      v-for="row in view.seatOutlooks"
+                      :key="`hold-pig-${row.seat}`"
+                      class="seat-prob-cell"
+                      :class="{ 'is-self': row.isSelf }"
+                    >
+                      <span class="seat-prob-value">{{ percent(row.pig) }}</span>
+                      <span class="seat-prob-track" aria-hidden="true">
+                        <span class="seat-prob-fill" :style="outlookBarStyle(row.pig)" />
+                      </span>
+                    </td>
+                  </tr>
+                  <tr>
+                    <th>得羊概率</th>
+                    <td
+                      v-for="row in view.seatOutlooks"
+                      :key="`final-sheep-${row.seat}`"
+                      class="seat-prob-cell"
+                      :class="{ 'is-self': row.isSelf }"
+                    >
+                      <span class="seat-prob-value">{{ percent(row.finalSheep) }}</span>
+                      <span class="seat-prob-track" aria-hidden="true">
+                        <span class="seat-prob-fill" :style="outlookBarStyle(row.finalSheep)" />
+                      </span>
+                    </td>
+                  </tr>
+                  <tr>
+                    <th>得猪概率</th>
+                    <td
+                      v-for="row in view.seatOutlooks"
+                      :key="`final-pig-${row.seat}`"
+                      class="seat-prob-cell"
+                      :class="{ 'is-self': row.isSelf }"
+                    >
+                      <span class="seat-prob-value">{{ percent(row.finalPig) }}</span>
+                      <span class="seat-prob-track" aria-hidden="true">
+                        <span class="seat-prob-fill" :style="outlookBarStyle(row.finalPig)" />
+                      </span>
+                    </td>
+                  </tr>
+                  <tr>
+                    <th>得变概率</th>
+                    <td
+                      v-for="row in view.seatOutlooks"
+                      :key="`final-transformer-${row.seat}`"
+                      class="seat-prob-cell"
+                      :class="{ 'is-self': row.isSelf }"
+                    >
+                      <span class="seat-prob-value">{{ percent(row.finalTransformer) }}</span>
+                      <span class="seat-prob-track" aria-hidden="true">
+                        <span class="seat-prob-fill" :style="outlookBarStyle(row.finalTransformer)" />
+                      </span>
+                    </td>
+                  </tr>
+                  <tr>
+                    <th>已收货</th>
+                    <td
+                      v-for="row in view.seatOutlooks"
+                      :key="`captured-${row.seat}`"
+                      class="captured-cell"
+                      :class="{ 'is-self': row.isSelf }"
+                    >
+                      <template v-if="row.captured.length > 0">
+                        <span
+                          v-for="card in row.captured"
+                          :key="card.card"
+                          class="captured-chip"
+                          :class="{ 'is-heart': card.isHeart, 'is-key': card.keyName !== null }"
+                          :title="card.keyName ? `${card.label} · ${card.keyName}` : card.label"
+                        >
+                          {{ card.label }}
+                        </span>
+                      </template>
+                      <span v-else class="captured-empty">—</span>
+                    </td>
+                  </tr>
+                  <tr>
+                    <th>红心负分预估</th>
+                    <td
+                      v-for="row in view.seatOutlooks"
+                      :key="`hearts-${row.seat}`"
+                      :class="{ 'is-self': row.isSelf }"
+                    >
+                      {{ points(row.heartsNegative) }}
+                    </td>
+                  </tr>
+                  <tr>
+                    <th>座席分数预估</th>
+                    <td
+                      v-for="row in view.seatOutlooks"
+                      :key="`score-${row.seat}`"
+                      class="score-estimate-cell"
+                      :class="{ 'is-self': row.isSelf }"
+                    >
+                      {{ points(row.scoreEstimate) }}
+                    </td>
                   </tr>
                 </tbody>
               </table>
             </div>
             <p class="micro-hint">
-              “持猪/持羊/持变”是当前持有概率，不等同于最终得牌；红心负分按“已收红心 + 当前持红面值”估算，♥A 亮后翻倍。
+              “持猪”是当前持有概率；“得羊”是在采样牌局中按出牌顺序、控制张（如 ♦A/♦K）与花色张数推演后的终局归属估计，同一张牌四家概率之和为 100%；亮牌只锁定当前持有者，并不等于终局必归该家。“得猪/得变”仍按当前持牌结构估计。已收货只列公开已收的红心与猪/羊/变；红心负分按“已收红心 + 当前持红面值”估算，♥A 亮后翻倍；座席分数预估按采样世界中的当前持牌视作终局收货并结合亮牌/变压器/满贯规则估算。
             </p>
           </section>
-
-          <div class="lower-grid">
-            <section class="dynamic-section">
-              <h4>优先任务排序</h4>
-              <ol v-if="view.tasks.length > 0" class="task-list">
-                <li v-for="task in view.tasks" :key="`${task.index}-${task.reason}`">
-                  <span class="task-rank">#{{ task.index }}</span>
-                  <span class="task-reason">{{ task.reason }}</span>
-                  <span v-if="task.preferredSuits.length > 0" class="task-suits">
-                    {{ task.preferredSuits.join(' / ') }}
-                  </span>
-                  <span class="task-priority">优先级 {{ task.priority }}</span>
-                </li>
-              </ol>
-              <p v-else class="dynamic-muted">{{ view.noTasks }}</p>
-            </section>
-
-            <section class="dynamic-section">
-              <h4>收齐与风险概率</h4>
-              <p class="section-hint">结构采样估计，括号内为 95% 区间，仅作参考。</p>
-              <div class="probability-columns">
-                <div>
-                  <h5>收齐 / 得分</h5>
-                  <div v-for="row in view.scoreRows" :key="row.label" class="probability-row">
-                    <span>{{ row.label }}</span>
-                    <strong>{{ percent(row.estimate.value) }}</strong>
-                    <small>
-                      {{ percent(row.estimate.ci95[0]) }}–{{ percent(row.estimate.ci95[1]) }}
-                    </small>
-                  </div>
-                </div>
-                <div>
-                  <h5>风险</h5>
-                  <div v-for="row in view.riskRows" :key="row.label" class="probability-row">
-                    <span>{{ row.label }}</span>
-                    <strong>{{ percent(row.estimate.value) }}</strong>
-                    <small>
-                      {{ percent(row.estimate.ci95[0]) }}–{{ percent(row.estimate.ci95[1]) }}
-                    </small>
-                  </div>
-                </div>
-              </div>
-            </section>
           </div>
-
-          <details class="panel-card holdings-details">
-            <summary>各家持牌概览</summary>
-            <div class="holding-table-scroll">
-              <table class="holding-table">
-                <thead>
-                  <tr>
-                    <th>座位</th>
-                    <th>剩余</th>
-                    <th v-for="suit in SUITS" :key="suit">{{ suit }}</th>
-                    <th>较可能持有</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <tr v-for="row in view.holdings" :key="row.seat">
-                    <th :class="{ 'is-self': row.isSelf }">{{ row.name }}</th>
-                    <td>{{ Math.round(row.total) }}</td>
-                    <td v-for="slot in row.suits" :key="slot.suit">
-                      {{ Number.isInteger(slot.count) ? slot.count : slot.count.toFixed(1) }}
-                    </td>
-                    <td class="holding-likely">
-                      <template v-if="row.likely.length > 0">
-                        <span v-for="item in row.likely" :key="item.card" class="likely-chip">
-                          {{ item.label }} {{ percent(item.probability) }}
-                        </span>
-                      </template>
-                      <span v-else class="dynamic-muted">{{ row.isSelf ? '已知' : '—' }}</span>
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
-          </details>
 
           <p class="dynamic-note">{{ view.note }}</p>
         </div>
@@ -932,30 +1174,6 @@ function selectRow(row: DynamicExternalCard): void {
   font-size: 12px;
 }
 
-.header-badges {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 8px;
-}
-
-.header-badge {
-  border: 1px solid #dce8dc;
-  border-radius: 999px;
-  background: #fff;
-  color: #4f6758;
-  padding: 3px 8px;
-  font-size: 10px;
-  line-height: 1.4;
-}
-
-.header-badge.is-warning {
-  border-color: #ebd79d;
-  background: #fff9e7;
-  color: #8a6d1f;
-  font-weight: 700;
-}
-
 .dynamic-analysis-close {
   flex: none;
   width: 34px;
@@ -980,122 +1198,159 @@ function selectRow(row: DynamicExternalCard): void {
 }
 
 .dynamic-analysis-body {
-  display: flex;
+  display: grid;
   min-height: 0;
   flex: 1;
+  grid-template-columns: minmax(290px, 326px) minmax(0, 1fr);
+  grid-template-areas:
+    'left main'
+    'note note';
+  align-items: start;
+  gap: 12px;
+  overflow-y: auto;
+  padding: 12px 20px 12px;
+}
+
+.analysis-left {
+  grid-area: left;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.analysis-main {
+  grid-area: main;
+  display: flex;
   flex-direction: column;
   gap: 14px;
-  overflow-y: auto;
-  padding: 14px 20px 20px;
-}
-
-.status-strip {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 10px;
-}
-
-.status-cell {
   min-width: 0;
-  padding: 9px 11px;
+}
+
+.structure-panel {
+  min-width: 0;
+  padding: 10px 12px;
   border: 1px solid #e2e9df;
-  border-radius: 10px;
+  border-radius: 12px;
   background: #fff;
 }
 
-.status-cell > span {
-  display: block;
-  color: #7b8c82;
-  font-size: 10px;
-  font-weight: 700;
-  letter-spacing: 0.04em;
-}
-
-.status-cell > strong {
-  display: block;
-  margin-top: 2px;
-  color: #1f3327;
-  font-size: 12px;
-  line-height: 1.45;
-}
-
-.status-cell > small {
-  display: block;
-  margin-top: 2px;
-  color: #7b8c82;
-  font-size: 10px;
-  line-height: 1.4;
-}
-
-.reveal-entry-line {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-}
-
-.reveal-chip {
-  border-radius: 999px;
-  background: #eef4ea;
-  color: #2f7d57;
-  padding: 1px 6px;
-  font-size: 10px;
-  font-weight: 700;
-}
-
-.reveal-chip.is-auto {
-  background: #fff4d6;
-  color: #8a6d1f;
-}
-
-.dynamic-summary {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 10px;
-}
-
-.summary-card {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  padding: 9px 11px;
+.seat-outlook {
+  min-width: 0;
+  padding: 11px 13px;
   border: 1px solid #e2e9df;
-  border-radius: 10px;
-  background: #f7faf4;
+  border-radius: 12px;
+  background: #fff;
 }
 
-.summary-card span {
+.dynamic-note {
+  grid-area: note;
+}
+
+.structure-table {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.structure-table th,
+.structure-table td {
+  padding: 6px 6px;
+  border-bottom: 1px solid #e8eee5;
+  text-align: left;
+  vertical-align: middle;
+}
+
+.structure-table thead th {
   color: #62766a;
-  font-size: 11px;
+  font-size: 10.5px;
+  font-weight: 800;
 }
 
-.summary-card strong {
+.structure-table thead th:nth-child(1),
+.structure-table tbody th {
+  width: 38%;
+}
+
+.structure-table thead th:nth-child(2),
+.structure-value {
+  width: 20%;
+}
+
+.structure-table tbody th {
+  color: #23382c;
+  white-space: nowrap;
+}
+
+.structure-value {
   color: #1f3327;
-  font-size: 17px;
+  font-size: 15px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
 }
 
-.summary-card small {
+.structure-track {
+  display: block;
+  height: 10px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: #edf2e9;
+}
+
+.structure-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #8cc6a0, #2f7d57);
+}
+
+.structure-fill-control {
+  background: linear-gradient(90deg, #88bfd0, #2f6f8a);
+}
+
+.structure-fill-trap {
+  background: linear-gradient(90deg, #e7bc7a, #b1612a);
+}
+
+.structure-fill-escape {
+  background: linear-gradient(90deg, #a8c98f, #4b7d3a);
+}
+
+.structure-notes {
+  display: grid;
+  gap: 4px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed #e8eee5;
+}
+
+.structure-notes p {
+  margin: 0;
   color: #7b8c82;
-  font-size: 10px;
-  line-height: 1.4;
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+
+.structure-notes strong {
+  color: #52675a;
 }
 
 .analysis-board {
   display: grid;
-  grid-template-columns: minmax(220px, 0.9fr) minmax(0, 2.6fr) minmax(250px, 1.1fr);
-  align-items: start;
+  grid-template-columns: minmax(0, 1fr) minmax(256px, 292px);
+  align-items: stretch;
   gap: 14px;
+  min-width: 0;
 }
 
-.analysis-left,
 .analysis-right {
-  display: grid;
-  gap: 12px;
   min-width: 0;
 }
 
 .panel-card {
   min-width: 0;
-  padding: 11px 12px;
+  padding: 10px 12px;
   border: 1px solid #e2e9df;
   border-radius: 12px;
   background: #fff;
@@ -1128,7 +1383,7 @@ function selectRow(row: DynamicExternalCard): void {
 
 .suit-hand-group {
   display: grid;
-  grid-template-columns: 18px minmax(0, 1fr);
+  grid-template-columns: 20px minmax(0, 1fr);
   align-items: start;
   gap: 5px;
   padding: 4px 0;
@@ -1141,9 +1396,9 @@ function selectRow(row: DynamicExternalCard): void {
 
 .suit-label {
   color: #62766a;
-  font-size: 13px;
+  font-size: 16px;
   font-weight: 800;
-  line-height: 1.8;
+  line-height: 1.6;
 }
 
 .hand-chip-list {
@@ -1161,7 +1416,7 @@ function selectRow(row: DynamicExternalCard): void {
   background: #f8fbf6;
   color: #26412f;
   padding: 1px 5px;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 700;
   line-height: 1.7;
   white-space: nowrap;
@@ -1173,98 +1428,91 @@ function selectRow(row: DynamicExternalCard): void {
 }
 
 .hand-chip.is-lit {
+  background: #fff3cd;
   box-shadow: inset 0 0 0 1px #d28b37;
 }
 
-.hand-chip small {
-  color: #8a6d1f;
-  font-size: 9px;
-}
-
-.hand-chip i {
-  color: #b1612a;
-  font-size: 9px;
-  font-style: normal;
-}
-
-.key-mini-list {
-  display: grid;
-  gap: 4px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-.key-mini-list li {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 3px 0;
-  border-top: 1px dashed #edf1ea;
-  font-size: 11px;
-}
-
-.key-mini-list li:first-child {
-  border-top: 0;
-}
-
-.key-mini-list strong {
-  color: #23382c;
-}
-
-.key-mini-list .known {
-  color: #8a6d1f;
-  font-size: 10px;
-  font-weight: 700;
-  text-align: right;
-}
-
-.key-mini-list .estimated {
-  color: #2f7d57;
-  font-size: 10px;
-  font-weight: 700;
-  text-align: right;
-}
-
-.void-table {
+.key-card-table {
   width: 100%;
+  table-layout: fixed;
   border-collapse: collapse;
   font-size: 11px;
 }
 
-.void-table th,
-.void-table td {
-  padding: 4px 5px;
+.key-card-table th,
+.key-card-table td {
+  padding: 4px 4px;
   border-bottom: 1px solid #edf1ea;
-  text-align: center;
+  text-align: left;
+  vertical-align: middle;
 }
 
-.void-table thead th {
+.key-card-table th:nth-child(1),
+.key-card-table td:nth-child(1) {
+  width: 22%;
+}
+
+.key-card-table th:nth-child(2),
+.key-card-table td:nth-child(2) {
+  width: 18%;
+}
+
+.key-card-table th:nth-child(3),
+.key-card-table td:nth-child(3) {
+  width: 36%;
+}
+
+.key-card-table th:nth-child(4),
+.key-card-table td:nth-child(4) {
+  width: 24%;
+}
+
+.key-card-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.key-card-table thead th {
   color: #7b8c82;
   font-size: 10px;
   font-weight: 700;
+  white-space: nowrap;
 }
 
-.void-table tbody th {
-  color: #42584b;
+.key-card-cell {
+  white-space: nowrap;
+}
+
+.key-card-face {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 1px;
+}
+
+.key-card-face.is-lit {
+  border: 1.5px solid #b8860b;
+  border-radius: 5px;
+  background: #f6c945;
+  padding: 0 4px;
+  box-shadow: inset 0 0 0 1px rgba(255, 250, 220, 0.6);
+}
+
+.key-card-cell strong {
+  color: #23382c;
+  font-size: 14px;
+  line-height: 1;
+}
+
+.key-holder-cell {
+  color: #33493b;
   font-size: 12px;
-}
-
-.void-hard {
-  background: #fff0f0;
-  color: #b14c4c;
   font-weight: 800;
+  text-align: center;
+  white-space: nowrap;
 }
 
-.void-soft {
-  background: #fff8e1;
-  color: #8a6d1f;
-  font-weight: 700;
-}
-
-.void-empty {
-  color: #a7b3ab;
+.key-card-table thead th:nth-child(2),
+.key-card-table thead th:nth-child(4) {
+  text-align: center;
 }
 
 .micro-hint {
@@ -1274,49 +1522,17 @@ function selectRow(row: DynamicExternalCard): void {
   line-height: 1.45;
 }
 
-.firstlead-row {
-  display: flex;
-  align-items: baseline;
-  gap: 6px;
-  padding: 3px 0;
-  border-top: 1px dashed #edf1ea;
-  font-size: 11px;
-}
-
-.firstlead-row:first-of-type {
-  border-top: 0;
-}
-
-.firstlead-row strong {
-  width: 14px;
-  color: #42584b;
-}
-
-.firstlead-row span {
-  font-size: 10px;
-  font-weight: 700;
-}
-
-.firstlead-row .is-released {
-  color: #2f7d57;
-}
-
-.firstlead-row .is-pending {
-  color: #8a6d1f;
-}
-
-.firstlead-row small {
-  margin-left: auto;
-  color: #8a988f;
-  font-size: 9px;
-}
-
 .analysis-center {
   min-width: 0;
 }
 
 .table-panel {
   min-width: 0;
+  height: 100%;
+  padding: 10px 12px;
+  border: 1px solid #e2e9df;
+  border-radius: 12px;
+  background: #fff;
 }
 
 .table-heading {
@@ -1335,68 +1551,176 @@ function selectRow(row: DynamicExternalCard): void {
 
 .table-controls {
   display: flex;
+  flex: 0 0 auto;
   flex-wrap: wrap;
   justify-content: flex-end;
-  gap: 5px;
+  gap: 6px;
 }
 
-.table-controls input,
-.table-controls select {
-  height: 27px;
+.table-controls input {
+  height: 30px;
   border: 1px solid #d7e2d6;
   border-radius: 7px;
   background: #fff;
   color: #33493b;
-  padding: 0 7px;
+  padding: 0 9px;
   font: inherit;
-  font-size: 10.5px;
+  font-size: 12px;
+  max-width: none;
 }
 
 .table-controls input {
-  width: 92px;
+  width: 140px;
+}
+
+.probability-cell.is-top {
+  background: #e6f4ea;
+}
+
+.probability-cell.is-top .mini-prob-fill {
+  background: linear-gradient(90deg, #55b47a, #1f7a4d);
+}
+
+.probability-cell.is-top .mini-prob-value {
+  color: #1f7a4d;
+  font-weight: 800;
 }
 
 .external-table-wrap {
-  max-height: 500px;
+  max-height: 350px;
   overflow: auto;
   border: 1px solid #e2e9df;
   border-radius: 10px;
   background: #fff;
 }
 
-.external-table {
+.external-table,
+.played-table {
   width: 100%;
-  min-width: 740px;
+  table-layout: fixed;
   border-collapse: collapse;
-  font-size: 10.5px;
+  font-size: 12.5px;
 }
 
-.external-table thead th {
+.external-table {
+  min-width: 620px;
+}
+
+.played-table {
+  min-width: 460px;
+}
+
+.external-table thead th,
+.played-table thead th {
   position: sticky;
   z-index: 2;
   top: 0;
   border-bottom: 1px solid #dce8dc;
   background: #f5f9f2;
   color: #62766a;
-  padding: 6px 5px;
-  font-size: 9.5px;
+  padding: 7px 5px;
+  font-size: 11px;
   font-weight: 800;
   text-align: left;
   white-space: nowrap;
 }
 
-.external-table td {
+.external-table td,
+.played-table td {
   border-bottom: 1px solid #eef2eb;
-  padding: 4px 5px;
+  padding: 6px 5px;
   vertical-align: middle;
+}
+
+.external-table th:nth-child(1) { width: 7%; }
+.external-table th:nth-child(2) { width: 14%; }
+.external-table th:nth-child(3) { width: 15%; }
+.external-table th:nth-child(4),
+.external-table th:nth-child(5),
+.external-table th:nth-child(6) { width: 17%; }
+.external-table th:nth-child(7) { width: 13%; }
+
+.external-table th:nth-child(1),
+.external-table th:nth-child(4),
+.external-table th:nth-child(5),
+.external-table th:nth-child(6),
+.external-table th:nth-child(7),
+.external-table td:nth-child(1),
+.external-table td:nth-child(7) {
+  text-align: center;
+}
+
+.played-table th:nth-child(1) { width: 18%; }
+.played-table th:nth-child(2),
+.played-table th:nth-child(3),
+.played-table th:nth-child(4) { width: 21%; }
+.played-table th:nth-child(5) { width: 19%; }
+
+.played-table th:nth-child(2),
+.played-table th:nth-child(3),
+.played-table th:nth-child(4),
+.played-table th:nth-child(5),
+.played-table td:nth-child(5) {
+  text-align: center;
+}
+
+.external-table th:not(:last-child),
+.external-table td:not(:last-child),
+.played-table th:not(:last-child),
+.played-table td:not(:last-child) {
+  border-right: 1px solid #e4ece2;
+}
+
+.played-details {
+  margin-top: 8px;
+  overflow: hidden;
+  border: 1px solid #e2e9df;
+  border-radius: 10px;
+  background: #f8f9f6;
+}
+
+.played-details > summary {
+  padding: 7px 10px;
+  color: #52675a;
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+  list-style-position: inside;
+}
+
+.played-details[open] > summary {
+  border-bottom: 1px solid #e2e9df;
+  background: #f1f5ee;
+}
+
+.played-table-wrap {
+  max-height: 240px;
+  overflow: auto;
+  background: #fff;
+}
+
+.played-table thead th {
+  top: 0;
 }
 
 .external-row {
   cursor: pointer;
 }
 
+.external-table tbody + tbody tr:first-child td {
+  border-top: 2px solid #dce8dc;
+}
+
 .external-row:hover {
   background: #f5faf3;
+}
+
+.external-row.is-viewer {
+  cursor: default;
+}
+
+.external-row.is-viewer:hover {
+  background: #f4faf3;
 }
 
 .external-row.is-selected {
@@ -1406,6 +1730,20 @@ function selectRow(row: DynamicExternalCard): void {
 
 .external-row.is-key .card-cell strong {
   color: #8a5a14;
+}
+
+.external-row.is-key .card-face .suit-mark,
+.external-row.is-key .card-face .card-rank {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.external-row.is-lit .card-face {
+  border: 1.5px solid #b8860b;
+  border-radius: 5px;
+  background: #f6c945;
+  padding: 0 4px;
+  box-shadow: inset 0 0 0 1px rgba(255, 250, 220, 0.6);
 }
 
 .external-row.is-played {
@@ -1421,32 +1759,72 @@ function selectRow(row: DynamicExternalCard): void {
   color: #4c6670;
 }
 
-.suit-group-row th {
-  position: sticky;
-  z-index: 1;
-  top: 28px;
-  background: #fbfcf8;
-  color: #2f7d57;
-  padding: 3px 6px;
-  border-bottom: 1px solid #e2e9df;
-  font-size: 9.5px;
-  font-weight: 800;
-  text-align: left;
-}
-
 .card-cell {
   white-space: nowrap;
 }
 
+.seq-cell {
+  color: #8a988f;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.viewer-cell {
+  white-space: nowrap;
+}
+
+.probability-blank {
+  display: inline-block;
+  width: 100%;
+}
+
+.card-lock {
+  margin-left: 3px;
+  font-size: 11px;
+  line-height: 1;
+}
+
+.void-slash {
+  color: #93a097;
+  font-size: 15px;
+  font-weight: 800;
+  line-height: 1;
+}
+
+.card-face {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 1px;
+}
+
 .card-cell strong {
-  margin-left: 2px;
   color: #23382c;
-  font-size: 11.5px;
+  font-size: 16px;
+  line-height: 1;
 }
 
 .suit-mark {
-  color: #62766a;
-  font-size: 10px;
+  color: #1b2a21;
+  font-size: 17px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.external-row .card-face.is-red .suit-mark,
+.external-row .card-face.is-red .card-rank {
+  color: #c0392b;
+}
+
+.external-row.is-played .card-face.is-red .suit-mark,
+.external-row.is-played .card-face.is-red .card-rank {
+  color: #c77a70;
+}
+
+.auto-lit-bracket {
+  color: #b1612a;
+  font-size: 13px;
+  font-weight: 800;
 }
 
 .key-mark {
@@ -1487,37 +1865,17 @@ function selectRow(row: DynamicExternalCard): void {
   color: #3d6591;
 }
 
-.status-pill {
-  display: inline-block;
-  max-width: 158px;
-  overflow: hidden;
-  border-radius: 999px;
-  background: #f1f5ee;
-  color: #52675a;
-  padding: 1px 6px;
-  font-size: 9.5px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.status-pill.is-lit {
-  background: #fff4d6;
-  color: #8a6d1f;
-}
-
-.status-pill.is-played {
-  background: #eef0ec;
-  color: #8b978f;
-}
 
 .probability-cell {
-  width: 52px;
   white-space: nowrap;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
 }
 
 .mini-prob-track {
   display: inline-block;
-  width: 24px;
+  width: 28px;
   height: 4px;
   overflow: hidden;
   border-radius: 999px;
@@ -1538,16 +1896,8 @@ function selectRow(row: DynamicExternalCard): void {
   font-variant-numeric: tabular-nums;
 }
 
-.most-likely-cell {
-  max-width: 90px;
-  overflow: hidden;
-  color: #33493b;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .tendency-tag,
-.reliability-tag,
+.certainty-tag,
 .firstlead-tag {
   display: inline-block;
   border-radius: 999px;
@@ -1584,18 +1934,18 @@ function selectRow(row: DynamicExternalCard): void {
   color: #8b978f;
 }
 
-.reliability-high {
+.certainty-high {
   background: #e4f2e6;
   color: #2f6a46;
   font-weight: 700;
 }
 
-.reliability-medium {
+.certainty-medium {
   background: #fff6dd;
   color: #8a6d1f;
 }
 
-.reliability-low {
+.certainty-low {
   background: #f2f0ec;
   color: #8a7968;
 }
@@ -1614,10 +1964,6 @@ function selectRow(row: DynamicExternalCard): void {
 .firstlead-played {
   background: #f1f3ef;
   color: #7b8c82;
-}
-
-.evidence-cell {
-  max-width: 150px;
 }
 
 .evidence-chip {
@@ -1644,6 +1990,10 @@ function selectRow(row: DynamicExternalCard): void {
   text-align: center;
 }
 
+.detail-panel {
+  height: 100%;
+}
+
 .detail-hero {
   display: flex;
   align-items: baseline;
@@ -1665,73 +2015,9 @@ function selectRow(row: DynamicExternalCard): void {
   font-size: 10px;
 }
 
-.detail-probabilities {
-  display: grid;
-  gap: 5px;
-  margin-top: 9px;
-}
-
-.detail-prob-row {
-  display: grid;
-  grid-template-columns: 30px minmax(0, 1fr) 38px;
-  align-items: center;
-  gap: 5px;
-  font-size: 10.5px;
-}
-
-.detail-prob-row > span:first-child {
-  color: #62766a;
-}
-
-.detail-prob-track {
-  height: 6px;
-  overflow: hidden;
-  border-radius: 999px;
-  background: #edf2e9;
-}
-
-.detail-prob-fill {
-  display: block;
-  height: 100%;
-  border-radius: 999px;
-  background: linear-gradient(90deg, #6fb98a, #2f7d57);
-}
-
-.detail-prob-row strong {
-  color: #42584b;
-  text-align: right;
-  font-variant-numeric: tabular-nums;
-}
-
-.detail-meta {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 5px;
-  margin: 10px 0 0;
-}
-
-.detail-meta > div {
-  min-width: 0;
-  border: 1px solid #edf1ea;
-  border-radius: 7px;
-  padding: 4px 6px;
-}
-
-.detail-meta dt {
-  color: #8a988f;
-  font-size: 9px;
-}
-
-.detail-meta dd {
-  margin: 1px 0 0;
-  color: #33493b;
-  font-size: 10.5px;
-  font-weight: 700;
-}
-
 .detail-block {
-  margin-top: 10px;
-  padding-top: 8px;
+  margin-top: 8px;
+  padding-top: 6px;
   border-top: 1px dashed #edf1ea;
 }
 
@@ -1739,6 +2025,50 @@ function selectRow(row: DynamicExternalCard): void {
   margin: 0 0 5px;
   color: #42584b;
   font-size: 11px;
+}
+
+.detail-current-list {
+  display: grid;
+  gap: 4px;
+}
+
+.detail-current-row {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr) 34px;
+  align-items: center;
+  gap: 6px;
+  font-size: 10px;
+}
+
+.detail-current-seat {
+  color: #62766a;
+  font-weight: 700;
+}
+
+.detail-current-track {
+  height: 5px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: #edf2e9;
+}
+
+.detail-current-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #8cc6a0, #2f7d57);
+}
+
+.detail-current-row.is-top .detail-current-seat,
+.detail-current-row.is-top .detail-current-value {
+  color: #1f7a4d;
+  font-weight: 800;
+}
+
+.detail-current-value {
+  color: #42584b;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
 }
 
 .detail-block p {
@@ -1817,14 +2147,15 @@ function selectRow(row: DynamicExternalCard): void {
 
 .seat-outlook-table {
   width: 100%;
-  min-width: 700px;
+  min-width: 560px;
+  table-layout: fixed;
   border-collapse: collapse;
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .seat-outlook-table th,
 .seat-outlook-table td {
-  padding: 6px 8px;
+  padding: 4px 8px;
   border-bottom: 1px solid #e8eee5;
   text-align: left;
   white-space: nowrap;
@@ -1833,36 +2164,102 @@ function selectRow(row: DynamicExternalCard): void {
 .seat-outlook-table thead th {
   background: #f5f9f2;
   color: #62766a;
-  font-size: 10px;
+  font-size: 10.5px;
+}
+
+.seat-outlook-table thead th:first-child,
+.seat-outlook-table tbody th {
+  width: 17%;
+}
+
+.seat-outlook-table tbody th {
+  white-space: normal;
+  line-height: 1.35;
+}
+
+.seat-prob-cell {
+  padding-right: 10px;
+}
+
+.seat-prob-value {
+  display: inline-block;
+  min-width: 36px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.seat-prob-track {
+  display: inline-block;
+  width: calc(100% - 58px);
+  max-width: 132px;
+  height: 6px;
+  margin-left: 6px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: #edf2e9;
+  vertical-align: middle;
+}
+
+.seat-prob-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #8cc6a0, #2f7d57);
+}
+
+.seat-outlook-table thead th.is-self {
+  color: #2f7d57;
+  font-weight: 800;
+}
+
+.captured-cell {
+  display: table-cell;
+  max-width: 220px;
+  white-space: normal;
+}
+
+.captured-cell .captured-chip {
+  margin: 1px 3px 1px 0;
+}
+
+.captured-chip {
+  display: inline-block;
+  border-radius: 999px;
+  background: #eef4ea;
+  color: #42584b;
+  padding: 1px 6px;
+  font-size: 10.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.captured-chip.is-heart {
+  background: #fdeeee;
+  color: #b14c4c;
+}
+
+.captured-chip.is-key {
+  box-shadow: inset 0 0 0 1px #e4c879;
+}
+
+.captured-empty {
+  color: #a7b3ab;
+}
+
+.score-estimate-cell {
+  color: #1f3327;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
 }
 
 .seat-outlook-table tbody th {
   color: #23382c;
 }
 
-.seat-outlook-table tbody tr.is-self th,
-.seat-outlook-table tbody tr.is-self td {
+.seat-outlook-table tbody td.is-self {
   background: #f4faf3;
   color: #2f7d57;
   font-weight: 700;
-}
-
-.seat-outlook-table td small {
-  margin-left: 3px;
-  color: #8a988f;
-  font-size: 9px;
-}
-
-.lower-grid {
-  display: grid;
-  grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.9fr);
-  gap: 18px;
-}
-
-.section-hint {
-  margin: 0 0 8px;
-  color: #7b8c82;
-  font-size: 10.5px;
 }
 
 .dynamic-muted {
@@ -1874,7 +2271,7 @@ function selectRow(row: DynamicExternalCard): void {
 .task-list {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 4px;
   margin: 0;
   padding: 0;
   list-style: none;
@@ -1902,12 +2299,6 @@ function selectRow(row: DynamicExternalCard): void {
   color: #23382c;
 }
 
-.task-suits {
-  color: #62766a;
-  font-size: 10px;
-  white-space: nowrap;
-}
-
 .task-priority {
   color: #8a6d1f;
   font-size: 10px;
@@ -1915,124 +2306,51 @@ function selectRow(row: DynamicExternalCard): void {
   white-space: nowrap;
 }
 
-.probability-columns {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px;
+.tasks-panel .task-list li {
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 6px;
+  padding: 6px 8px;
 }
 
-.probability-columns h5 {
-  margin: 0 0 5px;
-  color: #42584b;
-  font-size: 11px;
+.tasks-panel .task-reason {
+  line-height: 1.4;
+  white-space: normal;
 }
 
-.probability-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 48px 72px;
-  align-items: baseline;
-  gap: 5px;
-  padding: 4px 0;
-  border-bottom: 1px dashed #e8eee5;
-  font-size: 10.5px;
+.tasks-panel .task-priority {
+  padding-top: 1px;
 }
 
-.probability-row strong {
-  color: #1f3327;
-  text-align: right;
-  font-variant-numeric: tabular-nums;
-}
-
-.probability-row small {
-  color: #7b8c82;
-  text-align: right;
-  font-size: 9px;
-  font-variant-numeric: tabular-nums;
-}
-
-.holdings-details {
-  padding: 9px 12px;
-}
-
-.holdings-details summary {
-  color: #42584b;
-  font-size: 12px;
-  font-weight: 700;
-  cursor: pointer;
-}
-
-.holding-table {
-  width: 100%;
-  min-width: 470px;
-  margin-top: 8px;
-  border-collapse: collapse;
-  font-size: 11px;
-}
-
-.holding-table-scroll {
-  overflow-x: auto;
-}
-
-.holding-table th,
-.holding-table td {
-  padding: 5px 6px;
-  border-bottom: 1px solid #e8eee5;
-  text-align: left;
-  vertical-align: top;
-}
-
-.holding-table thead th {
-  color: #62766a;
-  font-size: 10px;
-  font-weight: 700;
-  white-space: nowrap;
-}
-
-.holding-table tbody th {
-  color: #23382c;
-  white-space: nowrap;
-}
-
-.holding-table tbody th.is-self {
-  color: #2f7d57;
-}
-
-.holding-likely {
-  min-width: 120px;
-}
-
-.likely-chip {
-  display: inline-block;
-  margin: 1px 4px 1px 0;
-  padding: 1px 5px;
-  border-radius: 999px;
-  background: #eef4ea;
-  color: #42584b;
-  font-size: 9px;
-  white-space: nowrap;
+.suit-label.is-red-suit,
+.hand-chip.is-red-suit,
+.key-card-table .key-card-cell strong.is-red-suit,
+.detail-hero strong.is-red-suit {
+  color: #c0392b;
 }
 
 .dynamic-note {
   margin: 0;
-  padding-top: 8px;
+  padding-top: 6px;
   border-top: 1px solid #e2e9df;
   color: #7b8c82;
   font-size: 10px;
-  line-height: 1.5;
+  line-height: 1.45;
 }
 
 @media (max-width: 1180px) {
-  .analysis-board {
-    grid-template-columns: minmax(0, 1fr) minmax(250px, 0.6fr);
+  .dynamic-analysis-body {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas:
+      'left'
+      'main'
+      'note';
   }
 
   .analysis-left {
-    grid-column: 1 / -1;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-
-  .analysis-left > .panel-card:last-child {
-    grid-column: span 1;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: start;
   }
 
   .external-table-wrap {
@@ -2041,20 +2359,12 @@ function selectRow(row: DynamicExternalCard): void {
 }
 
 @media (max-width: 900px) {
-  .status-strip,
-  .dynamic-summary {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .analysis-board,
-  .analysis-left,
-  .lower-grid,
-  .probability-columns {
+  .analysis-board {
     grid-template-columns: minmax(0, 1fr);
   }
 
   .analysis-left {
-    grid-column: auto;
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .external-table-wrap {
@@ -2084,22 +2394,12 @@ function selectRow(row: DynamicExternalCard): void {
     padding: 10px;
   }
 
-  .status-strip,
-  .dynamic-summary {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .detail-meta {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
   .task-list li {
     grid-template-columns: auto minmax(0, 1fr);
   }
 
-  .task-priority,
-  .task-suits {
-    grid-column: 2;
+  .seat-outlook-scroll {
+    margin: 0 -4px;
   }
 }
 </style>

@@ -21,6 +21,10 @@ export {
 } from './ab';
 export { chooseLightingV15, evaluateLightingV15, type LightingChoiceOptions } from './lighting';
 export {
+  defaultLightingExitTarget,
+  estimateLightingExit,
+} from './lightingExit';
+export {
   choosePlayV15,
   choosePlayV15WithTrace,
   hasV15PlayFields,
@@ -49,5 +53,13 @@ export {
   V15_SIGNAL_SYSTEM,
   type SignalLogEntry,
 } from './signals';
-export type { HandStructure, LightGrade, LightingCandidate, LightingEvaluation } from './types';
+export type {
+  HandStructure,
+  LightGrade,
+  LightingCandidate,
+  LightingEvaluation,
+  LightingExitEstimate,
+  LightingExitRoute,
+  LightingExitTarget,
+} from './types';
 export * from './dynamic';

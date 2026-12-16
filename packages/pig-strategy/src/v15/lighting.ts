@@ -18,11 +18,13 @@ import {
 import type { LightingPolicyProfile, StrategyExtensionProfile } from '../strategyProfile';
 import {
   GRADE_SCORE,
+  LIGHTING_EXIT,
   MAX_DEFAULT_LIGHTS,
   POSTURE_WEIGHT,
 } from './constants';
 import { evaluateLightingPosture, type LightingPosture } from './posture';
 import { analyzeHand, dynamicLightingBias } from './dynamic';
+import { estimateLightingExit } from './lightingExit';
 import type {
   AutoRevealEffect,
   HandSafetyProfile,
@@ -31,6 +33,7 @@ import type {
   LightingCandidate,
   LightingCandidateEvaluation,
   LightingEvaluation,
+  LightingExitEstimate,
   LightingRecommendation,
   LightingRoute,
   SuitSafety,
@@ -196,7 +199,7 @@ function mandatoryRule(
 /* L-Grade structure tables (V1.8 §8.3 ~ §8.6)                                */
 /* -------------------------------------------------------------------------- */
 
-function gradeSheep(s: HandStructure): Graded {
+function gradeSheepStructure(s: HandStructure): Graded {
   const rings = Number(s.hasDiamondA) + Number(s.hasDiamondK) + Number(s.hasDiamondQ);
   const length = `方块${s.diamonds}张`;
 
@@ -251,6 +254,43 @@ function gradeSheep(s: HandStructure): Graded {
 }
 
 /**
+ * V1.8.1 owner table rule for the sheep: with any side void or singleton, a
+ * four-card (or longer) diamond suit is enough to light. Four diamonds are
+ * enough because the short side suit gives a concrete "discard the sheep to
+ * partner" window; five-card suits keep the stronger existing S/A grade.
+ */
+function gradeSheep(s: HandStructure, exit: LightingExitEstimate): Graded {
+  const sideShortSuits = sideShortSuitsOf(s, '♦');
+  if (
+    s.diamonds >= 4 &&
+    sideShortSuits.length > 0 &&
+    exit.probability >= LIGHTING_EXIT.SIDE_SHORT_SELL_PROBABILITY
+  ) {
+    const forcedReason = `方块${s.diamonds}张含羊，旁门${sideShortSuitLabel(s, sideShortSuits)}可垫`;
+    const ownerRule = '牌桌口径：单缺且被亮花色≥4张，一律强制亮';
+    const base = gradeSheepStructure(s);
+    if (base.grade === 'S' || base.grade === 'A') {
+      return {
+        ...base,
+        mandatory: true,
+        reasons: [forcedReason, ownerRule, ...base.reasons],
+      };
+    }
+    return {
+      grade: 'A',
+      route: 'sellSheep',
+      mandatory: true,
+      reasons: [
+        forcedReason,
+        `可在我方赢墩时垫出羊，脱手概率${(exit.probability * 100).toFixed(0)}%`,
+        ownerRule,
+      ],
+    };
+  }
+  return gradeSheepStructure(s);
+}
+
+/**
  * Heart route selection (V1.8 §8.4). Route is chosen before grading so a
  * route-one V can still fall through to route two (sell ♥A). This satisfies
  * L-AC-16/G-11: "卖A可走B/C，不被路线一V吞掉".
@@ -259,6 +299,7 @@ function gradeHearts(
   hand: readonly CardCode[],
   s: HandStructure,
   posture: LightingPosture,
+  exit: LightingExitEstimate,
 ): Graded {
   const honours = Number(s.hasHeartK) + Number(s.hasHeartQ) + Number(s.hasHeartJ);
   const top = s.hasHeartA && honours === 3;
@@ -278,6 +319,80 @@ function gradeHearts(
       reasons: ['♥AKQJ 红桃恰4', '顶张齐全'],
     };
   }
+
+  /*
+   * V1.8.1 sell/avoid-hearts route (G-20, owner table rule). A medium
+   * five/six-card heart suit with ♥A, at least three small hearts (rank ≤ 8),
+   * and a side void or singleton is a concrete "dump the doubled high hearts"
+   * structure:
+   *
+   * - three small hearts absorb the early heart tricks; the absolute lowest
+   *   card (♥2) is no longer required, only three small cards;
+   * - the side singleton/void (e.g. 1_1_1 ♠3) gives an opponent-winning window
+   *   to discard ♥A/♥Q later.
+   *
+   * This is not a collect-all-red plan, so the route is `sellHearts`. The
+   * owner rule makes it a forced light (`mandatory`), because the side short
+   * suit plus three small hearts is the concrete shedding condition. It is
+   * disabled in own danger, where doubling the red suit can amplify a loss.
+   */
+  const lowHeartExits = hand.filter(
+    (card) =>
+      cardSuit(card) === '♥' &&
+      cardRank(card) <= LIGHTING_EXIT.LOW_HEART_MAX_RANK,
+  ).length;
+  const hasHeartTwo = has(hand, encodeHeart(2));
+  const hasSideVoidOrSingleton = (['♠', '♦', '♣'] as const).some(
+    (suit) => s.suitLengths[suit] <= 1,
+  );
+  if (
+    s.hearts >= 5 &&
+    s.hearts <= 6 &&
+    s.hasHeartA &&
+    lowHeartExits >= LIGHTING_EXIT.LOW_HEART_MIN_COUNT &&
+    hasSideVoidOrSingleton &&
+    posture.kind !== 'OWN_DANGER' &&
+    exit.probability >= LIGHTING_EXIT.SELL_HEARTS_PROBABILITY
+  ) {
+    return {
+      grade: 'A',
+      route: 'sellHearts',
+      mandatory: true,
+      reasons: [
+        `红桃${s.hearts}张含♥A、${lowHeartExits}张小牌${hasHeartTwo ? '且含♥2' : ''}`,
+        `旁门单缺可接高红，脱手/避险概率${(exit.probability * 100).toFixed(0)}%`,
+        '高红由对手承担，避免自己收进翻倍红桃',
+        '牌桌口径：单缺且5~6张红桃含3张小牌，一律强制亮',
+      ],
+    };
+  }
+
+  /*
+   * Owner table rule: with a side void/singleton, a five-card heart suit that
+   * has neither three small cards (shedding route) nor ♥AKQJ (collect-red
+   * route) is not lit. Example: ♥AQJ96 has only one small heart and is missing
+   * ♥K, so both the shed route and the collect-all-red probability are poor.
+   */
+  if (
+    s.hearts >= 5 &&
+    s.hearts <= 6 &&
+    s.hasHeartA &&
+    !top &&
+    hasSideVoidOrSingleton &&
+    lowHeartExits < LIGHTING_EXIT.LOW_HEART_MIN_COUNT
+  ) {
+    return {
+      grade: 'V',
+      route: 'none',
+      reasons: [
+        `红桃${s.hearts}张含♥A，但小红桃仅${lowHeartExits}张（需≥${LIGHTING_EXIT.LOW_HEART_MIN_COUNT}）`,
+        '旁门虽单缺但脱手张不理想；且非♥AKQJ，收全红概率不高',
+        '牌桌口径：不亮',
+      ],
+      policyVetoReasons: ['HEART_NO_SHED_NO_COLLECT'],
+    };
+  }
+
   if (s.hearts >= 5 && s.hasHeartA) {
     if (honours >= 2) {
       return {
@@ -478,6 +593,7 @@ function gradePig(
   s: HandStructure,
   posture: LightingPosture,
   leadOrderPosition: 1 | 2 | 3 | 4 | null,
+  exit: LightingExitEstimate,
 ): Graded {
   if (posture.kind === 'OWN_DANGER' && !s.singleSpade) {
     return {
@@ -498,6 +614,7 @@ function gradePig(
   const lowSideDitchCards = hand.filter(
     (card) => cardSuit(card) !== '♠' && cardRank(card) <= 10,
   ).length;
+  const strongHand = handControls >= 4 || middle >= 5;
 
   // Clear-suit pig variants: two short side suits with A/K tempo, enough low
   // cards to ditch. The A/K in a short suit is tempo, not self-capture risk.
@@ -576,6 +693,67 @@ function gradePig(
       ],
     };
   }
+  if (s.singleSpade) {
+    const warning = leadOrderPosition === 2 || leadOrderPosition === 3
+      ? `单张♠Q位于第${leadOrderPosition}家，顺位降档`
+      : '单张♠Q例外赌博；自收仍-200不记窝猪';
+    return {
+      grade: 'C',
+      route: 'singlePigGamble',
+      reasons: [warning, leadOrderPosition === null ? '首引者未知，不降档' : '按顺位评估'],
+      riskWarnings: ['SINGLE_HIGH_CARD_FIRST_LEAD'],
+    };
+  }
+
+  // A strong hand self-captures the pig too easily; this veto outranks both the
+  // generic B "trap medium" branch and the side-short sell-pig route below.
+  if (strongHand) {
+    return {
+      grade: 'V',
+      route: 'none',
+      reasons: ['强手（控制≥4或中间张≥5），亮猪易自收'],
+      policyVetoReasons: ['PIG_STRONG_HAND'],
+    };
+  }
+
+  /*
+   * V1.8.1 side void/singleton sell-pig route (G-19, owner rule): a five-card
+   * (or longer) pig suit with any side void or singleton is a **forced** light
+   * (`mandatory`), not merely an A-grade recommendation. Five spades already
+   * give the pig enough cover to wait; a side void or singleton gives a
+   * concrete discard window where an opponent wins the led suit and captures
+   * ♠Q.
+   *
+   * Example 1_1_6: ♠QT832 + ♥J975 + ♣J973 + ♦ void. Example owner hand:
+   * ♠AQ743 + ♥KJ964 + ♣ void + ♦AJ5. The latter would otherwise fall into the
+   * generic "trap medium" B branch and be gated out of an even window even
+   * though the club void is the strongest exit. This route therefore runs
+   * before the B branches, and the force also survives the multi-light
+   * combination review and the product guardrail. `OWN_DANGER` and the
+   * strong-hand veto still win.
+   */
+  const sideShortSuits = sideShortSuitsOf(s, '♠');
+  if (
+    s.spades >= 5 &&
+    !s.singleSpade &&
+    sideShortSuits.length > 0 &&
+    posture.kind !== 'OWN_DANGER' &&
+    exit.probability >= LIGHTING_EXIT.SIDE_SHORT_SELL_PROBABILITY
+  ) {
+    const shortSuitLabel = sideShortSuitLabel(s, sideShortSuits);
+    return {
+      grade: 'A',
+      route: 'sellPig',
+      mandatory: true,
+      reasons: [
+        `黑桃${s.spades}张含♠Q，旁门${shortSuitLabel}`,
+        `可在敌方赢墩时垫出亮猪，脱手概率${(exit.probability * 100).toFixed(0)}%`,
+        '五张猪有足够跟牌缓冲，旁门单缺窗口先于被迫收猪',
+        '牌桌口径：单缺且被亮花色≥5张，一律强制亮',
+      ],
+    };
+  }
+
   if (
     s.spades === 4 &&
     hasSideSingletonOrVoid(s, '♠') &&
@@ -590,17 +768,6 @@ function gradePig(
   if (s.spades >= 5 && middle <= 5 && sideProtectedExits >= 4 && sideControl) {
     return { grade: 'B', route: 'sellPig', reasons: ['黑桃≥5但trap中等，提高评分不强制'] };
   }
-  if (s.singleSpade) {
-    const warning = leadOrderPosition === 2 || leadOrderPosition === 3
-      ? `单张♠Q位于第${leadOrderPosition}家，顺位降档`
-      : '单张♠Q例外赌博；自收仍-200不记窝猪';
-    return {
-      grade: 'C',
-      route: 'singlePigGamble',
-      reasons: [warning, leadOrderPosition === null ? '首引者未知，不降档' : '按顺位评估'],
-      riskWarnings: ['SINGLE_HIGH_CARD_FIRST_LEAD'],
-    };
-  }
   if (s.spades === 4 && !s.hasSpadeA && !s.hasSpadeK && !sideControl) {
     return {
       grade: 'V',
@@ -609,14 +776,7 @@ function gradePig(
       policyVetoReasons: ['PIG_NO_EXIT_PATH'],
     };
   }
-  if (handControls >= 4 || middle >= 5) {
-    return {
-      grade: 'V',
-      route: 'none',
-      reasons: ['强手（控制≥4或中间张≥5），亮猪易自收'],
-      policyVetoReasons: ['PIG_STRONG_HAND'],
-    };
-  }
+
   if (s.spades === 4) {
     return { grade: 'C', route: 'sellPig', reasons: ['黑桃4张但保护不足、trap偏高'] };
   }
@@ -648,9 +808,21 @@ function hasSideShortSuitExcluding(s: HandStructure, exclude: Suit): boolean {
 
 /** A side suit with at most one card: a concrete singleton/void exit. */
 function hasSideSingletonOrVoid(s: HandStructure, exclude: Suit): boolean {
-  return (['♠', '♥', '♦', '♣'] as const).some(
+  return sideShortSuitsOf(s, exclude).length > 0;
+}
+
+/** Side suits with at most one card: concrete void/singleton exit windows. */
+function sideShortSuitsOf(s: HandStructure, exclude: Suit): readonly Suit[] {
+  return SUITS.filter(
     (suit) => suit !== exclude && s.suitLengths[suit] <= 1,
   );
+}
+
+/** Label side short suits as e.g. "♣缺门、♦单张". */
+function sideShortSuitLabel(s: HandStructure, suits: readonly Suit[]): string {
+  return suits
+    .map((suit) => `${suit}${s.suitLengths[suit] === 0 ? '缺门' : '单张'}`)
+    .join('、');
 }
 
 /**
@@ -725,10 +897,11 @@ function gradeFor(
   posture: LightingPosture,
   fiveCardConvention: boolean,
   leadOrderPosition: 1 | 2 | 3 | 4 | null,
+  exit: LightingExitEstimate,
 ): Graded {
   let base: Graded;
   if (card === PIG) {
-    base = gradePig(hand, s, posture, leadOrderPosition);
+    base = gradePig(hand, s, posture, leadOrderPosition, exit);
     if (s.singleSpade && (leadOrderPosition === 2 || leadOrderPosition === 3) && base.grade === 'C') {
       base = {
         ...base,
@@ -737,11 +910,11 @@ function gradeFor(
       };
     }
   } else if (card === SHEEP) {
-    base = gradeSheep(s);
+    base = gradeSheep(s, exit);
   } else if (card === TRANSFORMER) {
     base = gradeTransformer(hand, s);
   } else {
-    base = gradeHearts(hand, s, posture);
+    base = gradeHearts(hand, s, posture, exit);
   }
 
   const rule = mandatoryRule(card, hand, s, posture, fiveCardConvention);
@@ -1095,6 +1268,7 @@ export function evaluateLightingV15(
 
   for (const card of KEY_CARDS) {
     if (!has(hand, card)) continue;
+    const exit = estimateLightingExit(hand, card, structure);
     const graded = gradeFor(
       card,
       hand,
@@ -1102,6 +1276,7 @@ export function evaluateLightingV15(
       posture,
       fiveCardConvention,
       leadOrderPosition,
+      exit,
     );
     const gate = postureAllows(card, graded.grade, posture, graded.mandatory);
     const recommendation = recommendationFor(graded.grade, gate.allowed, graded.mandatory === true);
@@ -1126,6 +1301,14 @@ export function evaluateLightingV15(
       `档位${graded.grade}`,
       `路线${graded.route}`,
       ...graded.reasons,
+      /*
+       * Keep the shedding detail on the two cards whose routing consumes it.
+       * Collect-hearts candidates would otherwise show unrelated exit windows,
+       * and the sheep/transformer estimates are explanatory only.
+       */
+      ...(card === PIG || (card === HEART_A && graded.route !== 'collectHearts')
+        ? exit.reasons
+        : []),
       ...(graded.mandatory === true ? ['五张套约定：强制亮牌'] : []),
       ...(policyVetoReasons.length > 0 ? [`否决码：${policyVetoReasons.join('、')}`] : []),
       `姿态${posture.kind}`,
@@ -1148,6 +1331,7 @@ export function evaluateLightingV15(
       riskWarnings,
       effectiveSet,
       autoReveal,
+      exit,
     };
     evaluations.push(evaluation);
 
@@ -1191,7 +1375,7 @@ export function evaluateLightingV15(
   }
 
   const reasons = [
-    `V1.8 亮牌：姿态=${posture.kind}，己方=${posture.ownScore}，敌方=${posture.opponentScore}${posture.lateDeal ? '，逼近20副' : ''}，五张套约定=${fiveCardConvention ? '开' : '关'}`,
+    `V1.8.1 亮牌：姿态=${posture.kind}，己方=${posture.ownScore}，敌方=${posture.opponentScore}${posture.lateDeal ? '，逼近20副' : ''}，五张套约定=${fiveCardConvention ? '开' : '关'}`,
     ...evaluations.map(
       ({ card, grade, route, reasons: detail }) =>
         `${cardLabel(card)} ${grade}/${route}: ${detail.join('；')}`,
@@ -1207,7 +1391,7 @@ export function evaluateLightingV15(
     selected.length === 0
       ? '结论：不亮'
       : `结论：亮 ${selectedCards.map(cardLabel).join('、')}`,
-    '参数版本：V1.8-heuristic（L-Grade 启发式，未校准 ΔUtility）',
+    '参数版本：V1.8.1-heuristic（L-Grade + 脱手概率启发式，未校准 ΔUtility）',
   ];
 
   return {

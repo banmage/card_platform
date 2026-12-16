@@ -377,12 +377,14 @@ describe('V1.8 five-card suit conventions', () => {
       C('♦', 2),
       C('♦', 3),
       C('♦', 4),
-      ...cards([['♠', 2], ['♠', 3], ['♠', 4], ['♠', 5]]),
+      ...cards([['♠', 2], ['♠', 3], ['♠', 4]]),
       ...cards([['♥', 2], ['♥', 3], ['♥', 4]]),
-      C('♣', 2),
+      ...cards([['♣', 2], ['♣', 3]]),
     ];
-    // One ring, no length edge: ordinary grading is C, and an even window
-    // keeps C candidates unlit.
+    // One ring, no length edge and no side void/singleton: ordinary grading
+    // is D, and an even window keeps it unlit. (The owner side-short rule is
+    // deliberately not triggered here, so this still isolates the convention
+    // being off by default.)
     const decision = chooseLightingV15(hand, ctx());
     expect(decision.cards).toEqual([]);
     expect(decision.evaluation?.recommendation).toBe('not_recommended');
@@ -656,6 +658,181 @@ describe('V1.8 route, auto-reveal and guardrail behaviour', () => {
     expect(t2Decision.cards).toEqual([TRANSFORMER]);
     expect(t2Decision.evaluation?.candidates.find(({ card }) => card === TRANSFORMER)?.route)
       .toBe('longTransformer');
+  });
+});
+
+describe('V1.8.1 lighting exit probability', () => {
+  it('lights ♥A and the sheep for 1_1_1 (five hearts with ♥2 and a spade singleton)', () => {
+    /*
+     * Deal 1_1_1 South: ♠3 ♥AQ862 ♦KQJ4 ♣K92. The old route-one B grade
+     * gated ♥A out of an even window, although three small hearts including
+     * ♥2 absorb early tricks and the singleton ♠3 creates a void discard
+     * window for ♥A/♥Q. The hand lit ♦J + ♥A in the recorded deal.
+     */
+    const hand = cards([
+      ['♠', 3],
+      ['♥', 14], ['♥', 12], ['♥', 8], ['♥', 6], ['♥', 2],
+      ['♦', 13], ['♦', 12], ['♦', 11], ['♦', 4],
+      ['♣', 13], ['♣', 9], ['♣', 2],
+    ]);
+    const evaluation = evaluateLightingV15(hand, ctx());
+    expect(evaluation.selected).toEqual(expect.arrayContaining([HEART_A, SHEEP]));
+    const heart = evaluation.candidates.find(({ card }) => card === HEART_A);
+    expect(heart?.grade).toBe('A');
+    expect(heart?.route).toBe('sellHearts');
+    expect(heart?.mandatory).toBe(true);
+    expect(heart?.recommendation).toBe('force');
+    expect(heart?.exit.route).toBe('shortSuit');
+    expect(heart?.exit.probability).toBeGreaterThanOrEqual(0.6);
+    expect(heart?.reasons.join('\n')).toContain('含♥2');
+  });
+
+  it('lights the five-card pig for 1_1_6 (diamond void)', () => {
+    /*
+     * Deal 1_1_6 South: ♠QT832 ♥J975 ♣J973 + ♦ void. The old A template
+     * required a side A/K entry, so the pig fell through to D and was never
+     * recommended. The diamond void is a concrete opponent-winning discard
+     * window; the recorded deal sold the lit pig on trick 5.
+     */
+    const hand = cards([
+      ['♠', 12], ['♠', 10], ['♠', 8], ['♠', 3], ['♠', 2],
+      ['♥', 11], ['♥', 9], ['♥', 7], ['♥', 5],
+      ['♣', 11], ['♣', 9], ['♣', 7], ['♣', 3],
+    ]);
+    const evaluation = evaluateLightingV15(hand, ctx({ A: 130, B: -420 }, 'S', 6));
+    expect(evaluation.selected).toEqual([PIG]);
+    const pig = evaluation.candidates.find(({ card }) => card === PIG);
+    expect(pig?.grade).toBe('A');
+    expect(pig?.route).toBe('sellPig');
+    expect(pig?.mandatory).toBe(true);
+    expect(pig?.recommendation).toBe('force');
+    expect(pig?.exit.route).toBe('void');
+    expect(pig?.exit.probability).toBeGreaterThanOrEqual(0.6);
+    expect(pig?.reasons.join('\n')).toContain('♦缺门');
+  });
+
+  it('lights the owner hand ♠AQ743 ♥KJ964 ♣ void ♦AJ5 in an even window', () => {
+    /*
+     * Owner rule: a five-card (or longer) key suit with any side void or
+     * singleton is a forced light. This hand has a club void and side controls
+     * (♥K/♦A), so it used to hit the generic "trap medium" B branch before the
+     * void route and was gated out of an even window. The void is the
+     * strongest exit; the pig must be forced even with the five-card
+     * convention off.
+     */
+    const hand = cards([
+      ['♠', 14], ['♠', 12], ['♠', 7], ['♠', 4], ['♠', 3],
+      ['♥', 13], ['♥', 11], ['♥', 9], ['♥', 6], ['♥', 4],
+      ['♦', 14], ['♦', 11], ['♦', 5],
+    ]);
+    const evaluation = evaluateLightingV15(hand, ctx());
+    expect(evaluation.selected).toEqual([PIG]);
+    const pig = evaluation.candidates.find(({ card }) => card === PIG);
+    expect(pig?.grade).toBe('A');
+    expect(pig?.route).toBe('sellPig');
+    expect(pig?.mandatory).toBe(true);
+    expect(pig?.recommendation).toBe('force');
+    expect(pig?.exit.route).toBe('void');
+    expect(pig?.reasons.join('\n')).toContain('♣缺门');
+  });
+
+  it('forces a five-card pig with a side singleton and no void', () => {
+    // Same shape as the owner hand, but the club void becomes a singleton.
+    // "Void or singleton" is the extended rule; the route must force the light.
+    const hand = cards([
+      ['♠', 14], ['♠', 12], ['♠', 7], ['♠', 4], ['♠', 3],
+      ['♥', 13], ['♥', 11], ['♥', 9], ['♥', 6],
+      ['♦', 14], ['♦', 11], ['♦', 5],
+      ['♣', 2],
+    ]);
+    const evaluation = evaluateLightingV15(hand, ctx());
+    expect(evaluation.selected).toEqual([PIG]);
+    const pig = evaluation.candidates.find(({ card }) => card === PIG);
+    expect(pig?.grade).toBe('A');
+    expect(pig?.route).toBe('sellPig');
+    expect(pig?.mandatory).toBe(true);
+    expect(pig?.recommendation).toBe('force');
+    expect(pig?.exit.route).toBe('shortSuit');
+    expect(pig?.reasons.join('\n')).toContain('♣单张');
+  });
+
+  it('forces a four-card sheep with a side singleton', () => {
+    /*
+     * Owner rule: with a side void/singleton the sheep only needs four
+     * diamonds (the pig still needs five). ♦J + three diamonds plus a club
+     * singleton is a concrete "discard the sheep to partner" window.
+     */
+    const hand = cards([
+      ['♠', 14], ['♠', 13], ['♠', 9], ['♠', 8],
+      ['♥', 13], ['♥', 9], ['♥', 6], ['♥', 4],
+      ['♦', 11], ['♦', 14], ['♦', 5], ['♦', 4],
+      ['♣', 2],
+    ]);
+    const evaluation = evaluateLightingV15(hand, ctx());
+    expect(evaluation.selected).toEqual([SHEEP]);
+    const sheep = evaluation.candidates.find(({ card }) => card === SHEEP);
+    expect(sheep?.grade).toBe('A');
+    expect(sheep?.route).toBe('sellSheep');
+    expect(sheep?.mandatory).toBe(true);
+    expect(sheep?.recommendation).toBe('force');
+    expect(sheep?.reasons.join('\n')).toContain('♣单张');
+  });
+
+  it('does not light ♥AQJ96 with a side singleton and too few small hearts', () => {
+    /*
+     * ♥AQJ96 has only one small heart (♥6) and is missing ♥K, so neither the
+     * three-small-card shedding route nor a strong collect-all-red route is
+     * available. The owner rule keeps it dark even though a club singleton
+     * exists.
+     */
+    const hand = cards([
+      ['♠', 13], ['♠', 8], ['♠', 4], ['♠', 3],
+      ['♥', 14], ['♥', 12], ['♥', 11], ['♥', 9], ['♥', 6],
+      ['♦', 7], ['♦', 5], ['♦', 4],
+      ['♣', 2],
+    ]);
+    const evaluation = evaluateLightingV15(hand, ctx());
+    expect(evaluation.selected).toEqual([]);
+    const heart = evaluation.candidates.find(({ card }) => card === HEART_A);
+    expect(heart?.grade).toBe('V');
+    expect(heart?.policyVetoReasons).toContain('HEART_NO_SHED_NO_COLLECT');
+    expect(heart?.reasons.join('\n')).toContain('小红桃仅1张');
+  });
+
+  it('forces a five-card heart suit with three small hearts but no ♥2', () => {
+    // ♥AQ876: three small hearts (8/7/6) without the absolute lowest ♥2.
+    // The owner rule only asks for three small cards, not specifically ♥2.
+    const hand = cards([
+      ['♠', 13], ['♠', 9], ['♠', 5], ['♠', 4],
+      ['♥', 14], ['♥', 12], ['♥', 8], ['♥', 7], ['♥', 6],
+      ['♦', 13], ['♦', 3], ['♦', 2],
+      ['♣', 2],
+    ]);
+    const evaluation = evaluateLightingV15(hand, ctx());
+    expect(evaluation.selected).toEqual([HEART_A]);
+    const heart = evaluation.candidates.find(({ card }) => card === HEART_A);
+    expect(heart?.grade).toBe('A');
+    expect(heart?.route).toBe('sellHearts');
+    expect(heart?.mandatory).toBe(true);
+    expect(heart?.recommendation).toBe('force');
+    expect(heart?.reasons.join('\n')).toContain('3张小牌');
+  });
+
+  it('keeps a five-card pig with no void/singleton dark', () => {
+    /*
+     * Same spades, but the side suits are 2-3-3 with no void or singleton.
+     * The exit estimate can still see late long-suit windows, but the
+     * V1.8.1 void/singleton route must not fire without a concrete early exit.
+     */
+    const hand = cards([
+      ['♠', 12], ['♠', 10], ['♠', 8], ['♠', 3], ['♠', 2],
+      ['♥', 11], ['♥', 9],
+      ['♦', 2], ['♦', 3], ['♦', 4],
+      ['♣', 11], ['♣', 9], ['♣', 7],
+    ]);
+    const evaluation = evaluateLightingV15(hand, ctx({ A: 130, B: -420 }, 'S', 6));
+    expect(evaluation.selected).not.toContain(PIG);
+    expect(evaluation.candidates.find(({ card }) => card === PIG)?.exit.route).toBe('longSuit');
   });
 });
 

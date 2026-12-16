@@ -11,6 +11,27 @@ export const STRATEGY_BUFFER_THRESHOLD = -500;
 export const STRATEGY_SURGE_THRESHOLD = 800;
 export const STRATEGY_SAFE_THRESHOLD = 500;
 
+/**
+ * V1.8.1 lighting-exit parameters ([P], calibrated=false).
+ *
+ * These structural weights feed `lightingExit.ts`. They may upgrade a route's
+ * L-Grade (e.g. heart sell route, side-short pig/sheep route) and explain it,
+ * but never become hard rules or enter `ΔUtility`.
+ */
+export const LIGHTING_EXIT = {
+  BASE_OPPONENT_WIN_SHARE: 2 / 3,
+  BASE_TEAM_WIN_SHARE: 1 / 3,
+  TARGET_HIGH_CARD_SHIFT: 0.12,
+  OWN_HIGH_CARD_SHIFT: 0.08,
+  MIN_WIN_SHARE: 0.15,
+  MAX_WIN_SHARE: 0.9,
+  PIG_HIGHER_SPADE_WEIGHT: 0.45,
+  SIDE_SHORT_SELL_PROBABILITY: 0.6,
+  SELL_HEARTS_PROBABILITY: 0.6,
+  LOW_HEART_MAX_RANK: 8,
+  LOW_HEART_MIN_COUNT: 3,
+} as const;
+
 /** Approach the 20-deal cap: R-77 fallback pig head risk. */
 export const LATE_DEAL_NUMBER = 18;
 

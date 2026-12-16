@@ -10,6 +10,7 @@ import {
 } from '@card-platform/pig-domain';
 import { knownPlayedSet, projectTrickWinner } from '../evaluate';
 import { canSweepHearts, clamp01 } from './handAnalyzer';
+import { estimateFinalSheepShares } from './sheepProbability';
 import type {
   HandFeatures,
   ProbabilityEstimate,
@@ -81,23 +82,44 @@ function seatHearts(
   };
 }
 
+function pendingTrickHeartsForSeat(
+  context: PlayDecisionContext,
+  seat: Seat,
+): CardCode[] {
+  const hearts = heartsOf(context.currentTrick.map((play) => play.card));
+  if (hearts.length === 0) return [];
+  const projection = projectTrickWinner(
+    context,
+    context.currentTrick,
+    knownPlayedSet(context.playedCards ?? [], context.capturedCards),
+  );
+  return projection.winner === seat && projection.probability >= 0.999
+    ? hearts
+    : [];
+}
+
 function canSeatSweepAllHearts(
   context: PlayDecisionContext,
   world: WeightedWorld,
   seat: Seat,
 ): boolean {
   const own = seatHearts(context, world, seat);
+  const pendingOwn = pendingTrickHeartsForSeat(context, seat);
   const outside: CardCode[] = [];
   for (const other of SEATS) {
     if (other === seat) continue;
     outside.push(...heartsOf(world.world.hands[other] ?? []));
     outside.push(...heartsOf(context.capturedCards[other] ?? []));
   }
+  for (const heart of heartsOf(context.currentTrick.map((play) => play.card))) {
+    if (!pendingOwn.includes(heart)) outside.push(heart);
+  }
+  const ownTotal = own.hand.length + own.captured.length + pendingOwn.length;
   if (outside.length === 0) {
-    return own.hand.length + own.captured.length === 13;
+    return ownTotal === 13;
   }
   return canSweepHearts(own.hand, outside) &&
-    own.hand.length + own.captured.length + outside.length === 13;
+    ownTotal + outside.length === 13;
 }
 
 function canSeatSlam(
@@ -106,8 +128,19 @@ function canSeatSlam(
   seat: Seat,
 ): boolean {
   if (!canSeatSweepAllHearts(context, world, seat)) return false;
+  const projection =
+    context.currentTrick.length > 0
+      ? projectTrickWinner(
+          context,
+          context.currentTrick,
+          knownPlayedSet(context.playedCards ?? [], context.capturedCards),
+        )
+      : null;
   return KEY_CARDS.every((card) => {
     if ((context.capturedCards[seat] ?? []).includes(card)) return true;
+    if (context.currentTrick.some((play) => play.card === card)) {
+      return projection?.winner === seat && projection.probability >= 0.999;
+    }
     if (seat === context.seat && context.hand.includes(card)) return true;
     return (world.world.hands[seat] ?? []).includes(card);
   });
@@ -120,12 +153,6 @@ function selfPigCaptureEstimate(context: PlayDecisionContext, features: HandFeat
     return clamp01(0.2 + 0.6 * (features.keyCardFeatures.heldStructure.PIG_SQ?.nestPigRisk ?? 0));
   }
   return 0.1;
-}
-
-function selfSheepCaptureEstimate(context: PlayDecisionContext): number {
-  if ((context.capturedCards[context.seat] ?? []).includes(SHEEP)) return 1;
-  if (capturedBy(context, SHEEP) !== null) return 0;
-  return context.hand.includes(SHEEP) ? 0.5 : 0.2;
 }
 
 function selfTransformerCaptureEstimate(context: PlayDecisionContext): number {
@@ -181,7 +208,8 @@ export function estimateProbabilities(
   ), weights);
 
   const pig = selfPigCaptureEstimate(context, features);
-  const sheep = selfSheepCaptureEstimate(context);
+  const sheepShares = estimateFinalSheepShares(context, worlds);
+  const sheep = sheepShares[context.seat] ?? 0;
   const transformer = selfTransformerCaptureEstimate(context);
   const nestPig = context.hand.includes(PIG)
     ? (features.keyCardFeatures.heldStructure.PIG_SQ?.nestPigRisk ?? 0)

@@ -345,6 +345,25 @@ test.describe('phase-1 table vertical slice', () => {
     await expect(page.getByRole('button', { name: '动态分析' })).toBeVisible();
   });
 
+  test('opens the dynamic holding analysis during lighting', async ({ page }) => {
+    const seed = '0'.repeat(62) + '23';
+    await page.goto(`/?seed=${seed}`);
+    await page.locator('.welcome-panel').getByRole('button', { name: '新建对局' }).click();
+    await expect(page.getByText('亮牌阶段')).toBeVisible();
+
+    await page.getByRole('button', { name: '动态分析' }).click();
+    await expect(page.getByRole('dialog', { name: '动态持牌分析' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: '亮牌前牌情动态' })).toBeVisible();
+    await expect(page.locator('.dynamic-analysis-sub')).toContainText('亮牌阶段');
+    await expect(page.locator('.status-strip')).toHaveCount(0);
+    await expect(page.locator('.external-table tbody tr.external-row')).toHaveCount(52);
+    await expect(page.locator('.seat-outlook-table tbody tr')).toHaveCount(9);
+
+    await page.getByRole('button', { name: '关闭动态分析' }).click();
+    await expect(page.getByRole('dialog', { name: '动态持牌分析' })).not.toBeVisible();
+    await expect(page.getByRole('button', { name: '提交亮牌' })).toBeVisible();
+  });
+
   test('opens the dynamic holding analysis with external cards and seat outlooks', async ({ page }) => {
     const seed = '0'.repeat(62) + '23';
     await page.goto(`/?seed=${seed}`);
@@ -357,13 +376,125 @@ test.describe('phase-1 table vertical slice', () => {
     await page.getByRole('button', { name: '动态分析' }).click();
     await expect(page.getByRole('dialog', { name: '动态持牌分析' })).toBeVisible();
     await expect(page.getByRole('heading', { name: '当前出牌动态' })).toBeVisible();
-    await expect(page.locator('.external-table tbody tr.external-row')).toHaveCount(39);
-    await expect(page.locator('.seat-outlook-table tbody tr')).toHaveCount(4);
+    await expect(page.locator('.dynamic-analysis-sub')).toContainText('第 1 墩 · 第 4 手');
+    await expect(page.locator('.dynamic-analysis-sub')).not.toContainText('采样世界');
+    await expect(page.locator('.status-strip')).toHaveCount(0);
+    await expect(page.getByText('亮牌摘要')).toHaveCount(0);
+    await expect(page.getByText('亮牌归属')).toHaveCount(0);
+    await expect(page.getByText('外部牌', { exact: true })).toHaveCount(0);
+    await expect(page.getByRole('heading', { name: '我方手牌分析' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: '牌张总览' })).toBeVisible();
+    await expect(page.locator('.hand-chip small, .hand-chip i')).toHaveCount(0);
+    await expect(page.locator('.external-table tbody tr.external-row .key-mark')).toHaveCount(0);
+    await expect(page.getByLabel('排序外部牌')).toHaveCount(0);
+    await expect(page.locator('.table-controls select')).toHaveCount(0);
+    await expect(page.getByLabel('搜索牌名')).toBeVisible();
+    await expect(page.locator('.suit-group-row')).toHaveCount(0);
+    expect(
+      await page.locator('.external-table thead th').allTextContents(),
+    ).toEqual(['序号', '南', '另三家持牌', '东', '北', '西', '确定性']);
+    await expect(page.locator('.external-table thead')).not.toContainText('外部(不含南)');
+    await expect(page.locator('.external-table tbody tr.external-row.is-viewer')).toHaveCount(13);
+    const viewerRow = page.locator('.external-table tbody tr.external-row.is-viewer').first();
+    await expect(viewerRow.locator('td').nth(1)).not.toBeEmpty();
+    await expect(viewerRow.locator('td').nth(2)).toBeEmpty();
+    await expect(page.getByRole('heading', { name: '收齐与风险概率' })).toHaveCount(0);
+    await expect(page.locator('.holdings-details')).toHaveCount(0);
+    await expect(page.getByRole('heading', { name: '各家持牌概览' })).toHaveCount(0);
+    await expect(page.getByRole('heading', { name: '缺门矩阵' })).toHaveCount(0);
+    await expect(page.locator('.void-table')).toHaveCount(0);
+    await expect(page.locator('.header-badges')).toHaveCount(0);
+    await expect(page.getByText('仅推断，非确定事实；合法出牌以规则引擎为准')).toHaveCount(0);
+    expect(
+      await page.evaluate(() => {
+        const tasks = document.querySelector('.tasks-panel');
+        const overview = document.querySelector('.analysis-center');
+        if (!tasks || !overview) return false;
+        return Boolean(
+          tasks.compareDocumentPosition(overview) & Node.DOCUMENT_POSITION_FOLLOWING,
+        );
+      }),
+    ).toBe(true);
+    await expect(page.locator('.seat-outlook-table .seat-prob-fill')).toHaveCount(24);
+    await expect(page.locator('.seat-outlook-table tbody')).not.toContainText('持羊概率');
+    await expect(page.locator('.seat-outlook-table tbody')).not.toContainText('持变概率');
+    await expect(page.locator('.structure-table thead')).not.toContainText('理论范围');
+    await expect(page.locator('.key-card-table tbody tr')).toHaveCount(4);
+    await expect(page.locator('.key-card-table thead')).toContainText('原持有');
+    await expect(page.locator('.key-card-table thead')).toContainText('首引状态');
+    await expect(page.locator('.key-card-table thead')).toContainText('终属');
+    await expect(page.locator('.key-card-table thead')).not.toContainText('关键牌');
+    await expect(page.locator('.firstlead-row')).toHaveCount(0);
+    await expect(page.locator('.structure-table thead')).toContainText('占比或概率');
+    await expect(page.locator('.structure-table tbody tr')).toHaveCount(3);
+    await expect(page.locator('.structure-notes p')).toHaveCount(3);
+    await expect(page.locator('.structure-table tbody')).toContainText('控制');
+    await expect(page.locator('.structure-table tbody')).toContainText('陷阱');
+    await expect(page.locator('.structure-table tbody')).toContainText('脱手');
+    await expect(page.locator('.structure-table')).not.toContainText('P_R');
+    await expect(page.locator('.structure-table')).not.toContainText('PH0');
+    await expect(page.locator('.structure-table')).not.toContainText('PH1');
+    await expect(page.locator('.structure-table')).not.toContainText('PHA');
+    await expect(page.locator('.structure-notes')).not.toContainText('红桃结构');
+    const keyLitRows = page.locator('.key-card-table tbody tr.is-lit');
+    await expect(keyLitRows).toHaveCount(1);
+    await expect(keyLitRows.locator('.key-card-face.is-lit')).toHaveCSS(
+      'background-color',
+      'rgb(246, 201, 69)',
+    );
+    await expect(keyLitRows.locator('.key-card-face.is-lit')).toHaveCSS(
+      'border-top-color',
+      'rgb(184, 134, 11)',
+    );
+    const keyUnlitFaces = page.locator(
+      '.key-card-table tbody tr:not(.is-lit) .key-card-face',
+    );
+    await expect(keyUnlitFaces).toHaveCount(3);
+    await expect(keyUnlitFaces.first()).not.toHaveClass(/is-lit/);
+    await expect(keyUnlitFaces.first()).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
+    await expect(page.locator('.fullred-card')).toHaveCount(0);
+    await expect(page.locator('.external-table tbody tr.external-row')).toHaveCount(49);
+    const seqGroups = await page
+      .locator('.external-table tbody')
+      .evaluateAll((bodies) =>
+        bodies.map((body) =>
+          Array.from(body.querySelectorAll('td.seq-cell')).map((cell) =>
+            Number(cell.textContent),
+          ),
+        ),
+      );
+    for (const seqs of seqGroups) {
+      expect(seqs).toEqual(seqs.map((_, index) => index + 1));
+    }
+    await expect(page.locator('.analysis-left .tasks-panel')).toHaveCount(1);
+    await expect(page.locator('.external-table thead th')).toHaveCount(7);
+    await expect(page.locator('.external-table thead')).not.toContainText('最可能');
+    await expect(page.locator('.external-table thead')).not.toContainText('证据');
+    await expect(page.locator('.external-table tbody tr.external-row .probability-cell.is-top').first()).toBeVisible();
+    await expect(page.locator('.played-details > summary')).toContainText('已打出牌详情（3 张）');
+    await page.locator('.played-details > summary').click();
+    await expect(page.locator('.played-table tbody tr.played-row')).toHaveCount(3);
+    await expect(page.locator('.seat-outlook-table thead')).toContainText('南');
+    await expect(page.locator('.seat-outlook-table thead')).toContainText('东');
+    await expect(page.locator('.seat-outlook-table thead')).toContainText('北');
+    await expect(page.locator('.seat-outlook-table thead')).toContainText('西');
+    await expect(page.locator('.seat-outlook-table tbody')).toContainText('得羊概率');
+    await expect(page.locator('.seat-outlook-table tbody')).toContainText('得猪概率');
+    await expect(page.locator('.seat-outlook-table tbody')).toContainText('得变概率');
+    await expect(page.locator('.seat-outlook-table tbody')).toContainText('已收货');
+    await expect(
+      page.locator('.seat-outlook-table tbody tr').filter({ hasText: '已收货' }).locator('th'),
+    ).toHaveText('已收货');
+    await expect(page.locator('.seat-outlook-table tbody')).toContainText('座席分数预估');
+    await expect(page.locator('.seat-outlook-table tbody tr')).toHaveCount(9);
 
-    await page.getByLabel('筛选外部牌').selectOption('key');
-    await expect(page.locator('.external-table tbody tr.external-row')).toHaveCount(3);
+    await page.getByLabel('搜索牌名').fill('猪');
+    await expect(page.locator('.external-table tbody tr.external-row')).toHaveCount(1);
     await page.locator('.external-table tbody tr.external-row').first().click();
     await expect(page.locator('.detail-hero')).toBeVisible();
+    await expect(page.locator('.detail-probabilities')).toHaveCount(0);
+    await expect(page.locator('.detail-meta')).toHaveCount(0);
+    await expect(page.locator('.detail-panel')).toContainText('主要证据');
   });
 
   test('edits a profile into a new revision and deletes only that revision', async ({ page }) => {
@@ -579,6 +710,43 @@ test.describe('phase-1 table vertical slice', () => {
     await expect(northLit.locator('.pc[aria-label="♥A 红桃A"]')).toBeVisible();
     await expect(northLit.locator('.pc[aria-label="♠Q 猪 自动亮牌"]')).toBeVisible();
     await expect(northLit.locator('.auto-tag')).toHaveCount(1);
+
+    await page.getByRole('button', { name: '动态分析' }).click();
+    await expect(page.getByRole('dialog', { name: '动态持牌分析' })).toBeVisible();
+    const southLitTransformer = page
+      .locator('.external-table tbody tr.external-row.is-viewer.is-lit')
+      .filter({ hasText: '♣10' });
+    await expect(southLitTransformer).toHaveCount(1);
+    const transformerFace = southLitTransformer.locator('.card-face');
+    await expect(transformerFace).toHaveCSS('background-color', 'rgb(246, 201, 69)');
+    await expect(transformerFace).toHaveCSS('border-top-color', 'rgb(184, 134, 11)');
+    await expect(southLitTransformer.locator('.card-lock')).toHaveCount(1);
+    expect(
+      await page
+        .locator('.external-table tbody tr.external-row.is-lit')
+        .evaluateAll((rows) =>
+          rows.every((row) => {
+            const face = row.querySelector('.card-face');
+            if (!face) return false;
+            let sibling = face.nextElementSibling;
+            if (sibling?.classList.contains('auto-lit-bracket')) {
+              sibling = sibling.nextElementSibling;
+            }
+            return sibling?.classList.contains('card-lock') ?? false;
+          }),
+        ),
+    ).toBe(true);
+    const autoLitOverviewRow = page
+      .locator('.external-table tbody tr.external-row.is-lit')
+      .filter({ hasText: '♠Q' });
+    await expect(autoLitOverviewRow).toHaveCount(1);
+    await expect(autoLitOverviewRow.locator('.auto-lit-bracket')).toHaveCount(2);
+    const keyLitFaces = page.locator('.key-card-table tbody .key-card-face.is-lit');
+    await expect(keyLitFaces).toHaveCount(4);
+    for (const face of await keyLitFaces.all()) {
+      await expect(face).toHaveCSS('background-color', 'rgb(246, 201, 69)');
+      await expect(face).toHaveCSS('border-top-color', 'rgb(184, 134, 11)');
+    }
   });
 
   test('replays an imported deal and restarts it for manual play', async ({ page }) => {

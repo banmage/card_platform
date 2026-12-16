@@ -50,6 +50,31 @@ function context(overrides: Partial<PlayDecisionContext> & {
 }
 
 describe('V1.5 task planner', () => {
+  it('lists each lit own good as its own ordered sell task', () => {
+    const goods = [PIG, HEART_A, SHEEP];
+    const hand = [...goods, C('♣', 2), C('♣', 3), C('♣', 4)];
+    const plan = buildTaskPlan(context({
+      seat: 'S',
+      hand,
+      legalCards: hand,
+      litCards: goods,
+      revealedLights: goods.map((card) => ({ card, seat: 'S' as const, isAuto: false })),
+      handCounts: { S: 6, E: 16, N: 15, W: 15 },
+    }));
+    const sellTasks = plan.tasks.filter((task) => task.kind === 'SELL_OWN_GOODS');
+    expect(sellTasks.map((task) => task.reason).sort()).toEqual([
+      '卖出自己亮的货：♠Q',
+      '卖出自己亮的货：♥A',
+      '卖出自己亮的货：♦J',
+    ].sort());
+    expect(new Set(sellTasks.map((task) => task.id)).size).toBe(3);
+    for (let index = 1; index < plan.tasks.length; index += 1) {
+      expect(plan.tasks[index - 1]!.priority).toBeGreaterThanOrEqual(
+        plan.tasks[index]!.priority,
+      );
+    }
+  });
+
   it('ranks breaking an opponent full-red above ordinary avoidance', () => {
     const plan = buildTaskPlan(context({
       seat: 'W',

@@ -2306,7 +2306,10 @@ watch(singleLegalCardKey, () => {
                 下一副
               </button>
               <button
-                v-if="gameState.phase === 'PLAYING' && gameState.hand.length > 0"
+                v-if="
+                  (gameState.phase === 'PLAYING' || gameState.phase === 'LIGHTING') &&
+                  gameState.hand.length > 0
+                "
                 class="previous-deal-button dynamic-analysis-button"
                 type="button"
                 @click="dynamicAnalysisVisible = true"

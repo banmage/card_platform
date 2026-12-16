@@ -4,6 +4,7 @@ import {
   SEATS,
   SHEEP,
   TRANSFORMER,
+  cardLabel,
   cardRank,
   cardSuit,
   encodeCard,
@@ -356,6 +357,7 @@ function makeTask(
   status: TaskStatus,
   reason: string,
   preferredSuits: readonly Suit[] = [],
+  idSuffix = '',
 ): PlanTask {
   const priority = status === 'ACTIVE'
     ? Math.round(
@@ -366,7 +368,7 @@ function makeTask(
     )
     : 0;
   return {
-    id: `${kind}:${target}`,
+    id: idSuffix === '' ? `${kind}:${target}` : `${kind}:${target}:${idSuffix}`,
     kind,
     target,
     team: teamForSeat(target),
@@ -988,12 +990,13 @@ export function buildTaskPlan(context: PlayDecisionContext): TaskPlan {
     ));
   }
 
-  const ownLitNegative = [PIG, HEART_A].filter(
-    (card) => lit.has(card) && context.hand.includes(card),
-  );
-  const ownLitSheep = lit.has(SHEEP) && context.hand.includes(SHEEP);
-  if (ownLitNegative.length > 0 || ownLitSheep) {
-    const goods = [...ownLitNegative, ...(ownLitSheep ? [SHEEP] : [])];
+  const ownLitGoods = [
+    ...[PIG, HEART_A].filter(
+      (card) => lit.has(card) && context.hand.includes(card),
+    ),
+    ...(lit.has(SHEEP) && context.hand.includes(SHEEP) ? [SHEEP] : []),
+  ];
+  for (const good of ownLitGoods) {
     push(makeTask(
       'SELL_OWN_GOODS',
       seat,
@@ -1003,8 +1006,9 @@ export function buildTaskPlan(context: PlayDecisionContext): TaskPlan {
       remainingTricks,
       posture,
       'ACTIVE',
-      `卖出自己亮的货：${goods.map((card) => `${cardSuit(card)}${cardRank(card)}`).join('、')}`,
+      `卖出自己亮的货：${cardLabel(good)}`,
       ['♥', '♠', '♦', '♣'],
+      String(good),
     ));
   }
 
@@ -1079,7 +1083,7 @@ export function buildTaskPlan(context: PlayDecisionContext): TaskPlan {
       'ACTIVE',
       forceSelfCapture.forced
         ? `拱猪给敌方${target}：其亮猪为最后一门黑桃，领小♠逼其自收${forceSelfCapture.stuck ? '窝猪（-400）' : '猪（-200，单张例外）'}`
-        : `拱猪给敌方${target}，避免己方收猪`,
+        : `拱猪给敌方${target}，避免自己得猪`,
       ['♠'],
     ));
   }
@@ -1114,8 +1118,8 @@ export function buildTaskPlan(context: PlayDecisionContext): TaskPlan {
       posture,
       'ACTIVE',
       stuckPig
-        ? '避免己方收猪（亮猪自收触发窝猪-400）'
-        : '避免己方收猪',
+        ? '避免自己得猪（亮猪自收触发窝猪-400）'
+        : '避免自己得猪',
       ['♠'],
     ));
   } else {

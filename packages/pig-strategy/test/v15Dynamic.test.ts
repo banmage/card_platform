@@ -19,6 +19,7 @@ import {
   buildEvidenceLog,
   conventionReliability,
   dynamicLightingBias,
+  estimateFinalSheepShares,
   sampleWorlds,
   weightWorld,
   type EvidenceLog,
@@ -357,6 +358,53 @@ describe('V1.4 probability and candidate features', () => {
       expect(estimate.ci95[0]).toBeGreaterThanOrEqual(0);
       expect(estimate.ci95[1]).toBeLessThanOrEqual(1);
     }
+  });
+
+  it('estimates the lit sheep final owner from sampled diamond control and lengths', () => {
+    const handWithAce = [
+      C('♥', 13), C('♥', 12), C('♥', 11),
+      C('♦', 14), C('♦', 12), C('♦', 7), C('♦', 4),
+      C('♠', 2), C('♠', 3), C('♣', 2), C('♣', 3), C('♣', 4), C('♣', 5),
+    ];
+    const ctx = context({
+      seat: 'S',
+      hand: handWithAce,
+      legalCards: handWithAce,
+      handCounts: { S: 13, E: 13, N: 13, W: 13 },
+      litCards: [SHEEP],
+      revealedLights: [{ card: SHEEP, seat: 'N', isAuto: false }],
+    });
+    const analysis = analyzeDynamicPlay(ctx, { sampleCount: 48 });
+    expect(analysis.probabilities.pSelfCapturesSheep.value).toBeGreaterThan(0.95);
+    expect(analysis.probabilities.pSelfCapturesSheep.value).toBeLessThanOrEqual(1);
+
+    const shares = estimateFinalSheepShares(ctx, analysis.worlds);
+    expect(shares.S).toBeCloseTo(
+      analysis.probabilities.pSelfCapturesSheep.value,
+      6,
+    );
+    expect(shares.S).toBeGreaterThan(0.95);
+    expect(Object.values(shares).reduce((sum, value) => sum + value, 0)).toBeCloseTo(
+      1,
+      9,
+    );
+
+    const handWithKing = [...handWithAce];
+    handWithKing[3] = C('♦', 13);
+    const weakerCtx = context({
+      seat: 'S',
+      hand: handWithKing,
+      legalCards: handWithKing,
+      handCounts: { S: 13, E: 13, N: 13, W: 13 },
+      litCards: [SHEEP],
+      revealedLights: [{ card: SHEEP, seat: 'N', isAuto: false }],
+    });
+    const weaker = analyzeDynamicPlay(weakerCtx, { sampleCount: 48 });
+    expect(weaker.probabilities.pSelfCapturesSheep.value).toBeLessThan(
+      analysis.probabilities.pSelfCapturesSheep.value,
+    );
+    expect(weaker.probabilities.pSelfCapturesSheep.value).toBeGreaterThan(0);
+    expect(weaker.probabilities.pSelfCapturesSheep.value).toBeLessThanOrEqual(1);
   });
 
   it('returns candidate features only for the legal set and marks hard-safe discards', () => {

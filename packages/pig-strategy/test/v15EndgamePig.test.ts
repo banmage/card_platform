@@ -442,7 +442,7 @@ describe('V1.5 endgame pig avoidance', () => {
     const decision = choosePlayV15(ctx);
     expect(decision.card).not.toBe(PIG);
     expect(decision.reason).not.toContain('把猪垫给敌方');
-    expect(decision.reason).toContain('避免己方收猪');
+    expect(decision.reason).toContain('避免自己得猪');
   });
 
   it('cashes the high heart as the last player to remove the later pig endplay', () => {

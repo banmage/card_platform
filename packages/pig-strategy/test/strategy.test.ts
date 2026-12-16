@@ -227,9 +227,9 @@ describe('strategy extension lighting policy', () => {
       encodeCard('♦', 2),
       encodeCard('♦', 3),
       encodeCard('♦', 4),
-      ...Array.from({ length: 4 }, (_, index) => encodeCard('♠', index + 2)),
+      ...Array.from({ length: 3 }, (_, index) => encodeCard('♠', index + 2)),
       ...Array.from({ length: 3 }, (_, index) => encodeCard('♥', index + 2)),
-      encodeCard('♣', 2),
+      ...Array.from({ length: 2 }, (_, index) => encodeCard('♣', index + 2)),
     ];
     const context = {
       seat: 'S' as const,

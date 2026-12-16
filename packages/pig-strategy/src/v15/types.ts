@@ -17,6 +17,7 @@ export type LightingRoute =
   | 'sellSheep'
   | 'collectHearts'
   | 'sellHeartAce'
+  | 'sellHearts'
   | 'gambleHeartAce'
   | 'soloTransformer'
   | 'longTransformer'
@@ -24,6 +25,27 @@ export type LightingRoute =
   | 'clearSuitPig'
   | 'singlePigGamble'
   | 'none';
+
+/** Which side should win the trick for a lit key card to be safe. */
+export type LightingExitTarget = 'opponent' | 'team';
+
+export type LightingExitRoute = 'void' | 'shortSuit' | 'lowExit' | 'longSuit' | 'none';
+
+/** V1.8.1 structural shedding estimate; heuristic, not a calibrated probability. */
+export interface LightingExitEstimate {
+  readonly card: CardCode;
+  readonly target: LightingExitTarget;
+  readonly probability: number;
+  readonly route: LightingExitRoute;
+  readonly windowCount: number;
+  readonly windowRate: number;
+  readonly keyLength: number;
+  readonly keyOutside: number;
+  readonly lowExitCount: number;
+  readonly reasons: readonly string[];
+  readonly heuristic: true;
+  readonly calibrated: false;
+}
 
 export type AutoRevealCertainty = 'CERTAIN_AUTO' | 'CERTAIN_NO_AUTO' | 'POSSIBLE';
 
@@ -112,6 +134,8 @@ export interface LightingCandidateEvaluation extends LightingCandidate {
   /** Candidate set ∪ forced auto-reveal cards for this single candidate. */
   readonly effectiveSet: readonly CardCode[];
   readonly autoReveal: AutoRevealEffect;
+  /** V1.8.1 shedding estimate used by the route/grade explanation. */
+  readonly exit: LightingExitEstimate;
 }
 
 export interface LightingEvaluation {

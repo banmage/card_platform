@@ -24,6 +24,10 @@ export {
 } from './worldSampler';
 export { estimateProbabilities } from './probability';
 export {
+  estimateFinalSheepShares,
+  rolloutSheepOwner,
+} from './sheepProbability';
+export {
   analyzeDynamicPlay,
   buildCandidateFeatures,
   candidateOutcomes,
