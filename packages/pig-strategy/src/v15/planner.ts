@@ -34,7 +34,12 @@ import {
   trickRawValue,
   unseenSuitCards,
 } from './evaluate';
-import { clearPigExitStatus, type PlanTask, type TaskPlan } from './tasks';
+import {
+  clearPigExitStatus,
+  isOwnSellTaskKind,
+  type PlanTask,
+  type TaskPlan,
+} from './tasks';
 
 const DIAMOND_A = encodeCard('♦', 14);
 const DIAMOND_K = encodeCard('♦', 13);
@@ -257,6 +262,15 @@ export const TASK_SCORE = {
    * caller already suppresses the route in that case).
    */
   AVOID_PIG_CASH_HIGH_HEART: 520,
+  /**
+   * Dynamic key-card comparison: a live lit sheep (+200) is worth more than
+   * an unlit pig (-100). When both are in the same trick and our team wins,
+   * the joint net value is +100, so the old "self-capture pig" penalty
+   * (-240) must yield to the net value instead of vetoing the sheep route.
+   */
+  AVOID_PIG_SHEEP_JOINT: 120,
+  /** With a live lit sheep on the board, leading the pig is no longer a pure loss. */
+  AVOID_PIG_SHEEP_LEAD: 30,
 
   AVOID_HEART_MAX: 170,
   AVOID_HEART_FEED_MAX: 100,
@@ -560,19 +574,6 @@ function partnerBossShedsHighHeart(
   );
 }
 
-function ownNegativeGoods(context: PlayDecisionContext, plan: TaskPlan): readonly CardCode[] {
-  const lit = new Set(context.litCards);
-  return [PIG, HEART_A].filter(
-    (card) => lit.has(card) && plan.lightsBySeat[plan.seat].includes(card) && context.hand.includes(card),
-  );
-}
-
-function ownLitSheep(context: PlayDecisionContext, plan: TaskPlan): boolean {
-  return new Set(context.litCards).has(SHEEP) &&
-    plan.lightsBySeat[plan.seat].includes(SHEEP) &&
-    context.hand.includes(SHEEP);
-}
-
 /**
  * The acting seat lit the pig and still holds it with a non-single spade hand,
  * so capturing it scores -400 (窝猪), not the usual -200.
@@ -754,13 +755,27 @@ function taskBias(
 
   switch (task.kind) {
     case 'BREAK_OPP_FULL_RED': {
+      /*
+       * Before the target has shown any full-red progress (captured a heart
+       * or lit ♥A), an urgent opening defense task still belongs at the top
+       * of the task list, but it must not hijack ordinary non-heart tricks or
+       * random low-heart leads. Once a heart trick is actually being played,
+       * the normal break logic applies.
+       */
+      const targetHasProgress =
+        plan.heartsBySeat[task.target].length > 0 ||
+        plan.lightsBySeat[task.target].includes(HEART_A);
       if (facts.leading) {
         if (cardIsHeart) {
+          if (!targetHasProgress) return { score: 0, reason: null };
           return {
             score: TASK_SCORE.BREAK_LEAD_HEART,
             reason: `任务：${task.reason}，领红桃逼其他家收红`,
           };
         }
+        return { score: 0, reason: null };
+      }
+      if (!targetHasProgress && facts.leadSuit !== '♥') {
         return { score: 0, reason: null };
       }
       if (!facts.trickHasHeart || facts.winner === null) return { score: 0, reason: null };
@@ -1057,34 +1072,50 @@ function taskBias(
       };
     }
 
-    case 'SELL_OWN_GOODS': {
-      const negativeGoods = ownNegativeGoods(context, plan);
-      const litSheep = ownLitSheep(context, plan);
+    case 'SELL_OWN_HEART_A':
+    case 'SELL_OWN_SHEEP':
+    case 'SELL_OWN_TRANSFORMER': {
+      const goodCard = task.kind === 'SELL_OWN_HEART_A'
+        ? HEART_A
+        : task.kind === 'SELL_OWN_SHEEP'
+          ? SHEEP
+          : TRANSFORMER;
+      const lit = new Set(context.litCards);
+      if (!lit.has(goodCard) || !context.hand.includes(goodCard)) {
+        return { score: 0, reason: null };
+      }
+      const negativeGood = goodCard === HEART_A;
+      const litSheep = goodCard === SHEEP;
+      const firstSellTask = plan.tasks.find((active) => isOwnSellTaskKind(active.kind));
+      const isFirstSellTask = firstSellTask?.id === task.id;
       if (facts.leading) {
-        if (negativeGoods.includes(card)) {
+        if (negativeGood && card === goodCard) {
           return {
             score: TASK_SCORE.SELL_LEAD_GOOD,
             reason: `任务：${task.reason}，不主动领出自己的负货`,
           };
         }
-        const lengths = (['♠', '♥', '♦', '♣'] as const)
-          .map((suit) => [suit, suitLength(context.hand, suit)] as const)
-          .filter(([, length]) => length > 0);
-        const shortest = Math.min(...lengths.map(([, length]) => length));
-        const suit = cardSuit(card);
-        const goodSuits = new Set<Suit>();
-        if (negativeGoods.includes(PIG)) goodSuits.add('♠');
-        if (negativeGoods.includes(HEART_A)) goodSuits.add('♥');
-        if (litSheep) goodSuits.add('♦');
-        if (
-          suitLength(context.hand, suit) <= 2 &&
-          suitLength(context.hand, suit) === shortest &&
-          !goodSuits.has(suit)
-        ) {
-          return {
-            score: TASK_SCORE.SELL_SHORT_VOID,
-            reason: `任务：${task.reason}，先打最短套制造缺门`,
-          };
+        if (isFirstSellTask) {
+          const lengths = (['♠', '♥', '♦', '♣'] as const)
+            .map((suit) => [suit, suitLength(context.hand, suit)] as const)
+            .filter(([, length]) => length > 0);
+          const shortest = Math.min(...lengths.map(([, length]) => length));
+          const suit = cardSuit(card);
+          const goodSuits = new Set<Suit>();
+          if (plan.tasks.some((active) => active.kind === 'SELL_OWN_HEART_A')) goodSuits.add('♥');
+          if (plan.tasks.some((active) => active.kind === 'SELL_OWN_SHEEP')) goodSuits.add('♦');
+          if (plan.tasks.some((active) => active.kind === 'SELL_OWN_TRANSFORMER')) goodSuits.add('♣');
+          if (lit.has(PIG) && context.hand.includes(PIG)) goodSuits.add('♠');
+          if (
+            suitLength(context.hand, suit) <= 2 &&
+            suitLength(context.hand, suit) === shortest &&
+            !goodSuits.has(suit)
+          ) {
+            return {
+              score: TASK_SCORE.SELL_SHORT_VOID,
+              reason: `任务：${task.reason}，先打最短套制造缺门`,
+            };
+          }
         }
         if (litSheep && cardIsSheep) {
           const partnerAceSignal = partnerShowedDiamondAce(context, plan);
@@ -1105,7 +1136,7 @@ function taskBias(
         return { score: 0, reason: null };
       }
 
-      if (!facts.followingSuit && negativeGoods.includes(card)) {
+      if (!facts.followingSuit && negativeGood && card === goodCard) {
         if (facts.winner !== null && plan.opponents.includes(facts.winner)) {
           return {
             score: TASK_SCORE.SELL_DUMP_OPPONENT,
@@ -1471,6 +1502,13 @@ function taskBias(
         return { score: 0, reason: null };
       }
       if (cardIsPig && facts.leading) {
+        if (plan.keyCards.sheepDominatesUnlitPig) {
+          const net = plan.keyCards.sheepPigJointNetValue;
+          return {
+            score: TASK_SCORE.AVOID_PIG_SHEEP_LEAD,
+            reason: `任务：${task.reason}，亮羊价值高于未亮猪，可用猪领羊（同墩净价值${net >= 0 ? '+' : ''}${net}）`,
+          };
+        }
         return {
           score: TASK_SCORE.AVOID_PIG_LEAD,
           reason: `任务：${task.reason}，不主动领猪`,
@@ -1523,6 +1561,21 @@ function taskBias(
        * AVOID_PIG_CAPTURE, and the bias is their probability-weighted sum.
        */
       const ownWinProbability = Math.max(0, Math.min(1, facts.ourTeamWinProbability));
+
+      /*
+       * The lit sheep (+200) dominates the unlit pig (-100). If both land in
+       * this trick, winning it nets +100 for our team instead of the generic
+       * "-240 self-capture" loss. Compare the actual joint key-card net value
+       * so the pig can be used as the card that brings the sheep home.
+       */
+      if (facts.trickHasSheep && plan.keyCards.sheepDominatesUnlitPig) {
+        const net = plan.keyCards.sheepPigJointNetValue;
+        const expectedNet = Math.round((2 * ownWinProbability - 1) * TASK_SCORE.AVOID_PIG_SHEEP_JOINT);
+        return {
+          score: expectedNet,
+          reason: `任务：${task.reason}，亮羊与未亮猪同墩按净价值计分（羊+200、猪-100，净${net >= 0 ? '+' : ''}${net}，己方收墩概率${Math.round(ownWinProbability * 100)}%）`,
+        };
+      }
       const opponentWinProbability = 1 - ownWinProbability;
 
       /*
@@ -2615,8 +2668,10 @@ function openingBias(
     reasons.push('开局：除羊外全大牌，领方片冲满贯');
   }
 
-  const sellTask = plan.tasks.some(
-    (task) => task.kind === 'SELL_OWN_GOODS' || task.kind === 'HELP_PARTNER_SELL',
+  const litNow = new Set(context.litCards);
+  const ownLitPigInHand = litNow.has(PIG) && context.hand.includes(PIG);
+  const sellTask = ownLitPigInHand || plan.tasks.some(
+    (task) => isOwnSellTaskKind(task.kind) || task.kind === 'HELP_PARTNER_SELL',
   );
   if (sellTask && suitLength(context.hand, suit) <= 2) {
     const lengths = (['♠', '♥', '♦', '♣'] as const)
@@ -2810,21 +2865,37 @@ function continuityBias(
 ): { score: number; reason: string | null } {
   if (!leading || plan.lastOwnLeadSuit === null) return { score: 0, reason: null };
   if (cardSuit(card) !== plan.lastOwnLeadSuit) return { score: 0, reason: null };
-  const routeTask = plan.tasks.some(
+  const lastSuit = plan.lastOwnLeadSuit;
+  const ownLitPigInHand =
+    new Set(context.litCards).has(PIG) &&
+    context.hand.includes(PIG);
+  const sellRoute =
+    ownLitPigInHand ||
+    plan.tasks.some(
+      (task) => isOwnSellTaskKind(task.kind) || task.kind === 'HELP_PARTNER_SELL',
+    );
+  /*
+   * Full-red continuity only applies when the repeated suit is hearts; an
+   * urgent opening full-red defense task must not turn an unrelated club lead
+   * into a "keep the plan" bonus.
+   */
+  const heartRoute =
+    lastSuit === '♥' &&
+    plan.tasks.some(
+      (task) =>
+        task.kind === 'BREAK_OPP_FULL_RED' ||
+        task.kind === 'OWN_FULL_RED' ||
+        task.kind === 'HELP_PARTNER_FULL_RED',
+    );
+  const slamRoute = plan.tasks.some(
     (task) =>
-      task.kind === 'SELL_OWN_GOODS' ||
-      task.kind === 'HELP_PARTNER_SELL' ||
-      task.kind === 'BREAK_OPP_FULL_RED' ||
-      task.kind === 'OWN_FULL_RED' ||
       task.kind === 'BREAK_OPP_SLAM' ||
-      task.kind === 'OWN_SLAM',
+      task.kind === 'OWN_SLAM' ||
+      task.kind === 'HELP_PARTNER_SLAM',
   );
-  if (!routeTask) return { score: 0, reason: null };
-  const length = suitLength(context.hand, plan.lastOwnLeadSuit);
+  if (!sellRoute && !heartRoute && !slamRoute) return { score: 0, reason: null };
+  const length = suitLength(context.hand, lastSuit);
   if (length <= 0) return { score: 0, reason: null };
-  const sellRoute = plan.tasks.some(
-    (task) => task.kind === 'SELL_OWN_GOODS' || task.kind === 'HELP_PARTNER_SELL',
-  );
   if (sellRoute && length <= 2) {
     return {
       score: TASK_SCORE.CONTINUITY_SHORT,

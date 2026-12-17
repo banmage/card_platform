@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
+  ALL_CARDS,
   EMPTY_FIRST_LED_STATUS,
+  PIG,
   SEATS,
   SHEEP,
+  TRANSFORMER,
   cardSuit,
   encodeCard,
   getLegalCards,
@@ -13,6 +16,7 @@ import {
   type Seat,
   type TrickPlay,
 } from '@card-platform/pig-domain';
+import { evaluateCandidatesWithLookahead } from '../src/v15/lookahead';
 import { choosePlayV15WithTrace } from '../src/v15/play';
 
 const C = encodeCard;
@@ -159,5 +163,112 @@ describe('V1.5 fixed-depth tactical lookahead', () => {
     const trace = choosePlayV15WithTrace(context);
     expect(trace.decision.card).toBe(C('♦', 13));
     expect(trace.decision.reason).toContain('变压器加倍');
+  });
+});
+
+/**
+ * Endgame with four cards left in South's hand: partner North leads ♠K and
+ * has the current trick won; South holds the pig and ♠2, and East (lit
+ * transformer owner) still has hidden cards. South's heuristic wants to duck
+ * with ♠2 to avoid self-capturing the pig now, but public-world MCTS sees that
+ * keeping the pig can let East drop the lit ♣10 onto South's pig trick
+ * (-100 × 4), while taking the pig cleanly now and keeping ♠2 as the exit
+ * card avoids the ×4 worst case.
+ */
+function highTransformerEndgameContext(): PlayDecisionContext {
+  const hand = [PIG, C('♠', 2), C('♣', 14), C('♥', 4)];
+  const currentTrick: TrickPlay[] = [
+    { seat: 'N', card: C('♠', 13) },
+    { seat: 'E', card: C('♠', 3) },
+    { seat: 'W', card: C('♠', 4) },
+  ];
+  const used = new Set<CardCode>([...hand, ...currentTrick.map(({ card }) => card)]);
+  const rest = ALL_CARDS.filter((card) => !used.has(card));
+  const playedCards: TrickPlay[] = rest.slice(0, 36).map((card, index) => ({
+    seat: SEATS[index % 4] as Seat,
+    card,
+  }));
+  const capturedCards: Record<Seat, CardCode[]> = { S: [], E: [], N: [], W: [] };
+  rest.slice(0, 36).forEach((card, index) => {
+    capturedCards[SEATS[index % 4] as Seat].push(card);
+  });
+  return {
+    seat: 'S',
+    hand,
+    legalCards: [PIG, C('♠', 2)],
+    currentTrick,
+    capturedCards,
+    litCards: [TRANSFORMER],
+    revealedLights: [{ card: TRANSFORMER, seat: 'E', isAuto: false }],
+    redDoubled: false,
+    teamScores: { A: 0, B: 0 },
+    totalPigHeads: { A: 0, B: 0 },
+    wins: { A: 0, B: 0 },
+    roundNumber: 1,
+    dealNumber: 1,
+    trickNumber: 10,
+    firstLedSuitStatus: {
+      '♠': 'LED',
+      '♥': 'LED',
+      '♦': 'LED',
+      '♣': 'LED',
+    },
+    playedCards: [...playedCards, ...currentTrick],
+    handCounts: { S: 4, E: 3, N: 3, W: 3 },
+    leaderSeat: 'N',
+    lightingStatus: [],
+  };
+}
+
+describe('V1.5 endgame deterministic MCTS key-card route search', () => {
+  it('takes the pig now instead of ducking with ♠2 when ducking risks pig + lit transformer', () => {
+    const trace = choosePlayV15WithTrace(highTransformerEndgameContext());
+    expect(trace.decision.card).toBe(PIG);
+    expect(trace.decision.reason).toContain('残局MCTS');
+    expect(trace.decision.reason).toContain('期望团队收益');
+    expect(trace.decision.reason).toContain('最坏');
+    expect(trace.decision.reason).toContain('波动');
+    expect(trace.decision.reason).toContain('避免猪+高变同堆');
+    expect(trace.decision.reason).not.toContain('选择♠2');
+  });
+
+  it('reports expected, worst, best and variance across deterministic key-card worlds', () => {
+    const context = highTransformerEndgameContext();
+    const options = {
+      mode: 'MCTS' as const,
+      depthTricks: 4,
+      worlds: 3,
+      iterations: 6,
+    };
+    const policy = (sim: PlayDecisionContext): CardCode =>
+      sim.legalCards[0] as CardCode;
+    const results = evaluateCandidatesWithLookahead(
+      context,
+      [PIG, C('♠', 2)],
+      policy,
+      options,
+    );
+    const pig = results.get(PIG);
+    expect(pig).toBeDefined();
+    expect(pig?.mode).toBe('MCTS');
+    expect(pig?.heuristic).toBe(true);
+    expect(pig?.calibrated).toBe(false);
+    expect(pig?.lowSample).toBe(true);
+    expect(pig?.worlds).toBe(3);
+    expect(pig?.simulations).toBe(18);
+    expect(pig?.values).toHaveLength(3);
+    expect(pig?.worstValue).toBe(Math.min(...(pig?.values ?? [])));
+    expect(pig?.bestValue).toBe(Math.max(...(pig?.values ?? [])));
+    expect(pig?.worstValue ?? 0).toBeLessThanOrEqual(pig?.value ?? 0);
+    expect(pig?.value ?? 0).toBeLessThanOrEqual(pig?.bestValue ?? 0);
+    expect(pig?.stdDev).toBeGreaterThanOrEqual(0);
+
+    const again = evaluateCandidatesWithLookahead(
+      context,
+      [PIG, C('♠', 2)],
+      policy,
+      options,
+    );
+    expect(again.get(PIG)?.values).toEqual(pig?.values);
   });
 });

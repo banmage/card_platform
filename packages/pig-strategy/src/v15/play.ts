@@ -42,7 +42,8 @@ import {
 } from './evaluate';
 import { evaluateLightingPosture, type LightingPosture } from './posture';
 import {
-  evaluateCandidateWithLookahead,
+  evaluateCandidatesWithLookahead,
+  isEndgameLookaheadContext,
   shouldUseLookahead,
   type PolicyChooser,
 } from './lookahead';
@@ -941,7 +942,12 @@ function scoreFollow(
     ) &&
     SEATS
       .filter((other) => other !== target)
-      .every((other) => taskPlan.heartsBySeat[other].length === 0);
+      .every((other) => taskPlan.heartsBySeat[other].length === 0) &&
+    (
+      taskPlan.heartsBySeat[target].length > 0 ||
+      taskPlan.lightsBySeat[target].includes(HEART_A) ||
+      context.currentTrick.some((play) => cardSuit(play.card) === '♥')
+    );
   /*
    * 全红未断时，已收红桃不是确认负分。投影赢家可能被队友/另一个敌方拿走，
    * 但当前赢家仍可能赢下本墩继续全红；捐赠判断必须同时覆盖这两个事实，
@@ -1285,8 +1291,29 @@ function dedupeReasons(reasons: readonly string[]): string[] {
   return [...new Set(reasons)];
 }
 
-/** Weight of the 2-trick tactical rollout relative to the heuristic score. */
-const LOOKAHEAD_WEIGHT = 70;
+/**
+ * Route-comparison weights relative to the heuristic score.
+ *
+ * A route is rewarded for its expected public-world value, penalised for its
+ * worst public-world outcome (maximum loss) and lightly penalised for high
+ * variance so a deterministic safe line beats a lucky high-variance gamble.
+ * Ordinary endgame routes use a smaller tie-break weight so an existing
+ * explicit task score (such as P-52 keep-the-control) is not drowned out by
+ * low-sample MCTS noise; live pig + enemy lit transformer routes get a stronger
+ * worst-case weight because a single ×4 branch can dominate the deal.
+ */
+const LOOKAHEAD_EXPECTED_WEIGHT = 70;
+const LOOKAHEAD_WORST_WEIGHT = 30;
+const LOOKAHEAD_VARIANCE_WEIGHT = 5;
+const ENDGAME_EXPECTED_WEIGHT = 22;
+const ENDGAME_WORST_WEIGHT = 14;
+const ENDGAME_VARIANCE_WEIGHT = 4;
+const RISK_MIDGAME_EXPECTED_WEIGHT = 90;
+const RISK_MIDGAME_WORST_WEIGHT = 80;
+const RISK_MIDGAME_VARIANCE_WEIGHT = 10;
+const RISK_ENDGAME_EXPECTED_WEIGHT = 350;
+const RISK_ENDGAME_WORST_WEIGHT = 500;
+const RISK_ENDGAME_VARIANCE_WEIGHT = 20;
 
 /**
  * Add the Phase-1 dynamic-model tie-break bias. The analysis is computed once
@@ -1733,11 +1760,17 @@ function forcedBreakFullRedProbeCard(
   context: PlayDecisionContext,
   taskPlan: ReturnType<typeof buildTaskPlan>,
 ): CardCode | null {
-  const threat = taskPlan.tasks.find((task) => task.kind === 'BREAK_OPP_FULL_RED')?.target;
-  if (threat === undefined) return null;
   if (context.currentTrick.length === 0) return null;
   if (cardSuit(context.currentTrick[0].card) !== '♥') return null;
-  if (knownTrickWinner(context.currentTrick) !== threat) return null;
+  const currentWinner = knownTrickWinner(context.currentTrick);
+  if (currentWinner === null) return null;
+  const threat = taskPlan.tasks.find(
+    (task) =>
+      task.kind === 'BREAK_OPP_FULL_RED' &&
+      task.target === currentWinner &&
+      task.status === 'ACTIVE',
+  )?.target;
+  if (threat === undefined) return null;
   const bestHeartRank = Math.max(
     ...context.currentTrick
       .filter((play) => cardSuit(play.card) === '♥')
@@ -1911,15 +1944,61 @@ function applyLookahead(
     return [...candidates];
   }
 
-  const values = new Map<CardCode, number>();
+  /*
+   * Short tactical positions use bounded public-world rollouts. Endgames
+   * (<= 4 cards left in hand) use determinized MCTS over the remaining tricks
+   * so it compares complete key-card-location lines rather than only two
+   * immediate tricks. World counts stay small and deterministic on purpose;
+   * the result is marked lowSample in the reason text.
+   */
+  const endgame = isEndgameLookaheadContext(context);
+  const keyRouteRisk =
+    taskPlan.keyCards.jointPigTransformerRisk ||
+    (taskPlan.keyCards.enemyLitTransformerThreat && taskPlan.keyCards.pig.active) ||
+    (taskPlan.keyCards.sheepDominatesUnlitPig && taskPlan.keyCards.pigInHand);
+  const options = endgame
+    ? {
+        mode: 'MCTS' as const,
+        depthTricks: Math.max(1, context.hand.length),
+        worlds: keyRouteRisk ? 3 : 2,
+        iterations: keyRouteRisk ? 6 : 4,
+      }
+    : {
+        mode: 'ROLLOUT' as const,
+        depthTricks: 2,
+        worlds: keyRouteRisk ? 3 : 2,
+      };
+  const expectedWeight = keyRouteRisk
+    ? endgame
+      ? RISK_ENDGAME_EXPECTED_WEIGHT
+      : RISK_MIDGAME_EXPECTED_WEIGHT
+    : endgame
+      ? ENDGAME_EXPECTED_WEIGHT
+      : LOOKAHEAD_EXPECTED_WEIGHT;
+  const worstWeight = keyRouteRisk
+    ? endgame
+      ? RISK_ENDGAME_WORST_WEIGHT
+      : RISK_MIDGAME_WORST_WEIGHT
+    : endgame
+      ? ENDGAME_WORST_WEIGHT
+      : LOOKAHEAD_WORST_WEIGHT;
+  const varianceWeight = keyRouteRisk
+    ? endgame
+      ? RISK_ENDGAME_VARIANCE_WEIGHT
+      : RISK_MIDGAME_VARIANCE_WEIGHT
+    : endgame
+      ? ENDGAME_VARIANCE_WEIGHT
+      : LOOKAHEAD_VARIANCE_WEIGHT;
+  const results = evaluateCandidatesWithLookahead(
+    context,
+    candidates.map((candidate) => candidate.card),
+    choosePolicyCard,
+    options,
+  );
+
   let scale = 0;
-  for (const candidate of candidates) {
-    const result = evaluateCandidateWithLookahead(context, candidate.card, choosePolicyCard, {
-      depthTricks: 2,
-      worlds: 2,
-    });
-    values.set(candidate.card, result.value);
-    scale = Math.max(scale, Math.abs(result.value));
+  for (const result of results.values()) {
+    scale = Math.max(scale, Math.abs(result.value), Math.abs(result.worstValue));
   }
   if (scale === 0) return [...candidates];
 
@@ -1941,9 +2020,17 @@ function applyLookahead(
   const sheepInTrick = context.currentTrick.some((play) => play.card === SHEEP);
 
   return candidates.map((candidate) => {
-    const value = values.get(candidate.card) ?? 0;
+    const result = results.get(candidate.card);
+    const value = result?.value ?? 0;
+    const worstValue = result?.worstValue ?? value;
+    const stdDev = result?.stdDev ?? 0;
     const normalized = value / scale;
-    let bonus = normalized * LOOKAHEAD_WEIGHT;
+    const worstNormalized = worstValue / scale;
+    const varianceNormalized = stdDev / scale;
+    let bonus =
+      normalized * expectedWeight +
+      worstNormalized * worstWeight -
+      varianceNormalized * varianceWeight;
     if (partnerWinning && !sheepInTrick) {
       const candidateTrick = [
         ...context.currentTrick,
@@ -1967,8 +2054,15 @@ function applyLookahead(
       if (overtakesPartner) bonus = Math.min(0, bonus);
     }
     const reasons = [...candidate.reasons];
-    if (value > 0 && bonus > 0) {
-      reasons.push(`固定深度推演：2墩后预计团队收益+${Math.round(value)}`);
+    if (result !== undefined && (value !== 0 || worstValue !== 0)) {
+      const modeLabel = result.mode === 'MCTS'
+        ? `残局MCTS(${result.worlds}世界/${result.simulations}次模拟)`
+        : `固定深度推演(${result.worlds}世界)`;
+      const expectedSign = value >= 0 ? '+' : '';
+      const worstSign = worstValue >= 0 ? '+' : '';
+      reasons.push(
+        `${modeLabel}：期望团队收益${expectedSign}${Math.round(value)}，最坏${worstSign}${Math.round(worstValue)}，波动${Math.round(stdDev)}（低样本启发式）`,
+      );
     }
     return {
       card: candidate.card,

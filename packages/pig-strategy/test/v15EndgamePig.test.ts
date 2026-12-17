@@ -377,8 +377,11 @@ describe('V1.5 endgame pig avoidance', () => {
   it('prices the lit-pig self-capture as a 窝猪 risk in the task plan', () => {
     const ctx = context();
     const plan = buildTaskPlan(ctx);
-    expect(plan.top?.kind).toBe('AVOID_PIG');
-    expect(plan.top?.reason).toContain('窝猪');
+    const avoidPig = plan.tasks.find((task) => task.kind === 'AVOID_PIG');
+    expect(avoidPig?.reason).toContain('窝猪');
+    // With no big heart or long heart suit, avoiding East/West full red is
+    // promoted above the pig task in the priority list.
+    expect(plan.top?.kind).toBe('BREAK_OPP_FULL_RED');
 
     const pigEvaluation = evaluateCardWithTaskPlan(ctx, PIG, plan, false);
     expect(pigEvaluation.score).toBeLessThan(0);

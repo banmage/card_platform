@@ -26,6 +26,7 @@ import {
   unseenSuitCards,
 } from './evaluate';
 import { evaluateLightingPosture, type PostureKind } from './posture';
+import { snapshotKeyCards, type KeyCardLedger } from './keyCards';
 
 /**
  * Seat-relative task list for the V1.5-lite play core.
@@ -45,7 +46,9 @@ export type TaskKind =
   | 'OWN_SLAM'
   | 'HELP_PARTNER_FULL_RED'
   | 'HELP_PARTNER_SLAM'
-  | 'SELL_OWN_GOODS'
+  | 'SELL_OWN_HEART_A'
+  | 'SELL_OWN_SHEEP'
+  | 'SELL_OWN_TRANSFORMER'
   | 'HELP_PARTNER_SELL'
   | 'CLEAR_PIG_EXIT'
   | 'PUSH_PIG_TO_OPPONENT'
@@ -57,6 +60,13 @@ export type TaskKind =
 
 export type TaskStatus = 'ACTIVE' | 'SATISFIED' | 'IMPOSSIBLE';
 
+/** Whether a task is one of the concrete "sell my own lit good" tasks. */
+export function isOwnSellTaskKind(kind: TaskKind): boolean {
+  return kind === 'SELL_OWN_HEART_A' ||
+    kind === 'SELL_OWN_SHEEP' ||
+    kind === 'SELL_OWN_TRANSFORMER';
+}
+
 export interface PlanTask {
   readonly id: string;
   readonly kind: TaskKind;
@@ -67,6 +77,8 @@ export interface PlanTask {
   readonly reason: string;
   /** Suits whose continuation advances this task; used for one-plan continuity. */
   readonly preferredSuits: readonly Suit[];
+  /** Dynamic adjustment applied from the public key-card ledger, if any. */
+  readonly dynamicReason?: string;
 }
 
 export interface TaskPlan {
@@ -88,16 +100,28 @@ export interface TaskPlan {
   readonly firstLead: boolean;
   readonly ownLeadCount: number;
   readonly lastOwnLeadSuit: Suit | null;
+  /** Public-information key-card ledger used to derive dynamic priorities. */
+  readonly keyCards: KeyCardLedger;
 }
 
 export const TASK_PRIORITY = {
+  /**
+   * When our hand has no big heart / long heart suit capable of interrupting
+   * the opponent's run, stopping East/West from collecting all hearts becomes
+   * the top-priority task. The normal value stays lower so a live blocker or
+   * developed defensive resource downgrades the task instead of competing
+   * with concrete scoring routes.
+   */
+  BREAK_OPP_FULL_RED_URGENT: 1100,
   BREAK_OPP_FULL_RED: 780,
   BREAK_OPP_SLAM: 820,
   OWN_FULL_RED: 720,
   OWN_SLAM: 760,
   HELP_PARTNER_FULL_RED: 700,
   HELP_PARTNER_SLAM: 740,
-  SELL_OWN_GOODS: 600,
+  SELL_OWN_HEART_A: 600,
+  SELL_OWN_SHEEP: 600,
+  SELL_OWN_TRANSFORMER: 600,
   HELP_PARTNER_SELL: 480,
   /**
    * Holding the pig in a long spade suit with two short minor suits is a
@@ -455,6 +479,22 @@ function guaranteedHeartStopper(
     if (otherHearts > higherUnseen) return card;
   }
   return null;
+}
+
+/**
+ * Public hand-shape check for a resource that can still interrupt an
+ * opponent's full-red run: a big heart (♥K/♥Q; ♥A is handled earlier as a hard
+ * block) or a long heart suit (4+ hearts including ♥J). When this is absent we
+ * must treat stopping East/West from collecting all hearts as the top task.
+ */
+function hasHeartDefenseResource(ownHandHearts: readonly CardCode[]): boolean {
+  if (ownHandHearts.length === 0) return false;
+  const ranks = ownHandHearts.map(cardRank);
+  const hasBigHeart = ranks.some((rank) => rank >= 12);
+  const hasLongHeartSuit =
+    ownHandHearts.length >= 4 &&
+    ranks.some((rank) => rank >= 11);
+  return hasBigHeart || hasLongHeartSuit;
 }
 
 function fullRedFacts(
@@ -842,19 +882,29 @@ export function buildTaskPlan(context: PlayDecisionContext): TaskPlan {
     }
   };
 
+  const ownHandHearts = context.hand.filter((card) => cardSuit(card) === '♥');
+  const hasHeartDefense = hasHeartDefenseResource(ownHandHearts);
   for (const opponent of opponents) {
     const fullRed = fullRedFacts(opponent, seat, heartsBySeat, lightsBySeat, context);
-    if (fullRed.status === 'ACTIVE' && fullRed.relevant) {
+    const urgentThreat =
+      fullRed.status === 'ACTIVE' &&
+      (fullRed.relevant || (!fullRed.notCredible && !hasHeartDefense));
+    if (fullRed.status === 'ACTIVE' && urgentThreat) {
+      const urgent = !hasHeartDefense;
       push(makeTask(
         'BREAK_OPP_FULL_RED',
         opponent,
         seat,
-        TASK_PRIORITY.BREAK_OPP_FULL_RED,
-        taskRelevance('BREAK_OPP_FULL_RED', fullRed.probability, true),
+        urgent
+          ? TASK_PRIORITY.BREAK_OPP_FULL_RED_URGENT
+          : TASK_PRIORITY.BREAK_OPP_FULL_RED,
+        urgent
+          ? 1
+          : taskRelevance('BREAK_OPP_FULL_RED', fullRed.probability, true),
         remainingTricks,
         posture,
         'ACTIVE',
-        `破坏${opponent}家收全红（已收${fullRed.captured}张红桃）`,
+        `避免${opponent}家收全红（破坏${opponent}家收全红，已收${fullRed.captured}张红桃${urgent ? '，己方无大♥/长套阻挡' : ''}）`,
         ['♥'],
       ));
     } else if (fullRed.status === 'SATISFIED') {
@@ -990,25 +1040,29 @@ export function buildTaskPlan(context: PlayDecisionContext): TaskPlan {
     ));
   }
 
-  const ownLitGoods = [
-    ...[PIG, HEART_A].filter(
-      (card) => lit.has(card) && context.hand.includes(card),
-    ),
-    ...(lit.has(SHEEP) && context.hand.includes(SHEEP) ? [SHEEP] : []),
+  const ownLitGoods: readonly {
+    readonly card: CardCode;
+    readonly kind: TaskKind;
+    readonly label: string;
+  }[] = [
+    { card: HEART_A, kind: 'SELL_OWN_HEART_A', label: '高红' },
+    { card: SHEEP, kind: 'SELL_OWN_SHEEP', label: '高羊' },
+    { card: TRANSFORMER, kind: 'SELL_OWN_TRANSFORMER', label: '高变' },
   ];
   for (const good of ownLitGoods) {
+    if (!lit.has(good.card) || !context.hand.includes(good.card)) continue;
     push(makeTask(
-      'SELL_OWN_GOODS',
+      good.kind,
       seat,
       seat,
-      TASK_PRIORITY.SELL_OWN_GOODS,
+      TASK_PRIORITY[good.kind],
       1,
       remainingTricks,
       posture,
       'ACTIVE',
-      `卖出自己亮的货：${cardLabel(good)}`,
+      `卖出${good.label}：${cardLabel(good.card)}`,
       ['♥', '♠', '♦', '♣'],
-      String(good),
+      String(good.card),
     ));
   }
 
@@ -1108,6 +1162,7 @@ export function buildTaskPlan(context: PlayDecisionContext): TaskPlan {
 
   if (pigOwner === null) {
     const stuckPig = selfStuckPigRisk(context, seat, lit, lightsBySeat);
+    const ownLitPig = lit.has(PIG) && context.hand.includes(PIG);
     push(makeTask(
       'AVOID_PIG',
       seat,
@@ -1118,8 +1173,10 @@ export function buildTaskPlan(context: PlayDecisionContext): TaskPlan {
       posture,
       'ACTIVE',
       stuckPig
-        ? '避免自己得猪（亮猪自收触发窝猪-400）'
-        : '避免自己得猪',
+        ? '避免自己得猪（高猪：亮猪自收触发窝猪-400）'
+        : ownLitPig
+          ? '避免自己得猪（高猪）'
+          : '避免自己得猪',
       ['♠'],
     ));
   } else {
@@ -1202,10 +1259,48 @@ export function buildTaskPlan(context: PlayDecisionContext): TaskPlan {
     ));
   }
 
-  // Continuity: keep executing the same plan when its public route is still open.
+  const keyCards = snapshotKeyCards(context);
+  const pigInCurrentTrick = context.currentTrick.some(({ card }) => card === PIG);
+
+  /*
+   * Dynamic task priorities from public facts, not fixed labels:
+   *  - When a live lit sheep (+200) is on the table while the pig is still
+   *    unlit (-100), avoiding the pig must yield. Capturing the sheep with the
+   *    pig still nets +100, so AVOID_PIG is downgraded and the sheep task is
+   *    promoted; sometimes the pig is the correct card to lead/capture the
+   *    sheep.
+   *  - When an enemy lit transformer is still live, pig and transformer can
+   *    land in the same ×4 pile. Pig/transformer tasks are promoted so the
+   *    route comparison explicitly tries to avoid that worst case.
+   */
   const ranked = tasks.map((task) => {
+    let priority = task.priority;
+    const notes: string[] = [];
+    if (task.kind === 'AVOID_PIG') {
+      if (keyCards.sheepDominatesUnlitPig) {
+        priority = Math.round(priority * 0.55);
+        notes.push('亮羊价值高于未亮猪，避猪降级，可考虑用猪领羊');
+      }
+      if (keyCards.jointPigTransformerRisk && (keyCards.pigInHand || pigInCurrentTrick)) {
+        priority = Math.round(priority * 1.25);
+        notes.push(`高变威胁：比较落猪与脱手路线，避免猪+高变同堆×${keyCards.transformerMultiplier}`);
+      }
+    }
+    if (task.kind === 'TRANSFORMER_MANAGEMENT' && keyCards.jointPigTransformerRisk) {
+      priority = Math.round(priority * 1.3);
+      notes.push(`关键牌账本：猪+亮变同堆最坏损失约${keyCards.worstJointPigTransformerLoss}`);
+    }
+    if (
+      (task.kind === 'CAPTURE_OPP_SHEEP' || task.kind === 'SELL_OWN_SHEEP') &&
+      keyCards.sheepDominatesUnlitPig
+    ) {
+      priority = Math.round(priority * 1.15);
+      notes.push('亮羊价值高于未亮猪，优先领羊');
+    }
+
+    // Continuity: keep executing the same plan when its public route is still open.
     let bonus = 0;
-    if (task.kind === 'SELL_OWN_GOODS' && lastOwnLeadSuit !== null && suitLength(context.hand, lastOwnLeadSuit) <= 2) {
+    if (isOwnSellTaskKind(task.kind) && lastOwnLeadSuit !== null && suitLength(context.hand, lastOwnLeadSuit) <= 2) {
       bonus += 25;
     }
     if (
@@ -1214,7 +1309,13 @@ export function buildTaskPlan(context: PlayDecisionContext): TaskPlan {
     ) {
       bonus += 20;
     }
-    return bonus > 0 ? { ...task, priority: task.priority + bonus } : task;
+    if (notes.length === 0 && bonus === 0) return task;
+    return {
+      ...task,
+      priority: priority + bonus,
+      reason: notes.length === 0 ? task.reason : `${task.reason}（${notes.join('；')}）`,
+      ...(notes.length === 0 ? {} : { dynamicReason: notes.join('；') }),
+    };
   });
 
   ranked.sort((left, right) => right.priority - left.priority || left.id.localeCompare(right.id));
@@ -1237,6 +1338,7 @@ export function buildTaskPlan(context: PlayDecisionContext): TaskPlan {
     firstLead,
     ownLeadCount,
     lastOwnLeadSuit,
+    keyCards,
   };
 }
 

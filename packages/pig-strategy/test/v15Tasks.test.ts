@@ -13,7 +13,7 @@ import {
 } from '@card-platform/pig-domain';
 import { choosePlayV15 } from '../src/v15/play';
 import { evaluateCardWithTaskPlan } from '../src/v15/planner';
-import { buildTaskPlan, formatTaskPlan } from '../src/v15/tasks';
+import { buildTaskPlan, formatTaskPlan, isOwnSellTaskKind } from '../src/v15/tasks';
 
 const C = encodeCard;
 const HEARTS = Array.from({ length: 13 }, (_, index) => C('♥', index + 2));
@@ -50,8 +50,8 @@ function context(overrides: Partial<PlayDecisionContext> & {
 }
 
 describe('V1.5 task planner', () => {
-  it('lists each lit own good as its own ordered sell task', () => {
-    const goods = [PIG, HEART_A, SHEEP];
+  it('lists each lit own good as its own concrete ordered sell task', () => {
+    const goods = [PIG, HEART_A, SHEEP, TRANSFORMER];
     const hand = [...goods, C('♣', 2), C('♣', 3), C('♣', 4)];
     const plan = buildTaskPlan(context({
       seat: 'S',
@@ -59,20 +59,148 @@ describe('V1.5 task planner', () => {
       legalCards: hand,
       litCards: goods,
       revealedLights: goods.map((card) => ({ card, seat: 'S' as const, isAuto: false })),
-      handCounts: { S: 6, E: 16, N: 15, W: 15 },
+      handCounts: { S: 7, E: 15, N: 15, W: 15 },
     }));
-    const sellTasks = plan.tasks.filter((task) => task.kind === 'SELL_OWN_GOODS');
+    const sellTasks = plan.tasks.filter((task) => isOwnSellTaskKind(task.kind));
     expect(sellTasks.map((task) => task.reason).sort()).toEqual([
-      '卖出自己亮的货：♠Q',
-      '卖出自己亮的货：♥A',
-      '卖出自己亮的货：♦J',
+      '卖出高红：♥A',
+      '卖出高变：♣10',
+      '卖出高羊：♦J',
     ].sort());
     expect(new Set(sellTasks.map((task) => task.id)).size).toBe(3);
+    // The lit pig is covered by AVOID_PIG (avoid the high pig / 窝猪), not a
+    // duplicate sell task.
+    expect(plan.tasks.filter((task) => task.kind === 'AVOID_PIG')).toHaveLength(1);
+    expect(plan.tasks.find((task) => task.kind === 'AVOID_PIG')?.reason).toContain('高猪');
+    expect(sellTasks.some((task) => task.reason.includes('♠Q'))).toBe(false);
     for (let index = 1; index < plan.tasks.length; index += 1) {
       expect(plan.tasks[index - 1]!.priority).toBeGreaterThanOrEqual(
         plan.tasks[index]!.priority,
       );
     }
+  });
+
+  it('downgrades AVOID_PIG and promotes the lit sheep when sheep value dominates an unlit pig', () => {
+    const hand = [PIG, C('♠', 5), C('♠', 2), C('♥', 7), C('♣', 4)];
+    const base = buildTaskPlan(context({
+      seat: 'S',
+      hand,
+      legalCards: hand,
+      handCounts: { S: 5, E: 5, N: 5, W: 5 },
+      trickNumber: 4,
+    }));
+    expect(base.keyCards.sheepDominatesUnlitPig).toBe(false);
+    const baseAvoid = base.tasks.find((task) => task.kind === 'AVOID_PIG');
+    expect(baseAvoid?.dynamicReason).toBeUndefined();
+    expect(baseAvoid?.priority).toBeGreaterThan(0);
+
+    const sheepLit = buildTaskPlan(context({
+      seat: 'S',
+      hand,
+      legalCards: hand,
+      litCards: [SHEEP],
+      revealedLights: [{ card: SHEEP, seat: 'E', isAuto: false }],
+      handCounts: { S: 5, E: 5, N: 5, W: 5 },
+      trickNumber: 4,
+    }));
+    expect(sheepLit.keyCards.sheepDominatesUnlitPig).toBe(true);
+    expect(sheepLit.keyCards.sheepPigJointNetValue).toBe(100);
+    const avoidPig = sheepLit.tasks.find((task) => task.kind === 'AVOID_PIG');
+    expect(avoidPig?.priority).toBe(Math.round((baseAvoid?.priority ?? 0) * 0.55));
+    expect(avoidPig?.dynamicReason).toContain('亮羊价值高于未亮猪');
+    expect(avoidPig?.priority).toBeLessThan(baseAvoid?.priority ?? 0);
+    const captureSheep = sheepLit.tasks.find((task) => task.kind === 'CAPTURE_OPP_SHEEP');
+    expect(captureSheep?.reason).toContain('亮羊价值高于未亮猪');
+    expect(captureSheep?.priority).toBeGreaterThan(avoidPig?.priority ?? 0);
+  });
+
+  it('prices a lit sheep and unlit pig in the same trick as net +100 and allows leading the pig for the sheep', () => {
+    const shared = {
+      seat: 'S' as const,
+      hand: [PIG, C('♥', 4), C('♣', 3)],
+      legalCards: [PIG, C('♥', 4), C('♣', 3)],
+      litCards: [SHEEP],
+      revealedLights: [{ card: SHEEP, seat: 'E' as const, isAuto: false }],
+      handCounts: { S: 3, E: 3, N: 3, W: 3 },
+      trickNumber: 4,
+      firstLedSuitStatus: {
+        '♠': 'LED' as const,
+        '♥': 'LED' as const,
+        '♦': 'LED' as const,
+        '♣': 'LED' as const,
+      },
+    };
+    const leadingPlan = buildTaskPlan(context(shared));
+    const leadingPig = evaluateCardWithTaskPlan(
+      context(shared),
+      PIG,
+      leadingPlan,
+      true,
+    );
+    expect(leadingPig.score).toBe(30);
+    expect(leadingPig.reasons.join(' ')).toContain('可用猪领羊');
+    expect(leadingPig.reasons.join(' ')).toContain('净价值+100');
+
+    const trickContext = context({
+      ...shared,
+      currentTrick: [
+        { seat: 'E', card: SHEEP },
+        { seat: 'N', card: C('♦', 14) },
+        { seat: 'W', card: C('♦', 4) },
+      ],
+      legalCards: [PIG, C('♥', 4)],
+    });
+    const trickPlan = buildTaskPlan(trickContext);
+    const jointPig = evaluateCardWithTaskPlan(trickContext, PIG, trickPlan, false);
+    expect(jointPig.score).toBeGreaterThan(0);
+    expect(jointPig.reasons.join(' ')).toContain('亮羊与未亮猪同墩按净价值计分');
+    expect(jointPig.reasons.join(' ')).toContain('净+100');
+  });
+
+  it('makes avoiding East/West full red the top task when we have no big heart or long heart suit', () => {
+    const hand = [C('♠', 14), C('♦', 3), C('♣', 5), C('♥', 8), C('♥', 3)];
+    const plan = buildTaskPlan(context({
+      seat: 'S',
+      hand,
+      legalCards: hand,
+      handCounts: { S: 5, E: 5, N: 5, W: 5 },
+    }));
+    const fullRedTasks = plan.tasks.filter((task) => task.kind === 'BREAK_OPP_FULL_RED');
+    expect(fullRedTasks.map((task) => task.target).sort()).toEqual(['E', 'W']);
+    expect(fullRedTasks.every((task) => task.reason.includes('避免') && task.reason.includes('收全红'))).toBe(true);
+    expect(plan.top?.kind).toBe('BREAK_OPP_FULL_RED');
+    expect(plan.top?.priority).toBeGreaterThan(
+      plan.tasks.find((task) => task.kind === 'AVOID_PIG')?.priority ?? 0,
+    );
+  });
+
+  it('downgrades opponent full-red tasks when our hand has a big heart or 4 hearts with ♥J', () => {
+    const capturedCards = {
+      S: [],
+      E: [],
+      N: [C('♥', 8), C('♥', 9)],
+      W: [],
+    };
+    const build = (hand: readonly CardCode[]) => buildTaskPlan(context({
+      seat: 'W',
+      hand,
+      legalCards: hand,
+      capturedCards,
+      handCounts: { S: 4, E: 4, N: 4, W: hand.length },
+      trickNumber: 4,
+    })).tasks.find((task) => task.kind === 'BREAK_OPP_FULL_RED' && task.target === 'N');
+
+    const noStopper = build([C('♥', 10), C('♥', 7), C('♥', 2), C('♠', 5)]);
+    const bigHeart = build([C('♥', 13), C('♥', 2), C('♠', 5)]);
+    const longSuit = build([C('♥', 11), C('♥', 10), C('♥', 7), C('♥', 2)]);
+    expect(noStopper).toBeDefined();
+    expect(bigHeart).toBeDefined();
+    expect(longSuit).toBeDefined();
+    expect(noStopper!.reason).toContain('无大♥/长套阻挡');
+    expect(bigHeart!.reason).not.toContain('无大♥/长套阻挡');
+    expect(longSuit!.reason).not.toContain('无大♥/长套阻挡');
+    expect(noStopper!.priority).toBeGreaterThan(bigHeart!.priority);
+    expect(noStopper!.priority).toBeGreaterThan(longSuit!.priority);
   });
 
   it('ranks breaking an opponent full-red above ordinary avoidance', () => {

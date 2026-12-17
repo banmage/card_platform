@@ -39,6 +39,7 @@ export {
 export {
   buildTaskPlan,
   formatTaskPlan,
+  isOwnSellTaskKind,
   TASK_PRIORITY,
   TASK_RELEVANCE_THRESHOLD,
   type PlanTask,
