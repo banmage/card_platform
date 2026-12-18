@@ -11,3 +11,4 @@ export * from './strategySession';
 export * from './strategySystem';
 export * from './valueJudgment';
 export * from './v15';
+export * from './v2';
