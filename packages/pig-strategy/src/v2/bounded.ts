@@ -5,6 +5,7 @@ import {
   policyObservationFromState,
   type V2PolicyModelId,
 } from './policy';
+import { evaluatePlans, orderedPlanProposals } from './plans';
 import {
   applySimPlay,
   getSimLegalCards,
@@ -105,7 +106,13 @@ export function searchBoundedWorld(
 
   const distributionFor = (state: DealSimState) => {
     const observation = policyObservationFromState(state);
-    return policyActionDistribution(observation, modelForSeat(state), options.parameters);
+    const plans = evaluatePlans(observation, options.parameters);
+    return policyActionDistribution(
+      observation,
+      modelForSeat(state),
+      options.parameters,
+      orderedPlanProposals(plans),
+    );
   };
 
   const leafUtility = (state: DealSimState): number => {

@@ -1,13 +1,19 @@
 import { describe, expect, it } from 'vitest';
-import type { CardCode, Seat } from '@card-platform/pig-domain';
+import {
+  EMPTY_FIRST_LED_STATUS,
+  encodeCard,
+  type CardCode,
+  type Seat,
+} from '@card-platform/pig-domain';
 import {
   defaultV2ParameterValues,
   policyActionDistribution,
+  policyObservationFromContext,
   policyObservationFromState,
   validateV2ParameterValues,
   type DealSimState,
 } from '../src/v2';
-import { simulateFirstLegalUntilHands } from './v2TestFixtures';
+import { initialContext, simulateFirstLegalUntilHands } from './v2TestFixtures';
 
 function midgameState(): DealSimState {
   return simulateFirstLegalUntilHands(4);
@@ -114,6 +120,63 @@ describe('V2 public policy models (P2)', () => {
     expect(
       policyActionDistribution(shuffledLegal, 'SAME_PACKAGE', parameters),
     ).toEqual(original);
+  });
+
+  it('uses plan preference only as a same-score ordering tie-break', () => {
+    const low = encodeCard('♠', 3);
+    const high = encodeCard('♠', 4);
+    const observation = {
+      seat: 'S' as const,
+      hand: [low, high],
+      legalCards: [low, high],
+      currentTrick: [],
+      playedCards: [],
+      capturedCards: { S: [], E: [], N: [], W: [] },
+      litCards: [],
+      revealedLights: [],
+      firstLedSuitStatus: { ...EMPTY_FIRST_LED_STATUS },
+    };
+    const parameters = validateV2ParameterValues({ 'policy.branching': 2 });
+    const normal = policyActionDistribution(observation, 'SAME_PACKAGE', parameters);
+    const preferred = policyActionDistribution(
+      observation,
+      'SAME_PACKAGE',
+      parameters,
+      [high],
+    );
+    expect(normal.length).toBe(2);
+    expect(normal[0]!.heuristicScore).toBe(normal[1]!.heuristicScore);
+    expect(normal[0]!.card).toBe(low);
+    expect(preferred[0]!.card).toBe(high);
+    expect(preferred.reduce((sum, action) => sum + action.probability, 0)).toBeCloseTo(1, 12);
+  });
+
+  it('projects a decision context without inventing optional public facts', () => {
+    const hands = { S: [encodeCard('♠', 3)], E: [], N: [], W: [] };
+    const context = initialContext(hands, 'S');
+    const observation = policyObservationFromContext(context);
+    expect(observation.seat).toBe('S');
+    expect(observation.hand).toEqual([encodeCard('♠', 3)]);
+    expect(observation.firstLedSuitStatus).toEqual(EMPTY_FIRST_LED_STATUS);
+    const minimal = {
+      ...context,
+      teamScores: undefined,
+      totalPigHeads: undefined,
+      wins: undefined,
+      roundNumber: undefined,
+      dealNumber: undefined,
+      trickNumber: undefined,
+      handCounts: undefined,
+      playedCards: undefined,
+      firstLedSuitStatus: undefined,
+      revealedLights: undefined,
+    };
+    const minimalObservation = policyObservationFromContext(minimal);
+    expect('teamScores' in minimalObservation).toBe(false);
+    expect('handCounts' in minimalObservation).toBe(false);
+    expect('roundNumber' in minimalObservation).toBe(false);
+    expect(minimalObservation.playedCards).toEqual([]);
+    expect(minimalObservation.revealedLights).toEqual([]);
   });
 
   it('rejects illegal observations', () => {

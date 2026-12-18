@@ -7,11 +7,21 @@ import {
   type PlayDecisionContext,
 } from '@card-platform/pig-domain';
 import { searchBoundedWorld, type V2BoundedSearchMode } from './bounded';
+import { detectConventions } from './conventions';
 import { searchExactWorld } from './exact';
+import { inferPartnerIntent } from './intent';
 import {
   DEFAULT_V2_PACKAGE,
   type V2DecisionSystemPackage,
 } from './package';
+import { policyObservationFromContext } from './policy';
+import {
+  V2_PLAN_LIBRARY_VERSION,
+  activePlanProposals,
+  evaluatePlans,
+  orderedPlanProposals,
+  type V2PlanEvaluation,
+} from './plans';
 import { createDealSimState, type DealSimState } from './simulation';
 import {
   sampleV2DecisionWorlds,
@@ -20,6 +30,10 @@ import {
 } from './world';
 import type {
   V2CandidateEvaluation,
+  V2ConflictFlag,
+  V2ConventionTrace,
+  V2PartnerIntent,
+  V2PlanStateSnapshot,
   V2PlayDecisionTrace,
   V2PolicyAssumption,
   V2SearchMode,
@@ -39,6 +53,25 @@ export interface V2DecisionResult {
   readonly decision: PlayDecision;
   readonly trace: V2PlayDecisionTrace;
 }
+
+interface V2PlanLayerBase {
+  readonly plans: readonly V2PlanEvaluation[];
+  readonly partnerIntent: readonly V2PartnerIntent[];
+  readonly conventionLabels: readonly V2ConventionTrace[];
+}
+
+interface V2PlanLayerTrace extends V2PlanLayerBase {
+  readonly planSnapshots: readonly V2PlanStateSnapshot[];
+  readonly conflicts: readonly V2ConflictFlag[];
+}
+
+const EMPTY_PLAN_LAYER: V2PlanLayerTrace = Object.freeze({
+  plans: [],
+  partnerIntent: [],
+  conventionLabels: [],
+  planSnapshots: [],
+  conflicts: [],
+});
 
 function defaultFallbackDecision(context: PlayDecisionContext): PlayDecision {
   const [card] = context.legalCards;
@@ -114,17 +147,125 @@ function emptyEvaluation(card: CardCode, expected = 0, adjusted = 0): V2Candidat
   };
 }
 
+function buildPlanLayerBase(
+  context: PlayDecisionContext,
+  packageConfig: V2DecisionSystemPackage,
+): V2PlanLayerBase {
+  try {
+    const observation = policyObservationFromContext(context);
+    return {
+      plans: evaluatePlans(observation, packageConfig.parameters),
+      partnerIntent: inferPartnerIntent(observation, packageConfig.parameters),
+      conventionLabels: detectConventions(
+        observation,
+        packageConfig.conventions,
+        packageConfig.parameters,
+      ),
+    };
+  } catch {
+    return { plans: [], partnerIntent: [], conventionLabels: [] };
+  }
+}
+
+function planSnapshots(
+  plans: readonly V2PlanEvaluation[],
+): readonly V2PlanStateSnapshot[] {
+  return plans
+    .filter((plan) => plan.status !== 'CANCELLED')
+    .map((plan) => ({
+      planId: plan.planId,
+      status: plan.status,
+      stepId: plan.stepId,
+      confidence: plan.confidence,
+      proposalCards: [...plan.proposalCards],
+      reason: plan.reason,
+    }));
+}
+
+function planConflicts(
+  plans: readonly V2PlanEvaluation[],
+  chosenCard?: CardCode,
+): readonly V2ConflictFlag[] {
+  const active = plans.filter((plan) => plan.status === 'ACTIVE');
+  const conflicts: V2ConflictFlag[] = [];
+  if (active.length >= 2) {
+    const firstCards = new Set<CardCode>();
+    for (const plan of active) {
+      const first = plan.proposalCards[0];
+      if (first !== undefined) firstCards.add(first);
+    }
+    if (firstCards.size > 1) {
+      conflicts.push({
+        code: 'PLAN_CONFLICT',
+        detail: `同时激活计划：${active.map((plan) => plan.planId).join('|')}；按官方团队效用裁决，同值按确定性提案顺序`,
+      });
+    }
+  }
+  for (const plan of active) {
+    if (plan.proposalCards.length === 0) {
+      conflicts.push({
+        code: 'PLAN_LEGALITY_BLOCKED',
+        detail: `计划${plan.planId}当前无合法提案；仅记录，不扩大合法集`,
+      });
+    }
+  }
+  if (chosenCard !== undefined && active.length > 0) {
+    const proposals = activePlanProposals(plans);
+    if (proposals.length > 0 && !proposals.includes(chosenCard)) {
+      conflicts.push({
+        code: 'PLAN_DEVIATION',
+        detail: `最终选择${cardLabel(chosenCard)}不在激活计划提案中；搜索效用优先，计划按实际动作刷新`,
+      });
+    }
+  }
+  return conflicts;
+}
+
+function assemblePlanLayer(
+  base: V2PlanLayerBase,
+  chosenCard?: CardCode,
+): V2PlanLayerTrace {
+  return {
+    ...base,
+    planSnapshots: planSnapshots(base.plans),
+    conflicts: planConflicts(base.plans, chosenCard),
+  };
+}
+
 function assumptionsFor(
   packageConfig: V2DecisionSystemPackage,
   mode: V2SearchMode,
 ): readonly V2PolicyAssumption[] {
+  const planAssumption: V2PolicyAssumption = {
+    assumptionId: `PLAN_LIBRARY:${V2_PLAN_LIBRARY_VERSION}`,
+    detail: '计划层只提供候选枚举/同值tie-break/rollout提案；不进入J_team，不覆盖官方结算（未校准）',
+    heuristic: true,
+    calibrated: false,
+  };
+  const intentAssumption: V2PolicyAssumption = {
+    assumptionId: 'PARTNER_INTENT_PUBLIC',
+    detail: '同伴意图仅由公开亮牌/出牌与包内约定更新，不读取隐藏手牌（未校准）',
+    heuristic: true,
+    calibrated: false,
+  };
+  const conventionAssumption: V2PolicyAssumption = {
+    assumptionId: 'CONVENTION_LABELS_EXPLANATORY',
+    detail: '约定标签仅作解释/行为模型，不产生分值、不硬锁动作（未校准）',
+    heuristic: true,
+    calibrated: false,
+  };
   if (mode === 'EXACT_ENDGAME') {
-    return [{
-      assumptionId: 'V2_EXACT_ENDGAME',
-      detail: 'P1/P2残局精确团队效用搜索；参数与状态价值均标记heuristic=true, calibrated=false',
-      heuristic: true,
-      calibrated: false,
-    }];
+    return [
+      {
+        assumptionId: 'V2_EXACT_ENDGAME',
+        detail: 'P1/P2残局精确团队效用搜索；参数与状态价值均标记heuristic=true, calibrated=false',
+        heuristic: true,
+        calibrated: false,
+      },
+      planAssumption,
+      intentAssumption,
+      conventionAssumption,
+    ];
   }
   if (mode === 'BOUNDED_SEARCH' || mode === 'ROLLOUT') {
     return [
@@ -146,6 +287,9 @@ function assumptionsFor(
         heuristic: true,
         calibrated: false,
       },
+      planAssumption,
+      intentAssumption,
+      conventionAssumption,
     ];
   }
   return [{
@@ -165,6 +309,7 @@ function buildTrace(
   chosen: V2CandidateEvaluation,
   search: V2SearchTrace,
   degradedMode?: string,
+  planLayer: V2PlanLayerTrace = EMPTY_PLAN_LAYER,
 ): V2PlayDecisionTrace {
   const baseReason = degradedMode === undefined ? reason : `${reason}；降级=${degradedMode}`;
   return {
@@ -175,16 +320,12 @@ function buildTrace(
     legalCards: [...cards],
     chosenCard: chosen.card,
     reason: baseReason,
-    plans: [],
-    partnerIntent: [],
+    plans: [...planLayer.planSnapshots],
+    partnerIntent: [...planLayer.partnerIntent],
     candidates: [...candidates],
     chosenEvaluation: chosen,
-    conventionLabels: packageConfig.conventions.map((convention) => ({
-      conventionId: convention.conventionId,
-      version: convention.version,
-      status: 'IDLE',
-    })),
-    conflicts: [],
+    conventionLabels: [...planLayer.conventionLabels],
+    conflicts: [...planLayer.conflicts],
     strategyAssumptions: assumptionsFor(packageConfig, search.mode),
     search: {
       ...search,
@@ -219,6 +360,10 @@ function fallbackResult(
     heuristic: true,
     calibrated: false,
   };
+  const planLayer = assemblePlanLayer(
+    buildPlanLayerBase(context, packageConfig),
+    decision.card,
+  );
   const trace = buildTrace(
     context,
     packageConfig,
@@ -228,6 +373,7 @@ function fallbackResult(
     evaluation,
     search,
     degradedMode,
+    planLayer,
   );
   return { decision, trace };
 }
@@ -308,12 +454,14 @@ function collectBoundedValues(
 }
 
 /**
- * V2 P2 decision entry point:
+ * V2 P3 decision entry point:
  * - unique legal card: direct execution without search/signal semantics;
  * - endgame threshold: exact team-utility minimax over sampled worlds;
  * - midgame: deterministic policy-guided bounded search over sampled worlds,
  *   degrading to rollout-only then to the injected baseline on deterministic
- *   budgets/errors.
+ *   budgets/errors;
+ * - plan/intent/convention layers are public, reconstructible and only order
+ *   candidates or explain; they never add a score.
  */
 export function choosePlayV2WithTrace(
   context: PlayDecisionContext,
@@ -455,15 +603,34 @@ export function choosePlayV2WithTrace(
       searchMode = usedMode;
     }
 
+    const planBase = buildPlanLayerBase(context, packageConfig);
+    const activePlans = planBase.plans.filter((plan) => plan.status === 'ACTIVE');
+    const proposalOrder = orderedPlanProposals(planBase.plans);
+    const proposalRank = (card: CardCode): number => {
+      const index = proposalOrder.indexOf(card);
+      return index === -1 ? Number.MAX_SAFE_INTEGER : index;
+    };
     const weights = normalizedWeights(sampled.worlds);
-    const evaluations = context.legalCards.map((card) =>
-      aggregateCandidate(card, worldValuesByCard.get(card) ?? [], weights, packageConfig),
-    );
+    const evaluations = context.legalCards.map((card) => {
+      const base = aggregateCandidate(
+        card,
+        worldValuesByCard.get(card) ?? [],
+        weights,
+        packageConfig,
+      );
+      const planProposals = activePlans
+        .filter((plan) => plan.proposalCards.includes(card))
+        .map((plan) => plan.planId);
+      return { ...base, planProposals };
+    });
     let chosen = evaluations[0] as V2CandidateEvaluation;
     for (const candidate of evaluations.slice(1)) {
-      if (
-        candidate.riskAdjustedValue >
-        chosen.riskAdjustedValue + packageConfig.searchConfig.tieEpsilon
+      const difference = candidate.riskAdjustedValue - chosen.riskAdjustedValue;
+      if (difference > packageConfig.searchConfig.tieEpsilon) {
+        chosen = candidate;
+      } else if (
+        Math.abs(difference) <= packageConfig.searchConfig.tieEpsilon &&
+        proposalRank(candidate.card) < proposalRank(chosen.card)
       ) {
         chosen = candidate;
       }
@@ -511,6 +678,7 @@ export function choosePlayV2WithTrace(
       chosen,
       search,
       degradedMode,
+      assemblePlanLayer(planBase, chosen.card),
     );
     return { decision, trace };
   } catch {

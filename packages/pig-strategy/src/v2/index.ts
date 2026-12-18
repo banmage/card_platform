@@ -59,11 +59,34 @@ export {
 } from './stateValue';
 export {
   policyActionDistribution,
+  policyObservationFromContext,
   policyObservationFromState,
   type V2PolicyAction,
   type V2PolicyModelId,
   type V2PolicyObservation,
 } from './policy';
+export {
+  V2_PLAN_LIBRARY_VERSION,
+  activePlanProposals,
+  evaluatePlans,
+  opposingTeam,
+  orderedPlanProposals,
+  partnerSeat,
+  primaryPlan,
+  type V2PlanEvaluation,
+  type V2PlanStatus,
+} from './plans';
+export {
+  V2_PARTNER_INTENT_VERSION,
+  inferPartnerIntent,
+  primaryPartnerIntent,
+  type V2PartnerIntentHypothesis,
+} from './intent';
+export {
+  detectConventions,
+  type V2ConventionLabel,
+  type V2ConventionStatus,
+} from './conventions';
 export {
   searchBoundedWorld,
   type BoundedWorldSearchOptions,

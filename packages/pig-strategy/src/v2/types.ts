@@ -19,18 +19,26 @@ export interface V2CandidateEvaluation {
 export interface V2PlanStateSnapshot {
   readonly planId: string;
   readonly status: string;
+  readonly stepId?: string | null;
+  readonly confidence?: number;
+  readonly proposalCards?: readonly CardCode[];
+  readonly reason?: string;
 }
 
 export interface V2PartnerIntent {
   readonly hypothesisId: string;
   readonly confidence: number;
   readonly publicBasis: string;
+  readonly evidence?: readonly string[];
+  readonly contradictions?: readonly string[];
 }
 
 export interface V2ConventionTrace {
   readonly conventionId: string;
   readonly version: string;
   readonly status: string;
+  readonly confidence?: number;
+  readonly evidence?: readonly string[];
 }
 
 export interface V2ConflictFlag {

@@ -237,7 +237,7 @@ describe('V2 exact endgame team-utility search (P1)', () => {
     const fallback = firstLegalSession();
     const session = createV2CoreSession(null, 'test-hash', { fallback, worlds: 2 });
     expect(session.strategyId).toBe('v2-team-search');
-    expect(session.strategyVersion).toBe('2.0.0-p2');
+    expect(session.strategyVersion).toBe('2.0.0-p3');
     expect(session.configurationHash).toBe('test-hash');
     expect(session.chooseLighting(context.hand)).toEqual(
       fallback.chooseLighting(context.hand),

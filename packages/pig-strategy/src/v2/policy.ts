@@ -8,6 +8,7 @@ import {
   teamForSeat,
   type CardCode,
   type FirstLedStatus,
+  type PlayDecisionContext,
   type RevealedLight,
   type Seat,
   type Team,
@@ -34,13 +35,14 @@ export interface V2PolicyObservation {
   readonly litCards: readonly CardCode[];
   readonly revealedLights: readonly RevealedLight[];
   readonly firstLedSuitStatus: FirstLedStatus;
-  readonly handCounts: Readonly<Record<Seat, number>>;
-  readonly roundNumber: number;
-  readonly dealNumber: number;
-  readonly trickNumber: number;
-  readonly teamScores: TeamValues;
-  readonly totalPigHeads: TeamValues;
-  readonly wins: TeamValues;
+  /** Public hand counts; omitted when the caller does not supply them. */
+  readonly handCounts?: Readonly<Record<Seat, number>>;
+  readonly roundNumber?: number;
+  readonly dealNumber?: number;
+  readonly trickNumber?: number;
+  readonly teamScores?: TeamValues;
+  readonly totalPigHeads?: TeamValues;
+  readonly wins?: TeamValues;
 }
 
 export interface V2PolicyAction {
@@ -86,6 +88,46 @@ export function policyObservationFromState(state: DealSimState): V2PolicyObserva
     teamScores: { ...state.teamScores },
     totalPigHeads: { ...state.totalPigHeads },
     wins: { ...state.wins },
+  };
+}
+
+const EMPTY_FIRST_LED_STATUS: FirstLedStatus = Object.freeze({
+  '♠': 'NOT_LED',
+  '♥': 'NOT_LED',
+  '♦': 'NOT_LED',
+  '♣': 'NOT_LED',
+}) as FirstLedStatus;
+
+/**
+ * Project a play decision context into the same public observation shape used
+ * for simulation nodes. Optional public facts stay omitted instead of being
+ * invented; hidden hands are never read.
+ */
+export function policyObservationFromContext(
+  context: PlayDecisionContext,
+): V2PolicyObservation {
+  return {
+    seat: context.seat,
+    hand: [...context.hand].sort((left, right) => left - right),
+    legalCards: [...context.legalCards].sort((left, right) => left - right),
+    currentTrick: context.currentTrick.map((play) => ({ ...play })),
+    playedCards: (context.playedCards ?? []).map((play) => ({ ...play })),
+    capturedCards: copyRecord(context.capturedCards),
+    litCards: [...context.litCards].sort((left, right) => left - right),
+    revealedLights: (context.revealedLights ?? []).map((light) => ({ ...light })),
+    firstLedSuitStatus: {
+      ...EMPTY_FIRST_LED_STATUS,
+      ...(context.firstLedSuitStatus ?? {}),
+    },
+    ...(context.handCounts === undefined ? {} : { handCounts: { ...context.handCounts } }),
+    ...(context.roundNumber === undefined ? {} : { roundNumber: context.roundNumber }),
+    ...(context.dealNumber === undefined ? {} : { dealNumber: context.dealNumber }),
+    ...(context.trickNumber === undefined ? {} : { trickNumber: context.trickNumber }),
+    ...(context.teamScores === undefined ? {} : { teamScores: { ...context.teamScores } }),
+    ...(context.totalPigHeads === undefined
+      ? {}
+      : { totalPigHeads: { ...context.totalPigHeads } }),
+    ...(context.wins === undefined ? {} : { wins: { ...context.wins } }),
   };
 }
 
@@ -144,8 +186,11 @@ function scoreCandidate(
 function comparePolicyCards(
   left: { readonly card: CardCode; readonly score: number },
   right: { readonly card: CardCode; readonly score: number },
+  preferenceRank: (card: CardCode) => number,
 ): number {
   if (left.score !== right.score) return right.score - left.score;
+  const preferenceDiff = preferenceRank(left.card) - preferenceRank(right.card);
+  if (preferenceDiff !== 0) return preferenceDiff;
   const rankDiff = cardRank(left.card) - cardRank(right.card);
   if (rankDiff !== 0) return rankDiff;
   return left.card - right.card;
@@ -155,11 +200,16 @@ function comparePolicyCards(
  * Return a normalized deterministic action distribution over the top
  * `policy.branching` public-ranked legal cards. No random sampling and no
  * hidden card information is used.
+ *
+ * `preferredCards` is only an ordering hint from the plan layer (candidate
+ * enumeration/tie-break); it never adds or removes legal actions and never
+ * becomes a value term.
  */
 export function policyActionDistribution(
   observation: V2PolicyObservation,
   modelId: V2PolicyModelId,
   parameters: V2ParameterValues,
+  preferredCards: readonly CardCode[] = [],
 ): readonly V2PolicyAction[] {
   const legal = [...new Set(observation.legalCards)].sort((left, right) => left - right);
   if (legal.length === 0) {
@@ -169,9 +219,15 @@ export function policyActionDistribution(
   if (legal.some((card) => !ownHand.has(card))) {
     throw new Error('Policy observation legal card is not in the acting hand');
   }
+  const preference = new Map<CardCode, number>();
+  for (const card of preferredCards) {
+    if (!preference.has(card)) preference.set(card, preference.size);
+  }
+  const preferenceRank = (card: CardCode): number =>
+    preference.get(card) ?? Number.MAX_SAFE_INTEGER;
   const ranked = legal
     .map((card) => ({ card, score: scoreCandidate(observation, card) }))
-    .sort((left, right) => comparePolicyCards(left, right));
+    .sort((left, right) => comparePolicyCards(left, right, preferenceRank));
   const requested = Math.max(1, Math.floor(parameters['policy.branching']));
   const topCount = Math.min(ranked.length, requested);
   const altWeight = Math.max(0, parameters['policy.altActionWeight']);

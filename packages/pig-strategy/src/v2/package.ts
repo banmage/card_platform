@@ -8,7 +8,7 @@ import {
 
 export const V2_SCHEMA_VERSION = 2 as const;
 export const V2_SYSTEM_ID = 'v2-team-search' as const;
-export const V2_SYSTEM_VERSION = '2.0.0-p2' as const;
+export const V2_SYSTEM_VERSION = '2.0.0-p3' as const;
 
 export type V2SearchTier = 'FAST' | 'STANDARD' | 'DEEP';
 
@@ -54,6 +54,19 @@ export interface V2DecisionSystemPackage {
   readonly stateValue: {
     readonly scoreScale: number;
     readonly winLeadWeight: number;
+  };
+  readonly planConfig: {
+    readonly maxTricks: number;
+    readonly maxDeviations: number;
+    readonly candidateConfidence: number;
+  };
+  readonly intentConfig: {
+    readonly unknownPrior: number;
+    readonly litEvidenceWeight: number;
+    readonly maxHypotheses: number;
+  };
+  readonly conventionConfig: {
+    readonly signalConfidence: number;
   };
   /** Existing V1.5.1 conventions referenced (no new signal IDs). */
   readonly conventions: readonly V2ConventionRef[];
@@ -146,6 +159,19 @@ export function createV2Package(
     stateValue: {
       scoreScale: Math.max(1, parameters['stateValue.scoreScale']),
       winLeadWeight: parameters['stateValue.winLeadWeight'],
+    },
+    planConfig: {
+      maxTricks: Math.max(1, Math.floor(parameters['plan.maxTricks'])),
+      maxDeviations: Math.max(1, Math.floor(parameters['plan.maxDeviations'])),
+      candidateConfidence: parameters['plan.candidateConfidence'],
+    },
+    intentConfig: {
+      unknownPrior: parameters['intent.unknownPrior'],
+      litEvidenceWeight: parameters['intent.litEvidenceWeight'],
+      maxHypotheses: Math.max(1, Math.floor(parameters['intent.maxHypotheses'])),
+    },
+    conventionConfig: {
+      signalConfidence: parameters['convention.signalConfidence'],
     },
     conventions: [
       { conventionId: 'S-25', version: 'V1.5.1', note: '出2表示该门最后一张；保留现有语义。' },

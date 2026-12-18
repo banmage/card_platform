@@ -69,8 +69,8 @@ describe('V2 parameter registry and decision package (P1)', () => {
     expect(computeV2PackageHash(content)).toBe(first.hash);
   });
 
-  it('ships a default P2 package with expected frozen settings', () => {
-    expect(DEFAULT_V2_PACKAGE.version).toBe('2.0.0-p2');
+  it('ships a default P3 package with expected frozen settings', () => {
+    expect(DEFAULT_V2_PACKAGE.version).toBe('2.0.0-p3');
     expect(DEFAULT_V2_PACKAGE.policyConfig.profile).toBe('CORE');
     expect(DEFAULT_V2_PACKAGE.policyConfig.branching).toBe(1);
     expect(DEFAULT_V2_PACKAGE.policyConfig.altActionWeight).toBe(0.25);
@@ -81,6 +81,13 @@ describe('V2 parameter registry and decision package (P1)', () => {
     expect(DEFAULT_V2_PACKAGE.searchConfig.rolloutMaxStatesPerWorld).toBe(2_500);
     expect(DEFAULT_V2_PACKAGE.searchConfig.policyBranching).toBe(1);
     expect(DEFAULT_V2_PACKAGE.searchConfig.policyAltActionWeight).toBe(0.25);
+    expect(DEFAULT_V2_PACKAGE.planConfig.maxTricks).toBe(20);
+    expect(DEFAULT_V2_PACKAGE.planConfig.maxDeviations).toBe(3);
+    expect(DEFAULT_V2_PACKAGE.planConfig.candidateConfidence).toBe(0.5);
+    expect(DEFAULT_V2_PACKAGE.intentConfig.unknownPrior).toBe(0.5);
+    expect(DEFAULT_V2_PACKAGE.intentConfig.litEvidenceWeight).toBe(0.75);
+    expect(DEFAULT_V2_PACKAGE.intentConfig.maxHypotheses).toBe(4);
+    expect(DEFAULT_V2_PACKAGE.conventionConfig.signalConfidence).toBe(0.7);
     expect(DEFAULT_V2_PACKAGE.parameters['endgame.exactMaxHandCards']).toBe(3);
   });
 });

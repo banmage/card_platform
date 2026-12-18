@@ -7,7 +7,7 @@
  * is recorded.
  */
 
-export const V2_PARAMETER_VERSION = '2.0.0-p2';
+export const V2_PARAMETER_VERSION = '2.0.0-p3';
 
 export type V2ParameterId =
   | 'endgame.exactMaxHandCards'
@@ -25,7 +25,14 @@ export type V2ParameterId =
   | 'search.rollout.maxPlies'
   | 'search.rollout.maxStatesPerWorld'
   | 'policy.branching'
-  | 'policy.altActionWeight';
+  | 'policy.altActionWeight'
+  | 'plan.maxTricks'
+  | 'plan.maxDeviations'
+  | 'plan.candidateConfidence'
+  | 'intent.unknownPrior'
+  | 'intent.litEvidenceWeight'
+  | 'intent.maxHypotheses'
+  | 'convention.signalConfidence';
 
 export interface V2ParameterDefinition {
   readonly id: V2ParameterId;
@@ -45,6 +52,7 @@ export interface V2ParameterDefinition {
 
 const P1_SOURCE = 'V2 P1 initial heuristic (2026-12-18)';
 const P2_SOURCE = 'V2 P2 initial heuristic (2026-12-18)';
+const P3_SOURCE = 'V2 P3 initial heuristic (2026-12-18)';
 
 export const V2_PARAMETERS: Readonly<Record<V2ParameterId, V2ParameterDefinition>> =
   Object.freeze({
@@ -222,6 +230,83 @@ export const V2_PARAMETERS: Readonly<Record<V2ParameterId, V2ParameterDefinition
       heuristic: true,
       calibrated: false,
       description: '策略分布中非首选动作相对首选动作的固定权重；仅当 branching>1 时生效并归一化。',
+      bounds: { min: 0, max: 1 },
+    }),
+    'plan.maxTricks': Object.freeze({
+      id: 'plan.maxTricks',
+      value: 20,
+      unit: 'tricks',
+      source: P3_SOURCE,
+      version: V2_PARAMETER_VERSION,
+      heuristic: true,
+      calibrated: false,
+      description: '计划实例最大持续墩数；超过后自动取消并标记 BUDGET_EXHAUSTED。',
+      bounds: { min: 1, max: 20 },
+    }),
+    'plan.maxDeviations': Object.freeze({
+      id: 'plan.maxDeviations',
+      value: 3,
+      unit: 'deviations',
+      source: P3_SOURCE,
+      version: V2_PARAMETER_VERSION,
+      heuristic: true,
+      calibrated: false,
+      description: '计划连续被搜索偏离的容忍次数；达到后计划自动取消，不得继续保留旧提案。',
+      bounds: { min: 1, max: 10 },
+    }),
+    'plan.candidateConfidence': Object.freeze({
+      id: 'plan.candidateConfidence',
+      value: 0.5,
+      unit: 'confidence',
+      source: P3_SOURCE,
+      version: V2_PARAMETER_VERSION,
+      heuristic: true,
+      calibrated: false,
+      description: '前置条件为 UNKNOWN 时计划候选实例的未校准置信度；不进入 J_team。',
+      bounds: { min: 0, max: 1 },
+    }),
+    'intent.unknownPrior': Object.freeze({
+      id: 'intent.unknownPrior',
+      value: 0.5,
+      unit: 'probability weight',
+      source: P3_SOURCE,
+      version: V2_PARAMETER_VERSION,
+      heuristic: true,
+      calibrated: false,
+      description: '同伴意图 UNKNOWN_ROUTE 的未校准先验权重；与公开证据权重一起归一化。',
+      bounds: { min: 0.01, max: 1 },
+    }),
+    'intent.litEvidenceWeight': Object.freeze({
+      id: 'intent.litEvidenceWeight',
+      value: 0.75,
+      unit: 'probability weight',
+      source: P3_SOURCE,
+      version: V2_PARAMETER_VERSION,
+      heuristic: true,
+      calibrated: false,
+      description: '同伴已揭晓亮牌对应计划假设的未校准证据权重。',
+      bounds: { min: 0.01, max: 2 },
+    }),
+    'intent.maxHypotheses': Object.freeze({
+      id: 'intent.maxHypotheses',
+      value: 4,
+      unit: 'hypotheses',
+      source: P3_SOURCE,
+      version: V2_PARAMETER_VERSION,
+      heuristic: true,
+      calibrated: false,
+      description: '每次决策保留的同伴意图假设上限（按置信度/确定性排序）。',
+      bounds: { min: 1, max: 8 },
+    }),
+    'convention.signalConfidence': Object.freeze({
+      id: 'convention.signalConfidence',
+      value: 0.7,
+      unit: 'confidence',
+      source: P3_SOURCE,
+      version: V2_PARAMETER_VERSION,
+      heuristic: true,
+      calibrated: false,
+      description: '约定标签的未校准置信度；仅用于解释/行为模型，不进入 J_team。',
       bounds: { min: 0, max: 1 },
     }),
   });
