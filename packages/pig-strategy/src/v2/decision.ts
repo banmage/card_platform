@@ -6,6 +6,7 @@ import {
   type PlayDecision,
   type PlayDecisionContext,
 } from '@card-platform/pig-domain';
+import { searchBoundedWorld, type V2BoundedSearchMode } from './bounded';
 import { searchExactWorld } from './exact';
 import {
   DEFAULT_V2_PACKAGE,
@@ -20,6 +21,8 @@ import {
 import type {
   V2CandidateEvaluation,
   V2PlayDecisionTrace,
+  V2PolicyAssumption,
+  V2SearchMode,
   V2SearchTrace,
 } from './types';
 
@@ -111,6 +114,48 @@ function emptyEvaluation(card: CardCode, expected = 0, adjusted = 0): V2Candidat
   };
 }
 
+function assumptionsFor(
+  packageConfig: V2DecisionSystemPackage,
+  mode: V2SearchMode,
+): readonly V2PolicyAssumption[] {
+  if (mode === 'EXACT_ENDGAME') {
+    return [{
+      assumptionId: 'V2_EXACT_ENDGAME',
+      detail: 'P1/P2残局精确团队效用搜索；参数与状态价值均标记heuristic=true, calibrated=false',
+      heuristic: true,
+      calibrated: false,
+    }];
+  }
+  if (mode === 'BOUNDED_SEARCH' || mode === 'ROLLOUT') {
+    return [
+      {
+        assumptionId: `PARTNER_MODEL:${packageConfig.partnerModel}`,
+        detail: '搭档/己方后续节点使用同包公开信息启发式策略分布（未校准）',
+        heuristic: true,
+        calibrated: false,
+      },
+      {
+        assumptionId: `OPPONENT_MODEL:${packageConfig.opponentModel}`,
+        detail: '对手节点使用MIXED_BASELINE公开信息近似策略分布（未校准）',
+        heuristic: true,
+        calibrated: false,
+      },
+      {
+        assumptionId: 'STATE_VALUE_HEURISTIC',
+        detail: '未到官方盘终的叶节点使用未校准StateValue，不冒充正式ΔUtility',
+        heuristic: true,
+        calibrated: false,
+      },
+    ];
+  }
+  return [{
+    assumptionId: 'FALLBACK_BASELINE',
+    detail: '整决策确定性回退冻结V1.5.1基线；不混用V2搜索值与基线启发式',
+    heuristic: true,
+    calibrated: false,
+  }];
+}
+
 function buildTrace(
   context: PlayDecisionContext,
   packageConfig: V2DecisionSystemPackage,
@@ -140,12 +185,7 @@ function buildTrace(
       status: 'IDLE',
     })),
     conflicts: [],
-    strategyAssumptions: [{
-      assumptionId: 'P1_EXACT_ENDGAME',
-      detail: 'P1仅残局精确搜索；未校准参数均标记heuristic=true, calibrated=false',
-      heuristic: true,
-      calibrated: false,
-    }],
+    strategyAssumptions: assumptionsFor(packageConfig, search.mode),
     search: {
       ...search,
       ...(degradedMode === undefined ? {} : { degradedMode }),
@@ -165,12 +205,17 @@ function fallbackResult(
   const decision = fallback(context);
   assertDecisionIsLegal(decision, context.legalCards);
   const evaluation = emptyEvaluation(decision.card);
+  const sampledLowSample = sampled === undefined
+    ? false
+    : sampled.worlds.lowSample ||
+      sampled.worlds.worlds.some((world) => !world.consistent) ||
+      sampled.worlds.worlds.length < packageConfig.searchConfig.lowSampleWorldsThreshold;
   const search: V2SearchTrace = {
     mode: 'FALLBACK',
     worlds: sampled?.worlds.worlds.length ?? 0,
     depthTricks: 0,
     simulations: sampled?.simulations ?? 0,
-    lowSample: sampled?.worlds.lowSample ?? false,
+    lowSample: sampledLowSample,
     heuristic: true,
     calibrated: false,
   };
@@ -205,10 +250,70 @@ function validateDecisionContext(context: PlayDecisionContext): void {
   }
 }
 
+type BoundedWorldCollection =
+  | {
+      readonly ok: true;
+      readonly valuesByCard: ReadonlyMap<CardCode, readonly number[]>;
+      readonly simulations: number;
+    }
+  | {
+      readonly ok: false;
+      readonly reason: 'BUDGET_EXCEEDED' | 'SETUP_FAILED';
+      readonly simulations: number;
+    };
+
+function collectBoundedValues(
+  context: PlayDecisionContext,
+  sampled: V2WorldSampleResult,
+  packageConfig: V2DecisionSystemPackage,
+  mode: V2BoundedSearchMode,
+): BoundedWorldCollection {
+  const rootTeam = teamForSeat(context.seat);
+  const valuesByCard = new Map<CardCode, number[]>(
+    context.legalCards.map((card) => [card, []]),
+  );
+  let simulations = 0;
+  for (const world of sampled.worlds) {
+    let state: DealSimState;
+    try {
+      state = createDealSimState(context, world.hands);
+    } catch {
+      return { ok: false, reason: 'SETUP_FAILED', simulations };
+    }
+    const result = searchBoundedWorld(state, context.legalCards, {
+      rootTeam,
+      parameters: packageConfig.parameters,
+      mode,
+      depthPlies: packageConfig.searchConfig.boundedDepthPlies,
+      maxStates: mode === 'BOUNDED_SEARCH'
+        ? packageConfig.searchConfig.boundedMaxStatesPerWorld
+        : packageConfig.searchConfig.rolloutMaxStatesPerWorld,
+      rolloutMaxPlies: packageConfig.searchConfig.rolloutMaxPlies,
+      partnerModel: packageConfig.partnerModel,
+      opponentModel: packageConfig.opponentModel,
+    });
+    simulations += result.simulations;
+    if (!result.ok) {
+      return { ok: false, reason: result.reason, simulations };
+    }
+    for (const card of context.legalCards) {
+      const value = result.valuesByCard.get(card);
+      if (value === undefined) {
+        return { ok: false, reason: 'SETUP_FAILED', simulations };
+      }
+      valuesByCard.get(card)!.push(value);
+    }
+  }
+  return { ok: true, valuesByCard, simulations };
+}
+
 /**
- * V2 P1 decision entry point: exact endgame team-utility search over
- * public-consistent worlds. Non-endgame states deterministically fall back to
- * the injected baseline decision (V1.5.1 in the V2 core session).
+ * V2 P2 decision entry point:
+ * - unique legal card: direct execution without search/signal semantics;
+ * - endgame threshold: exact team-utility minimax over sampled worlds;
+ * - midgame: deterministic policy-guided bounded search over sampled worlds,
+ *   degrading to rollout-only then to the injected baseline on deterministic
+ *   budgets/errors.
  */
 export function choosePlayV2WithTrace(
   context: PlayDecisionContext,
@@ -245,10 +350,6 @@ export function choosePlayV2WithTrace(
     return { decision, trace };
   }
 
-  if (context.hand.length > packageConfig.searchConfig.exactMaxHandCards) {
-    return fallbackResult(context, packageConfig, 'OUT_OF_EXACT_SCOPE', options);
-  }
-
   try {
     const sampleCount = Math.max(
       1,
@@ -259,53 +360,99 @@ export function choosePlayV2WithTrace(
       packageConfig.parameters,
       sampleCount,
     );
-    const rootTeam = teamForSeat(context.seat);
+    const lowSample = sampled.lowSample ||
+      sampled.worlds.some((world) => !world.consistent) ||
+      sampled.worlds.length < packageConfig.searchConfig.lowSampleWorldsThreshold;
     const worldValuesByCard = new Map<CardCode, number[]>(
       context.legalCards.map((card) => [card, []]),
     );
     let simulations = 0;
+    let searchMode: V2SearchMode;
+    let degradedMode: string | undefined;
 
-    for (const world of sampled.worlds) {
-      let state: DealSimState;
-      try {
-        state = createDealSimState(context, world.hands);
-      } catch {
-        return fallbackResult(
-          context,
-          packageConfig,
-          'SIMULATION_SETUP_FAILED',
-          options,
-          { worlds: sampled, simulations },
-        );
-      }
-      const result = searchExactWorld(state, context.legalCards, {
-        rootTeam,
-        parameters: packageConfig.parameters,
-        maxStates: packageConfig.searchConfig.maxSearchStates,
-      });
-      simulations += result.simulations;
-      if (!result.ok) {
-        return fallbackResult(
-          context,
-          packageConfig,
-          `EXACT_FALLBACK:${result.reason}`,
-          options,
-          { worlds: sampled, simulations },
-        );
-      }
-      for (const card of context.legalCards) {
-        const value = result.valuesByCard.get(card);
-        if (value === undefined) {
+    if (context.hand.length <= packageConfig.searchConfig.exactMaxHandCards) {
+      const rootTeam = teamForSeat(context.seat);
+      for (const world of sampled.worlds) {
+        let state: DealSimState;
+        try {
+          state = createDealSimState(context, world.hands);
+        } catch {
           return fallbackResult(
             context,
             packageConfig,
-            'EXACT_RESULT_MISSING',
+            'SIMULATION_SETUP_FAILED',
             options,
             { worlds: sampled, simulations },
           );
         }
-        worldValuesByCard.get(card)!.push(value);
+        const result = searchExactWorld(state, context.legalCards, {
+          rootTeam,
+          parameters: packageConfig.parameters,
+          maxStates: packageConfig.searchConfig.maxSearchStates,
+        });
+        simulations += result.simulations;
+        if (!result.ok) {
+          return fallbackResult(
+            context,
+            packageConfig,
+            `EXACT_FALLBACK:${result.reason}`,
+            options,
+            { worlds: sampled, simulations },
+          );
+        }
+        for (const card of context.legalCards) {
+          const value = result.valuesByCard.get(card);
+          if (value === undefined) {
+            return fallbackResult(
+              context,
+              packageConfig,
+              'EXACT_RESULT_MISSING',
+              options,
+              { worlds: sampled, simulations },
+            );
+          }
+          worldValuesByCard.get(card)!.push(value);
+        }
       }
+      searchMode = 'EXACT_ENDGAME';
+    } else {
+      let collected = collectBoundedValues(
+        context,
+        sampled,
+        packageConfig,
+        'BOUNDED_SEARCH',
+      );
+      let usedMode: V2BoundedSearchMode = 'BOUNDED_SEARCH';
+      if (!collected.ok && collected.reason === 'BUDGET_EXCEEDED') {
+        collected = collectBoundedValues(context, sampled, packageConfig, 'ROLLOUT');
+        usedMode = 'ROLLOUT';
+        if (collected.ok) degradedMode = 'BOUNDED_FALLBACK:ROLLOUT';
+      }
+      if (!collected.ok) {
+        if (collected.reason === 'SETUP_FAILED') {
+          return fallbackResult(
+            context,
+            packageConfig,
+            'SIMULATION_SETUP_FAILED',
+            options,
+            { worlds: sampled, simulations: collected.simulations },
+          );
+        }
+        const fallbackMode = usedMode === 'BOUNDED_SEARCH' ? 'BOUNDED' : 'ROLLOUT';
+        return fallbackResult(
+          context,
+          packageConfig,
+          `${fallbackMode}_FALLBACK:BUDGET_EXCEEDED`,
+          options,
+          { worlds: sampled, simulations: collected.simulations },
+        );
+      }
+      simulations = collected.simulations;
+      for (const card of context.legalCards) {
+        const values = collected.valuesByCard.get(card) ?? [];
+        worldValuesByCard.set(card, [...values]);
+      }
+      searchMode = usedMode;
     }
 
     const weights = normalizedWeights(sampled.worlds);
@@ -322,13 +469,15 @@ export function choosePlayV2WithTrace(
       }
     }
 
-    const lowSample = sampled.lowSample ||
-      sampled.worlds.some((world) => !world.consistent) ||
-      sampled.worlds.length < packageConfig.searchConfig.lowSampleWorldsThreshold;
     const chosenExpected = chosen.expectedTeamValue.toFixed(3);
     const chosenAdjusted = chosen.riskAdjustedValue.toFixed(3);
+    const modeLabel = searchMode === 'EXACT_ENDGAME'
+      ? 'V2团队效用精确残局'
+      : searchMode === 'BOUNDED_SEARCH'
+        ? 'V2团队效用有界搜索'
+        : 'V2团队效用策略rollout';
     const reason = [
-      `V2团队效用精确残局：选择${cardLabel(chosen.card)}`,
+      `${modeLabel}：选择${cardLabel(chosen.card)}`,
       `期望终局效用=${chosenExpected}，风险调整=${chosenAdjusted}`,
       `世界=${sampled.worlds.length}，模拟=${simulations}`,
       `heuristic=true，calibrated=false`,
@@ -339,10 +488,15 @@ export function choosePlayV2WithTrace(
     const remainingHandCounts = context.handCounts === undefined
       ? [context.hand.length]
       : Object.values(context.handCounts);
+    const depthTricks = searchMode === 'EXACT_ENDGAME'
+      ? Math.max(...remainingHandCounts)
+      : searchMode === 'BOUNDED_SEARCH'
+        ? Math.max(1, Math.ceil(packageConfig.searchConfig.boundedDepthPlies / 4))
+        : 0;
     const search: V2SearchTrace = {
-      mode: 'EXACT_ENDGAME',
+      mode: searchMode,
       worlds: sampled.worlds.length,
-      depthTricks: Math.max(...remainingHandCounts),
+      depthTricks,
       simulations,
       lowSample,
       heuristic: true,
@@ -356,6 +510,7 @@ export function choosePlayV2WithTrace(
       evaluations,
       chosen,
       search,
+      degradedMode,
     );
     return { decision, trace };
   } catch {

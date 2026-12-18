@@ -8,7 +8,7 @@ import {
 
 export const V2_SCHEMA_VERSION = 2 as const;
 export const V2_SYSTEM_ID = 'v2-team-search' as const;
-export const V2_SYSTEM_VERSION = '2.0.0-p1' as const;
+export const V2_SYSTEM_VERSION = '2.0.0-p2' as const;
 
 export type V2SearchTier = 'FAST' | 'STANDARD' | 'DEEP';
 
@@ -19,6 +19,12 @@ export interface V2SearchConfig {
   readonly maxSearchStates: number;
   readonly lowSampleWorldsThreshold: number;
   readonly tieEpsilon: number;
+  readonly boundedDepthPlies: number;
+  readonly boundedMaxStatesPerWorld: number;
+  readonly rolloutMaxPlies: number;
+  readonly rolloutMaxStatesPerWorld: number;
+  readonly policyBranching: number;
+  readonly policyAltActionWeight: number;
 }
 
 export interface V2RiskProfile {
@@ -38,6 +44,8 @@ export interface V2DecisionSystemPackage {
   readonly version: string;
   readonly policyConfig: {
     readonly profile: 'CORE';
+    readonly branching: number;
+    readonly altActionWeight: number;
   };
   readonly parameters: V2ParameterValues;
   readonly parameterVersion: string;
@@ -101,7 +109,11 @@ export function createV2Package(
     schemaVersion: V2_SCHEMA_VERSION,
     systemId: V2_SYSTEM_ID,
     version: overrides.version ?? V2_SYSTEM_VERSION,
-    policyConfig: { profile: 'CORE' },
+    policyConfig: {
+      profile: 'CORE',
+      branching: Math.max(1, Math.floor(parameters['policy.branching'])),
+      altActionWeight: parameters['policy.altActionWeight'],
+    },
     parameters,
     parameterVersion: V2_PARAMETER_VERSION,
     searchConfig: {
@@ -114,6 +126,18 @@ export function createV2Package(
         Math.floor(parameters['search.lowSampleWorldsThreshold']),
       ),
       tieEpsilon: Math.max(0, parameters['search.tieEpsilon']),
+      boundedDepthPlies: Math.max(1, Math.floor(parameters['search.bounded.depthPlies'])),
+      boundedMaxStatesPerWorld: Math.max(
+        1,
+        Math.floor(parameters['search.bounded.maxStatesPerWorld']),
+      ),
+      rolloutMaxPlies: Math.max(1, Math.floor(parameters['search.rollout.maxPlies'])),
+      rolloutMaxStatesPerWorld: Math.max(
+        1,
+        Math.floor(parameters['search.rollout.maxStatesPerWorld']),
+      ),
+      policyBranching: Math.max(1, Math.floor(parameters['policy.branching'])),
+      policyAltActionWeight: parameters['policy.altActionWeight'],
     },
     riskProfile: {
       rho: parameters['risk.rho'],

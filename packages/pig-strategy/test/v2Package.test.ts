@@ -58,16 +58,29 @@ describe('V2 parameter registry and decision package (P1)', () => {
 
     const changedParameter = createV2Package({ parameters: { 'risk.rho': 0.2 } });
     expect(changedParameter.hash).not.toBe(first.hash);
+    const changedBounded = createV2Package({
+      parameters: { 'search.bounded.depthPlies': 6 },
+    });
+    expect(changedBounded.hash).not.toBe(first.hash);
+    expect(changedBounded.searchConfig.boundedDepthPlies).toBe(6);
     const changedVersion = createV2Package({ version: '2.0.0-p1-test' });
     expect(changedVersion.hash).not.toBe(first.hash);
     const { hash: _hash, ...content } = first;
     expect(computeV2PackageHash(content)).toBe(first.hash);
   });
 
-  it('ships a default P1 package with expected frozen settings', () => {
-    expect(DEFAULT_V2_PACKAGE.version).toBe('2.0.0-p1');
+  it('ships a default P2 package with expected frozen settings', () => {
+    expect(DEFAULT_V2_PACKAGE.version).toBe('2.0.0-p2');
     expect(DEFAULT_V2_PACKAGE.policyConfig.profile).toBe('CORE');
+    expect(DEFAULT_V2_PACKAGE.policyConfig.branching).toBe(1);
+    expect(DEFAULT_V2_PACKAGE.policyConfig.altActionWeight).toBe(0.25);
     expect(DEFAULT_V2_PACKAGE.searchConfig.tier).toBe('STANDARD');
+    expect(DEFAULT_V2_PACKAGE.searchConfig.boundedDepthPlies).toBe(4);
+    expect(DEFAULT_V2_PACKAGE.searchConfig.boundedMaxStatesPerWorld).toBe(1_500);
+    expect(DEFAULT_V2_PACKAGE.searchConfig.rolloutMaxPlies).toBe(52);
+    expect(DEFAULT_V2_PACKAGE.searchConfig.rolloutMaxStatesPerWorld).toBe(2_500);
+    expect(DEFAULT_V2_PACKAGE.searchConfig.policyBranching).toBe(1);
+    expect(DEFAULT_V2_PACKAGE.searchConfig.policyAltActionWeight).toBe(0.25);
     expect(DEFAULT_V2_PACKAGE.parameters['endgame.exactMaxHandCards']).toBe(3);
   });
 });

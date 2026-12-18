@@ -12,7 +12,7 @@ import { choosePlayV2WithTrace, type V2DecisionResult } from './decision';
 import { DEFAULT_V2_PACKAGE, type V2DecisionSystemPackage } from './package';
 import type { V2PlayDecisionTrace } from './types';
 
-export const V2_CORE_VERSION = '2.0.0-p1';
+export const V2_CORE_VERSION = '2.0.0-p2';
 
 export interface V2CoreSessionOptions {
   readonly package?: V2DecisionSystemPackage;

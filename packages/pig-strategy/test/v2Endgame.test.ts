@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
   cardLabel,
-  getLegalCards,
   type CardCode,
   type PlayDecisionContext,
   type Team,
@@ -174,33 +173,21 @@ describe('V2 exact endgame team-utility search (P1)', () => {
     expect(result.trace.partnerIntent).toEqual([]);
   });
 
-  it('delegates non-endgame states to the injected baseline fallback', () => {
-    const { context } = twoCardFixture();
-    const extra = context.hand.concat(
-      [10, 11, 12].filter((card) => !context.hand.includes(card)),
-    );
-    const nonEndgame = {
-      ...context,
-      hand: extra,
-      legalCards: getLegalCards(
-        extra,
-        context.currentTrick,
-        context.litCards,
-        context.firstLedSuitStatus!,
-      ),
-    };
+  it('switches from exact endgame to bounded midgame search past the exact threshold', () => {
+    const midgame = simulateFirstLegalUntilHands(4);
+    const context = contextForState(midgame);
     let fallbackCalls = 0;
-    const result = choosePlayV2WithTrace(nonEndgame, {
+    const result = choosePlayV2WithTrace(context, {
+      worlds: 1,
       fallback: (ctx) => {
         fallbackCalls += 1;
-        return { card: ctx.legalCards[0] as CardCode, reason: 'v15-baseline' };
+        return { card: ctx.legalCards[0] as CardCode, reason: 'should-not-fallback' };
       },
     });
-    expect(fallbackCalls).toBe(1);
-    expect(nonEndgame.legalCards).toContain(result.decision.card);
-    expect(result.decision.reason).toBe('v15-baseline');
-    expect(result.trace.search.mode).toBe('FALLBACK');
-    expect(result.trace.search.degradedMode).toBe('OUT_OF_EXACT_SCOPE');
+    expect(fallbackCalls).toBe(0);
+    expect(context.legalCards).toContain(result.decision.card);
+    expect(result.trace.search.mode).toBe('BOUNDED_SEARCH');
+    expect(result.trace.search.degradedMode).toBeUndefined();
   });
 
   it('degrades deterministically when the state budget is exceeded', () => {
@@ -250,7 +237,7 @@ describe('V2 exact endgame team-utility search (P1)', () => {
     const fallback = firstLegalSession();
     const session = createV2CoreSession(null, 'test-hash', { fallback, worlds: 2 });
     expect(session.strategyId).toBe('v2-team-search');
-    expect(session.strategyVersion).toBe('2.0.0-p1');
+    expect(session.strategyVersion).toBe('2.0.0-p2');
     expect(session.configurationHash).toBe('test-hash');
     expect(session.chooseLighting(context.hand)).toEqual(
       fallback.chooseLighting(context.hand),

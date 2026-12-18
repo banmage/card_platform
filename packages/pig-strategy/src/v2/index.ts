@@ -48,6 +48,29 @@ export {
   type V2WorldSamplerConfig,
 } from './world';
 export {
+  V2_DRAW_UTILITY,
+  V2_STATE_VALUE_PORT_ID,
+  createV2StateValuePort,
+  estimateV2StateValue,
+  type V2StateValueComponents,
+  type V2StateValueEstimate,
+  type V2StateValuePort,
+  type V2StateValueSource,
+} from './stateValue';
+export {
+  policyActionDistribution,
+  policyObservationFromState,
+  type V2PolicyAction,
+  type V2PolicyModelId,
+  type V2PolicyObservation,
+} from './policy';
+export {
+  searchBoundedWorld,
+  type BoundedWorldSearchOptions,
+  type BoundedWorldSearchResult,
+  type V2BoundedSearchMode,
+} from './bounded';
+export {
   finalOutcomeFromState,
   searchExactWorld,
   type ExactWorldSearchOptions,

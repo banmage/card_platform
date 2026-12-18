@@ -10,16 +10,13 @@ import {
 } from '@card-platform/pig-domain';
 import type { V2ParameterValues } from './parameters';
 import {
-  V2_MATCH_ROUND_LIMIT,
   applySimPlay,
   getSimLegalCards,
-  officialMatchUtility,
   teamOfSeat,
   type DealEndOutcome,
   type DealSimState,
 } from './simulation';
-
-const DRAW_UTILITY = 0.5;
+import { estimateV2StateValue } from './stateValue';
 
 /**
  * Official final outcome plus the team utility derived from it. `official` is
@@ -67,16 +64,6 @@ class SearchBudgetExceededError extends Error {
   }
 }
 
-function clamp01(value: number): number {
-  return Math.max(0, Math.min(1, value));
-}
-
-function roundResultUtility(result: RoundSettlement['result'], rootTeam: Team): number {
-  if (result === 'DRAW') return DRAW_UTILITY;
-  const winnerTeam: Team = result === 'A_WIN' ? 'A' : 'B';
-  return winnerTeam === rootTeam ? 1 : 0;
-}
-
 /**
  * Terminal utility: official match result when available; otherwise the
  * official round result or a clearly marked provisional state utility.
@@ -90,56 +77,18 @@ export function finalOutcomeFromState(
     throw new Error('Cannot derive a final outcome from an unfinished simulation state');
   }
   const outcome: DealEndOutcome = state.outcome;
-  if (outcome.matchResult !== null) {
-    const utility = officialMatchUtility(outcome.matchResult, rootTeam);
-    return {
-      phase: state.phase as 'DEAL_END' | 'MATCH_END',
-      dealScore: outcome.score,
-      roundSettlement: outcome.roundSettlement,
-      matchResult: outcome.matchResult,
-      teamScores: { ...state.teamScores },
-      totalPigHeads: { ...state.totalPigHeads },
-      wins: { ...state.wins },
-      teamUtility: utility,
-      official: true,
-      heuristic: false,
-    };
-  }
-  if (outcome.roundSettlement !== null) {
-    const utility = roundResultUtility(outcome.roundSettlement.result, rootTeam);
-    return {
-      phase: state.phase as 'DEAL_END' | 'MATCH_END',
-      dealScore: outcome.score,
-      roundSettlement: outcome.roundSettlement,
-      matchResult: null,
-      teamScores: { ...state.teamScores },
-      totalPigHeads: { ...state.totalPigHeads },
-      wins: { ...state.wins },
-      teamUtility: utility,
-      official: false,
-      heuristic: true,
-    };
-  }
-  const opponentTeam: Team = rootTeam === 'A' ? 'B' : 'A';
-  const scoreScale = Math.max(1, parameters['stateValue.scoreScale']);
-  const scoreDiff = state.teamScores[rootTeam] - state.teamScores[opponentTeam];
-  const winsDiff = state.wins[rootTeam] - state.wins[opponentTeam];
-  const utility = clamp01(
-    DRAW_UTILITY +
-      DRAW_UTILITY * (scoreDiff / scoreScale) +
-      parameters['stateValue.winLeadWeight'] * (winsDiff / V2_MATCH_ROUND_LIMIT),
-  );
+  const estimate = estimateV2StateValue(state, rootTeam, parameters);
   return {
     phase: state.phase as 'DEAL_END' | 'MATCH_END',
     dealScore: outcome.score,
-    roundSettlement: null,
-    matchResult: null,
+    roundSettlement: outcome.roundSettlement,
+    matchResult: outcome.matchResult,
     teamScores: { ...state.teamScores },
     totalPigHeads: { ...state.totalPigHeads },
     wins: { ...state.wins },
-    teamUtility: utility,
-    official: false,
-    heuristic: true,
+    teamUtility: estimate.teamUtility,
+    official: estimate.official,
+    heuristic: estimate.heuristic,
   };
 }
 
