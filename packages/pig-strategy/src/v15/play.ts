@@ -67,6 +67,7 @@ interface Candidate {
   readonly reasons: readonly string[];
   /** Number of positive task-planner reasons; dynamic bias yields to them. */
   readonly taskReasonCount?: number;
+  readonly staticScore?: number;
 }
 
 /**
@@ -119,6 +120,60 @@ function assertContext(context: PlayDecisionContext): void {
 
 function isMiddle(rank: number): boolean {
   return rank >= 6 && rank <= 10;
+}
+
+/**
+ * "中间留两头": relative to the cards we actually hold in a suit, a card with
+ * both a lower and a higher same-suit companion is a middle card. This lets a
+ * J (or Q) count as the middle card of e.g. 8/J/A or 10/J/K instead of only
+ * fixed ranks 6-10.
+ */
+function isRelativeMiddleCard(
+  card: CardCode,
+  hand: readonly CardCode[],
+): boolean {
+  const suit = cardSuit(card);
+  const rank = cardRank(card);
+  const sameSuit = hand.filter((held) => cardSuit(held) === suit);
+  return sameSuit.some((held) => cardRank(held) < rank) &&
+    sameSuit.some((held) => cardRank(held) > rank);
+}
+
+/** Connected cards (e.g. ♥5/♥6, ♥3/♥4) lead/follow with the larger one first. */
+function hasLowerConnectedCard(card: CardCode, hand: readonly CardCode[]): boolean {
+  const suit = cardSuit(card);
+  const rank = cardRank(card);
+  return rank >= 3 && rank <= 10 &&
+    hand.some((held) => cardSuit(held) === suit && cardRank(held) === rank - 1);
+}
+
+/**
+ * Second half of a deal whose remaining hand is mostly negative scoring cards
+ * (hearts / the pig). In that shape the remaining non-scoring cards are pure
+ * exit cards: shed the biggest one first instead of mechanically keeping the
+ * middle rank and dragging a boss into a later forced trick.
+ */
+function isLateNegativeShedCard(
+  card: CardCode,
+  context: PlayDecisionContext,
+  taskPlan: ReturnType<typeof buildTaskPlan>,
+): boolean {
+  if (isScoringCard(card)) return false;
+  if ((context.trickNumber ?? 1) < 7) return false;
+  if (
+    taskPlan.tasks.some((task) =>
+      task.kind === 'OWN_FULL_RED' ||
+      task.kind === 'HELP_PARTNER_FULL_RED' ||
+      task.kind === 'OWN_SLAM' ||
+      task.kind === 'HELP_PARTNER_SLAM'
+    )
+  ) {
+    return false;
+  }
+  const negativeCount = context.hand.filter(
+    (held) => cardSuit(held) === '♥' || held === PIG,
+  ).length;
+  return negativeCount * 2 > context.hand.length;
 }
 
 function isEndgame(context: PlayDecisionContext): boolean {
@@ -210,6 +265,7 @@ function partnerTransformerTakesSheepSafely(
 const DIAMOND_A = encodeCard('♦', 14);
 const DIAMOND_K = encodeCard('♦', 13);
 const DIAMOND_Q = encodeCard('♦', 12);
+const CLUB_A = encodeCard('♣', 14);
 /** J or better counts as a "big card" for the slam convention. */
 const BIG_CARD_MIN_RANK = 11;
 
@@ -317,8 +373,8 @@ function openingDiamondPermission(
   ) {
     return { allowed: true, reason: '同伴亮羊且持♦K+小双张，先♦K否认♦A，续小♦示D短卖货' };
   }
-  if (sheepUnlit && ownLitPig && diamondCount <= 2) {
-    return { allowed: true, reason: '自己亮猪且羊未亮，短方片领出表示从羊门卖猪' };
+  if (ownLitPig && diamondCount >= 1 && diamondCount <= 2) {
+    return { allowed: true, reason: '自己亮猪且方片短门，领短方片表示从羊门卖猪' };
   }
   if (sheepUnlit && card === DIAMOND_A && hasDiamondA && hasDiamondK && diamondCount >= 3) {
     return { allowed: true, reason: '羊未亮且持♦AK，领♦A后换门示控' };
@@ -422,9 +478,20 @@ function twoAllowedDespiteSignal(
     return true;
   }
   const leadSuit = leading ? null : cardSuit(context.currentTrick[0].card);
+  /*
+   * A void discard cannot win the trick, so a 2 here is a safe signal rather
+   * than a misleading "last card" claim that costs control.
+   */
+  if (isSafeVoidTwoSignalCard(card, context)) return true;
   if (partnerLedSuitTwice(context, plan.partner, suit) && (leading || leadSuit === suit)) {
     return true;
   }
+  /*
+   * A following 2 that cannot possibly beat the current winning card is also
+   * harmless: it preserves the suit's boss/exit structure instead of forcing
+   * a wasteful overtake.
+   */
+
   if (losingTwoKeepsSheepControl(card, context, plan)) return true;
   /*
    * A two-card hand such as ♠A + ♠2 is a must-lose trick, not a slam. Require
@@ -436,6 +503,19 @@ function twoAllowedDespiteSignal(
       (held) => held === card || cardRank(held) >= BIG_CARD_MIN_RANK,
     )
   );
+}
+
+/**
+ * A 2 discarded while void in the led suit cannot win the trick, so it is a
+ * safe signal rather than a misleading "last card" claim.
+ */
+function isSafeVoidTwoSignalCard(
+  card: CardCode,
+  context: PlayDecisionContext,
+): boolean {
+  if (context.currentTrick.length === 0) return false;
+  if (cardRank(card) !== 2) return false;
+  return cardSuit(card) !== cardSuit(context.currentTrick[0].card);
 }
 
 /** Drops misleading 2s unless they are last, an agreed exception, or strictly best. */
@@ -452,7 +532,17 @@ function applyTwoSignalRule(
       continue;
     }
     if (twoAllowedDespiteSignal(candidate.card, context, plan, leading)) {
-      kept.push(candidate);
+      kept.push(
+        isSafeVoidTwoSignalCard(candidate.card, context)
+          ? {
+              ...candidate,
+              reasons: [
+                ...candidate.reasons,
+                '2字约定战术例外：缺门垫牌安全信号',
+              ],
+            }
+          : candidate,
+      );
       continue;
     }
     const sameSuitAlternatives = candidates.filter(
@@ -465,9 +555,9 @@ function applyTwoSignalRule(
       continue;
     }
     const bestAlternative = Math.max(
-      ...sameSuitAlternatives.map((other) => other.score),
+      ...sameSuitAlternatives.map((other) => other.staticScore ?? other.score),
     );
-    if (candidate.score > bestAlternative) {
+    if ((candidate.staticScore ?? candidate.score) > bestAlternative) {
       kept.push({
         ...candidate,
         reasons: [...candidate.reasons, '2字约定战术例外：本门唯一更优解'],
@@ -488,6 +578,7 @@ function scoreLead(
   knownPlayed: ReadonlySet<CardCode>,
   preserveBigForSlam: boolean,
   firstOwnLead: boolean,
+  taskPlan: ReturnType<typeof buildTaskPlan>,
   reasons: string[],
 ): number {
   const { hand, litCards, trickNumber } = context;
@@ -618,8 +709,12 @@ function scoreLead(
     }
   }
 
+  const lateNegativeShed = isLateNegativeShedCard(card, context, taskPlan);
   if (!isScoringCard(card)) {
-    if (isMiddle(rank)) {
+    if (lateNegativeShed) {
+      score += PLAY_SCORE.LATE_NEGATIVE_SHED + (rank - 2) * PLAY_SCORE.LATE_NEGATIVE_SHED_STEP;
+      reasons.push('P-51 后半副余牌多为负分：脱手张优先扔大牌，不机械留中间张');
+    } else if (isMiddle(rank) || (rank === 11 && isRelativeMiddleCard(card, hand))) {
       score += PLAY_SCORE.MIDDLE_RANK + (rank - 6) * PLAY_SCORE.MIDDLE_RANK_HIGH_STEP;
       reasons.push('P-16 常规中间张：优先6–10，先大后小保留小牌脱手');
     } else if (rank === 11 || rank === 12) {
@@ -636,6 +731,21 @@ function scoreLead(
       score += PLAY_SCORE.LONG_SUIT_ENTRY;
       reasons.push(`P-03 长套建立：${suit}${suitLength(hand, suit)}张且有上手张`);
     }
+  }
+
+  if (
+    !lateNegativeShed &&
+    hasLowerConnectedCard(card, hand) &&
+    rank >= 4 &&
+    rank <= 6 &&
+    !(
+      isEndgame(context) &&
+      !isScoringCard(card) &&
+      positiveEndgamePoolValue(context, knownPlayed) !== null
+    )
+  ) {
+    score += PLAY_SCORE.LOW_EXIT_HIGH_STEP;
+    reasons.push('P-51 连张先出较大一张');
   }
 
   if (lit.has(card)) {
@@ -1078,11 +1188,33 @@ function scoreFollow(
 
   // Holding the sheep and letting an opponent win a safe trick is how the
   // sheep gets captured later. Win the trick back with a non-sheep card when
-  // it costs no negative points (P-36/P-55).
+  // it costs no negative points (P-36/P-55). Judge "wins" against the current
+  // trick, not the uncertain projection, and do not spend a boss K/A when a
+  // lower same-suit card already beats the current winner.
+  const highestTrickLeadRank = Math.max(
+    ...currentTrick
+      .filter((play) => cardSuit(play.card) === leadSuit)
+      .map((play) => cardRank(play.card)),
+  );
+  const p55WinsNow =
+    opponentWinning &&
+    followingSuit &&
+    rank > highestTrickLeadRank;
+  const p55HasLowerWinner =
+    p55WinsNow &&
+    hand.some(
+      (held) =>
+        held !== card &&
+        held !== SHEEP &&
+        !isScoringCard(held) &&
+        cardSuit(held) === leadSuit &&
+        cardRank(held) > highestTrickLeadRank &&
+        cardRank(held) < rank,
+    );
   if (
     holdsSheep &&
-    opponentWinning &&
-    candidateWins &&
+    p55WinsNow &&
+    !(rank >= 13 && p55HasLowerWinner) &&
     card !== SHEEP &&
     !isScoringCard(card) &&
     immediate >= 0
@@ -1125,8 +1257,19 @@ function scoreFollow(
     }
   }
 
-  if (raw === 0 && followingSuit && suitLength(hand, leadSuit) >= 3 && !isScoringCard(card)) {
-    if (isMiddle(rank)) {
+  const lateNegativeShed =
+    isLateNegativeShedCard(card, context, taskPlan) &&
+    (!followingSuit || raw === 0);
+  if (lateNegativeShed) {
+    score += PLAY_SCORE.LATE_NEGATIVE_SHED + (rank - 2) * PLAY_SCORE.LATE_NEGATIVE_SHED_STEP;
+    reasons.push('P-51 后半副余牌多为负分：脱手张优先扔大牌，不机械留中间张');
+  } else if (
+    raw === 0 &&
+    followingSuit &&
+    suitLength(hand, leadSuit) >= 3 &&
+    !isScoringCard(card)
+  ) {
+    if (isMiddle(rank) || (rank === 11 && isRelativeMiddleCard(card, hand))) {
       score += PLAY_SCORE.MIDDLE_RANK + (rank - 6) * PLAY_SCORE.MIDDLE_RANK_HIGH_STEP;
       reasons.push('P-28/P-51 跟牌中间张：先大后小，保留小牌安全垫');
     } else if (rank === 2 || rank === 3) {
@@ -1137,6 +1280,26 @@ function scoreFollow(
       score += PLAY_SCORE.JACK_QUEEN + (rank - 11) * PLAY_SCORE.JACK_QUEEN_HIGH_STEP;
       reasons.push('P-28/S-10 跟牌J/Q次选，连张先大');
     }
+  }
+
+  /*
+   * Connected low cards: lead/follow the larger one first (P-51 连张先大) so
+   * the smaller sibling stays as a safe exit. Keep the bonus strictly a
+   * tie-breaker so real tactical signals still dominate.
+   */
+  if (
+    !lateNegativeShed &&
+    hasLowerConnectedCard(card, hand) &&
+    rank >= 4 &&
+    rank <= 6 &&
+    !(
+      isEndgame(context) &&
+      !isScoringCard(card) &&
+      positiveEndgamePoolValue(context, knownPlayed) !== null
+    )
+  ) {
+    score += PLAY_SCORE.LOW_EXIT_HIGH_STEP;
+    reasons.push('P-51 连张先出较大一张');
   }
 
   if (firstHeartCover) {
@@ -1355,7 +1518,7 @@ function applyDynamicBias(
     if (feature === undefined) return candidate;
     const bias = dynamicBiasForCandidate(feature, analysis.features);
     return {
-      card: candidate.card,
+      ...candidate,
       score: candidate.score + bias.score * DYNAMIC_SCORE.TIE_BREAK_SCALE,
       reasons: [...candidate.reasons, ...bias.reasons],
       taskReasonCount: 0,
@@ -1427,6 +1590,82 @@ function buildCandidates(
     }];
   }
   /*
+   * 通用硬规则（仅用自己手牌与公开信息）：
+   * - 同伴亮羊首张方片为♦A：自己持♦KQx 时跟♦K（非满贯/全红路线）；
+   * - 同伴示♦A 后自己领出亮羊；
+   * - 自己亮猪短方片首引卖猪；
+   * - 敌方亮羊未落时保留♦A；
+   * - 同伴收红路线中先卸♣A 避开变压器负分翻倍；
+   * - 破敌方全红时领出/缺门垫最大红桃；
+   * - 跟红桃不无谓盖过同伴、不无谓用高红反超对手。
+   */
+  const forcedOwnSheepLead = forcedOwnLitSheepLeadCard(context, taskPlan);
+  if (forcedOwnSheepLead !== null) {
+    return [{
+      card: forcedOwnSheepLead,
+      score: Number.MAX_SAFE_INTEGER,
+      reasons: [
+        '任务：卖出高羊：♦J，同伴首圈小方片示♦A，领♦J让同伴♦A收羊（呆傻牵羊）',
+      ],
+    }];
+  }
+  const forcedPigShortDiamond = forcedOpeningPigShortDiamondLeadCard(context, taskPlan);
+  if (forcedPigShortDiamond !== null) {
+    return [{
+      card: forcedPigShortDiamond,
+      score: Number.MAX_SAFE_INTEGER,
+      reasons: [
+        '开局：自己亮猪且方片短门，领短方片表示从羊门卖猪',
+      ],
+    }];
+  }
+  const forcedKeepDiamondAce = forcedKeepDiamondAceForEnemyLitSheepCard(context, taskPlan);
+  if (forcedKeepDiamondAce !== null) {
+    return [{
+      card: forcedKeepDiamondAce,
+      score: Number.MAX_SAFE_INTEGER,
+      reasons: [
+        `P-36 敌方亮羊未落：保留♦A守羊，先跟${cardLabel(forcedKeepDiamondAce)}`,
+      ],
+    }];
+  }
+  const forcedDiamondK = forcedDiamondKFollowConventionCard(context, taskPlan);
+  if (forcedDiamondK !== null) {
+    return [{
+      card: forcedDiamondK.card,
+      score: Number.MAX_SAFE_INTEGER,
+      reasons: [forcedDiamondK.reason],
+    }];
+  }
+  const forcedClubAce = forcedPartnerFullRedClubAceCard(context, taskPlan);
+  if (forcedClubAce !== null) {
+    return [{
+      card: forcedClubAce,
+      score: Number.MAX_SAFE_INTEGER,
+      reasons: [
+        '任务：配合同伴收红，先卸♣A，避免后续被迫吃进♣10变压器负分翻倍',
+      ],
+    }];
+  }
+  const forcedBreakHeart = forcedBreakFullRedHeartCard(context, taskPlan);
+  if (forcedBreakHeart !== null) {
+    return [{
+      card: forcedBreakHeart,
+      score: Number.MAX_SAFE_INTEGER,
+      reasons: [
+        `任务：破坏敌方全红，${leading ? '领出' : '缺门垫'}最大红桃${cardLabel(forcedBreakHeart)}，逼出/破坏敌方全红控制张`,
+      ],
+    }];
+  }
+  const forcedHeartFollow = forcedHeartFollowDisciplineCard(context, taskPlan);
+  if (forcedHeartFollow !== null) {
+    return [{
+      card: forcedHeartFollow.card,
+      score: Number.MAX_SAFE_INTEGER,
+      reasons: [forcedHeartFollow.reason],
+    }];
+  }
+  /*
    * P-30 hard guard: an opponent who lit hearts and is probing with ♥10/J/Q
    * must be covered. Letting it through cashes ♥A/♥K for the all-red (and
    * possibly a slam); paying one doubled heart trick is far cheaper. The
@@ -1482,7 +1721,7 @@ function buildCandidates(
   const evaluated = context.legalCards.map((card): Candidate => {
     const reasons: string[] = [];
     const baseScore = leading
-      ? scoreLead(card, context, posture, knownPlayed, preserveBigForSlam, taskPlan.firstLead, reasons)
+      ? scoreLead(card, context, posture, knownPlayed, preserveBigForSlam, taskPlan.firstLead, taskPlan, reasons)
       : scoreFollow(card, context, posture, knownPlayed, preserveBigForSlam, taskPlan, reasons);
     const taskEvaluation = evaluateCardWithTaskPlan(context, card, taskPlan, leading);
     return {
@@ -1491,6 +1730,7 @@ function buildCandidates(
       reasons: [...reasons, ...taskEvaluation.reasons],
       taskReasonCount:
         taskEvaluation.score > 0 ? taskEvaluation.reasons.length : 0,
+      staticScore: baseScore + taskEvaluation.score,
     };
   });
 
@@ -1550,7 +1790,7 @@ function partnerHasLitTransformer(context: PlayDecisionContext): boolean {
  * 小♠就只能用♠Q 赢墩，触发窝猪 −400。
  *
  * 赢下本墩的可以是同伴（同伴♠A），也可以是敌方（敌方♠A）：只要当前赢牌高于
- * 我方猪圈，卸掉猪圈就是安全的。限制条件沿用 1_2_5 的口径：亮猪者是敌方、
+ * 我方猪圈，卸掉猪圈就是安全的。限制条件沿用既有猪圈卸张口径：亮猪者是敌方、
  * 同伴没有亮变×4风险、我们没有全红/满贯任务；否则大牌仍有别的用途，不能为了
  * 卸猪圈牺牲完整路线。
  */
@@ -1673,6 +1913,297 @@ function pigSpadeThrowInClearCard(
   /* Only the true last-spade throw-in, not an early ♠2 with many spades out. */
   if (cardRank(unseenSpades[0]) !== 2) return null;
   return ownSpades.find((card) => isPubliclyHighestRemaining(card, knownPlayed)) ?? null;
+}
+
+function hasUnresolvedSheep(
+  context: PlayDecisionContext,
+  knownPlayed: ReadonlySet<CardCode>,
+): boolean {
+  return !knownPlayed.has(SHEEP) &&
+    !context.currentTrick.some((play) => play.card === SHEEP) &&
+    !Object.values(context.capturedCards).some((cards) => cards.includes(SHEEP));
+}
+
+function firstDiamondPlayedBySeat(
+  context: PlayDecisionContext,
+  seat: Seat,
+): CardCode | null {
+  const plays = [...(context.playedCards ?? []), ...context.currentTrick];
+  const seen = new Set<CardCode>();
+  for (const play of plays) {
+    if (play.seat !== seat || seen.has(play.card)) continue;
+    seen.add(play.card);
+    if (cardSuit(play.card) === '♦') return play.card;
+  }
+  return null;
+}
+
+/**
+ * 同伴亮羊且首张方片为♦A：自己持♦KQ+小方片时跟♦K。跟K是否认♦A、保留♦Q，
+ * 并不否认Q（也可能是单张K）。自己走满贯/收满贯或全红路线时改垫小方片，
+ * 保留♦KQ 控盘。
+ */
+function forcedDiamondKFollowConventionCard(
+  context: PlayDecisionContext,
+  taskPlan: ReturnType<typeof buildTaskPlan>,
+): { readonly card: CardCode; readonly reason: string } | null {
+  if (context.currentTrick.length === 0) return null;
+  if (cardSuit(context.currentTrick[0].card) !== '♦') return null;
+  if (!taskPlan.lightsBySeat[taskPlan.partner].includes(SHEEP)) return null;
+  const knownPlayed = knownPlayedSet(context.playedCards ?? [], context.capturedCards);
+  if (!hasUnresolvedSheep(context, knownPlayed)) return null;
+  if (firstDiamondPlayedBySeat(context, taskPlan.partner) !== DIAMOND_A) return null;
+  const ownDiamonds = context.hand.filter((card) => cardSuit(card) === '♦');
+  const smallDiamonds = ownDiamonds
+    .filter((card) => cardRank(card) <= 10)
+    .sort((left, right) => cardRank(left) - cardRank(right));
+  if (!ownDiamonds.includes(DIAMOND_K) || !ownDiamonds.includes(DIAMOND_Q) || smallDiamonds.length === 0) {
+    return null;
+  }
+  const positiveRoute = taskPlan.tasks.some((task) =>
+    task.kind === 'OWN_FULL_RED' ||
+    task.kind === 'HELP_PARTNER_FULL_RED' ||
+    task.kind === 'OWN_SLAM' ||
+    task.kind === 'HELP_PARTNER_SLAM',
+  );
+  if (positiveRoute) {
+    const small = smallDiamonds.find((card) => context.legalCards.includes(card));
+    if (small === undefined) return null;
+    return {
+      card: small,
+      reason: `同伴亮羊且首张方片为♦A：自己走满贯/收全红路线，垫小方片${cardLabel(small)}并保留♦KQ控盘`,
+    };
+  }
+  if (!context.legalCards.includes(DIAMOND_K)) return null;
+  return {
+    card: DIAMOND_K,
+    reason: '同伴亮羊且首张方片为♦A：跟♦K否认♦A、保留♦Q（不否认Q，K也可能是单张）',
+  };
+}
+
+/**
+ * 同伴亮羊且首张方片小牌示♦A（呆傻牵羊）后，自己上手领出亮羊♦J，让同伴用
+ * ♦A 收羊。旧评分已给该路线加分，但两墩推演会把“立即送羊”看成送分而改领
+ * 旁门；这里直接锁住领羊。
+ */
+function forcedOwnLitSheepLeadCard(
+  context: PlayDecisionContext,
+  taskPlan: ReturnType<typeof buildTaskPlan>,
+): CardCode | null {
+  if (context.currentTrick.length > 0) return null;
+  if (!taskPlan.lightsBySeat[context.seat].includes(SHEEP)) return null;
+  if (!context.hand.includes(SHEEP)) return null;
+  const knownPlayed = knownPlayedSet(context.playedCards ?? [], context.capturedCards);
+  if (!hasUnresolvedSheep(context, knownPlayed)) return null;
+  if (!partnerShowedDiamondAce(context, taskPlan)) return null;
+  if (!context.legalCards.includes(SHEEP)) return null;
+  return SHEEP;
+}
+
+/**
+ * 自己亮猪且方片短门（1–2 张）：首次主动领出短方片，制造缺门伺机从羊门卖猪。
+ * 无论羊是否已亮，这手首引都优先于其他旁门/脱手评分。
+ */
+function forcedOpeningPigShortDiamondLeadCard(
+  context: PlayDecisionContext,
+  taskPlan: ReturnType<typeof buildTaskPlan>,
+): CardCode | null {
+  if (context.currentTrick.length > 0 || !taskPlan.firstLead) return null;
+  /* 仅开局早段的短方片卖猪；残局保留既有的清张/舍羊硬规则。 */
+  if (context.hand.length < 9 || (context.trickNumber ?? 1) > 2) return null;
+  if (!taskPlan.lightsBySeat[context.seat].includes(PIG)) return null;
+  if (!context.hand.includes(PIG)) return null;
+  const diamondCount = suitLength(context.hand, '♦');
+  if (diamondCount < 1 || diamondCount > 2) return null;
+  const legalDiamonds = context.legalCards
+    .filter((card) => cardSuit(card) === '♦')
+    .sort((left, right) => cardRank(right) - cardRank(left));
+  return legalDiamonds[0] ?? null;
+}
+
+/**
+ * 敌方亮羊未落、自己持♦A 跟方片：不要用♦A 盖掉当前墩去消耗唯一的守羊/
+ * 擒羊控制张；优先跟非 A 的合法方片，保留 A 等羊落或同伴送羊。
+ */
+function forcedKeepDiamondAceForEnemyLitSheepCard(
+  context: PlayDecisionContext,
+  taskPlan: ReturnType<typeof buildTaskPlan>,
+): CardCode | null {
+  if (context.currentTrick.length === 0) return null;
+  if (cardSuit(context.currentTrick[0].card) !== '♦') return null;
+  if (!context.hand.includes(DIAMOND_A)) return null;
+  const sheepLighter =
+    context.revealedLights?.find((light) => light.card === SHEEP)?.seat ?? null;
+  if (sheepLighter === null || isTeammate(context.seat, sheepLighter)) return null;
+  if (!context.litCards.includes(SHEEP)) return null;
+  const knownPlayed = knownPlayedSet(context.playedCards ?? [], context.capturedCards);
+  if (!hasUnresolvedSheep(context, knownPlayed)) return null;
+  if (!context.legalCards.includes(DIAMOND_A)) return null;
+  const alternatives = context.legalCards
+    .filter((card) => cardSuit(card) === '♦' && card !== DIAMOND_A)
+    .sort((left, right) => cardRank(right) - cardRank(left));
+  return alternatives[0] ?? null;
+}
+
+/**
+ * 同伴已收多张红桃并在收红路线中：自己跟敌方赢着的梅花墩且同时持♣A/小梅花
+ * 时，先把♣A 卸掉，别把 A 留到后面被迫吃进♣10 变压器负分翻倍。
+ */
+function forcedPartnerFullRedClubAceCard(
+  context: PlayDecisionContext,
+  taskPlan: ReturnType<typeof buildTaskPlan>,
+): CardCode | null {
+  if (context.currentTrick.length === 0) return null;
+  if (cardSuit(context.currentTrick[0].card) !== '♣') return null;
+  const partnerCollecting = taskPlan.tasks.some(
+    (task) => task.kind === 'HELP_PARTNER_FULL_RED' || task.kind === 'HELP_PARTNER_SLAM',
+  );
+  if (!partnerCollecting) return null;
+  if (!context.hand.includes(CLUB_A) || !context.legalCards.includes(CLUB_A)) return null;
+  const hasOtherClub = context.legalCards.some(
+    (card) => cardSuit(card) === '♣' && card !== CLUB_A,
+  );
+  if (!hasOtherClub) return null;
+  const winner = knownTrickWinner(context.currentTrick);
+  if (winner === context.seat || isTeammate(context.seat, winner)) return null;
+  return CLUB_A;
+}
+
+/**
+ * 破坏敌方全红：当"避免敌方收全红"是活跃任务且我方没有自己的全红/满贯
+ * 路线时，领出红桃或缺门垫红桃应直接打手上最大的红桃，逼出/破坏敌方的
+ * 全红控制张（也避免用小红桃示意还有更大牌）。
+ */
+function forcedBreakFullRedHeartCard(
+  context: PlayDecisionContext,
+  taskPlan: ReturnType<typeof buildTaskPlan>,
+): CardCode | null {
+  const breaking = taskPlan.tasks.some(
+    (task) => task.kind === 'BREAK_OPP_FULL_RED' && task.status === 'ACTIVE',
+  );
+  if (!breaking) return null;
+  if (
+    taskPlan.tasks.some((task) =>
+      task.kind === 'OWN_FULL_RED' ||
+      task.kind === 'HELP_PARTNER_FULL_RED' ||
+      task.kind === 'OWN_SLAM' ||
+      task.kind === 'HELP_PARTNER_SLAM'
+    )
+  ) {
+    return null;
+  }
+  const leading = context.currentTrick.length === 0;
+  if (leading) {
+    if (taskPlan.firstLead) return null;
+    /*
+     * 主动领红破全红只在敌方已亮红桃控制张时硬锁，避免把普通弱手
+     * 首引也一律改成领红桃。
+     */
+    const enemyLitHeart = context.revealedLights?.some(
+      (light) =>
+        cardSuit(light.card) === '♥' &&
+        !isTeammate(context.seat, light.seat),
+    ) ?? false;
+    if (!enemyLitHeart) return null;
+  } else {
+    const leadSuit = cardSuit(context.currentTrick[0].card);
+    const stillHasLeadSuit = context.legalCards.some(
+      (card) => cardSuit(card) === leadSuit,
+    );
+    if (stillHasLeadSuit) return null;
+    /*
+     * 缺门垫红破全红要等本墩归属确定后再做；否则后手敌方仍可能压过
+     * 当前赢牌，提前送红既暴露牌型又可能把红桃送给敌方全红路线。
+     */
+    const pending = pendingSeatsAfterActingSeat(context);
+    const winnerCard = context.currentTrick.find(
+      (play) => play.seat === knownTrickWinner(context.currentTrick),
+    )?.card;
+    const decided =
+      pending.length === 0 ||
+      (winnerCard !== undefined &&
+        isHighestRemaining(
+          winnerCard,
+          context.hand,
+          knownPlayedSet(context.playedCards ?? [], context.capturedCards),
+        ));
+    if (!decided) return null;
+  }
+  const hearts = context.legalCards
+    .filter((card) => cardSuit(card) === '♥')
+    .sort((left, right) => cardRank(right) - cardRank(left));
+  return hearts[0] ?? null;
+}
+
+/**
+ * 跟红桃纪律：
+ * - 同伴已用大牌赢着红桃且我方没有自己的全红/满贯时，跟能跟的最大牌但不盖
+ *   同伴（把红桃喂给同伴，不破坏其收红/收全红）；
+ * - 非首次红桃墩里对手已赢着红桃时，不为了逞能把大红桃盖上去，跟不超过
+ *   当前赢牌的最大红桃（避免不必要高红把负分抢回自家）。
+ */
+function forcedHeartFollowDisciplineCard(
+  context: PlayDecisionContext,
+  taskPlan: ReturnType<typeof buildTaskPlan>,
+): { readonly card: CardCode; readonly reason: string } | null {
+  if (context.currentTrick.length === 0) return null;
+  if (cardSuit(context.currentTrick[0].card) !== '♥') return null;
+  if (
+    taskPlan.tasks.some((task) =>
+      task.kind === 'OWN_FULL_RED' || task.kind === 'OWN_SLAM',
+    )
+  ) {
+    return null;
+  }
+  const legalHearts = context.legalCards
+    .filter((card) => cardSuit(card) === '♥')
+    .sort((left, right) => cardRank(right) - cardRank(left));
+  if (legalHearts.length === 0) return null;
+  const winner = knownTrickWinner(context.currentTrick);
+  const bestHeartRank = Math.max(
+    ...context.currentTrick
+      .filter((play) => cardSuit(play.card) === '♥')
+      .map((play) => cardRank(play.card)),
+  );
+  const partnerCollecting = taskPlan.tasks.some(
+    (task) => task.kind === 'HELP_PARTNER_FULL_RED' || task.kind === 'HELP_PARTNER_SLAM',
+  );
+  if (isTeammate(context.seat, winner)) {
+    /*
+     * Endplay exception: partner lit the pig and we are last on a heart trick
+     * holding a top heart (♥K/♥A). Cash the top heart now; keeping it lets a
+     * later trick force it to win exactly when partner sheds the lit pig.
+     */
+    if (
+      taskPlan.lightsBySeat[taskPlan.partner].includes(PIG) &&
+      !context.hand.includes(PIG) &&
+      pendingSeatsAfterActingSeat(context).length === 0 &&
+      legalHearts.some((card) => cardRank(card) >= 13)
+    ) {
+      return null;
+    }
+    if (bestHeartRank < 10 && !partnerCollecting) return null;
+    const under = legalHearts.find((card) => cardRank(card) <= bestHeartRank);
+    if (under === undefined) return null;
+    return {
+      card: under,
+      reason: `P-20 同伴已用${cardLabel(context.currentTrick.find((play) => cardSuit(play.card) === '♥' && cardRank(play.card) === bestHeartRank)?.card ?? legalHearts[0])}赢红桃：跟能跟的最大牌/最高红桃${cardLabel(under)}但不盖同伴`,
+    };
+  }
+  if (context.firstLedSuitStatus?.['♥'] === 'NOT_LED') return null;
+  if (
+    taskPlan.tasks.some((task) =>
+      task.kind === 'BREAK_OPP_FULL_RED' && task.status === 'ACTIVE',
+    )
+  ) {
+    return null;
+  }
+  const under = legalHearts.find((card) => cardRank(card) <= bestHeartRank);
+  if (under === undefined) return null;
+  return {
+    card: under,
+    reason: `任务：避免收红心负分，敌方无全红可能且已赢红桃：跟能跟的最大牌/最高红桃${cardLabel(under)}，不盖对手，避免不必要高红`,
+  };
 }
 
 /**
@@ -1943,6 +2474,38 @@ function applyLookahead(
   if (pigSpadeThrowInClearCard(context, taskPlan) !== null) {
     return [...candidates];
   }
+  if (
+    forcedOwnLitSheepLeadCard(context, taskPlan) !== null ||
+    forcedOpeningPigShortDiamondLeadCard(context, taskPlan) !== null ||
+    forcedKeepDiamondAceForEnemyLitSheepCard(context, taskPlan) !== null ||
+    forcedDiamondKFollowConventionCard(context, taskPlan) !== null ||
+    forcedPartnerFullRedClubAceCard(context, taskPlan) !== null ||
+    forcedBreakFullRedHeartCard(context, taskPlan) !== null ||
+    forcedHeartFollowDisciplineCard(context, taskPlan) !== null
+  ) {
+    return [...candidates];
+  }
+  /*
+   * 缺门垫牌时，若手上全是非计分牌且静态最优已是安全的 2 信号，尊重
+   * 该信号约定，不用低样本残局推演把它改成浪费大牌。
+   */
+  const staticTop = [...candidates].sort(
+    (left, right) =>
+      (right.staticScore ?? right.score) - (left.staticScore ?? left.score) ||
+      left.card - right.card,
+  )[0];
+  if (
+    staticTop !== undefined &&
+    isSafeVoidTwoSignalCard(staticTop.card, context) &&
+    context.legalCards.every((card) => !isScoringCard(card))
+  ) {
+    const maxCandidateScore = Math.max(...candidates.map((c) => c.score));
+    return candidates.map((candidate) =>
+      candidate.card === staticTop.card
+        ? { ...candidate, score: maxCandidateScore + 0.001 }
+        : candidate,
+    );
+  }
 
   /*
    * Short tactical positions use bounded public-world rollouts. Endgames
@@ -2065,7 +2628,7 @@ function applyLookahead(
       );
     }
     return {
-      card: candidate.card,
+      ...candidate,
       score: candidate.score + bonus,
       reasons,
     };

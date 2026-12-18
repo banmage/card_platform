@@ -151,6 +151,12 @@ export const PLAY_SCORE = {
   DISCARD_HEART_A_PROTECT: -30,
   /** Holding the sheep: win a non-negative trick back with a non-sheep card. */
   PROTECT_SHEEP_WIN: 50,
+  /**
+   * 后半副余牌若以红桃/猪等负分牌为主，非计分脱手张应优先扔大牌，不再
+   * 机械保留中间张而把顶张拖到后面被迫收墩。
+   */
+  LATE_NEGATIVE_SHED: 10,
+  LATE_NEGATIVE_SHED_STEP: 2,
   FIRST_HEART_COVER: 120,
   ENDGAME_SHED: 10,
   /**

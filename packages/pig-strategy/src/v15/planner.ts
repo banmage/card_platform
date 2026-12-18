@@ -2647,9 +2647,9 @@ function openingBias(
   const hasDiamondA = context.hand.includes(diamondA);
   const hasDiamondK = context.hand.includes(encodeCard('♦', 13));
 
-  if (sheepUnlit && ownLitPig && diamondCount <= 2 && suit === '♦') {
+  if (ownLitPig && diamondCount >= 1 && diamondCount <= 2 && suit === '♦') {
     score += TASK_SCORE.OPENING_PIG_SHORT_DIAMOND;
-    reasons.push('开局：自己亮猪且羊未亮，领短方片表示从羊门卖猪');
+    reasons.push('开局：自己亮猪且方片短门，领短方片表示从羊门卖猪');
   }
   if (sheepUnlit && hasDiamondA && hasDiamondK && diamondCount >= 3) {
     if (card === diamondA) {

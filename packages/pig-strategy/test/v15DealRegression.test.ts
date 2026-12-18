@@ -808,3 +808,380 @@ describe('reviewed deal regressions', () => {
     expect(decision.reason).not.toContain('让负分敌方收下变压器被放大');
   });
 });
+
+describe('V1.5.2 convention and discipline regressions', () => {
+  it('leads the lit sheep to partner after partner’s small-diamond ♦A signal', () => {
+    const hand = [
+      SHEEP, C('♠', 14), C('♠', 6), C('♥', 4), C('♣', 5), C('♣', 9), C('♥', 11),
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'S',
+      hand,
+      legalCards: hand,
+      litCards: [SHEEP],
+      revealedLights: [{ card: SHEEP, seat: 'S', isAuto: false }],
+      playedCards: plays([
+        ['N', C('♦', 5)], ['E', C('♦', 6)],
+        ['S', C('♦', 7)], ['W', C('♦', 8)],
+      ]),
+      trickNumber: 2,
+      firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'NOT_LED', '♦': 'LED', '♣': 'NOT_LED' },
+      handCounts: { S: 7, E: 12, N: 12, W: 12 },
+      leaderSeat: 'S',
+    }));
+    expect(decision.card).toBe(SHEEP);
+    expect(decision.reason).toContain('呆傻牵羊');
+    expect(decision.reason).not.toContain('推演');
+  });
+
+  it('follows partner’s first ♦A with ♦K when partner lit the sheep and we hold ♦KQx', () => {
+    const hand = [
+      C('♠', 2), C('♥', 3), C('♦', 13), C('♦', 12),
+      C('♦', 5), C('♣', 2), C('♣', 3), C('♣', 4),
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'S',
+      hand,
+      legalCards: [C('♦', 13), C('♦', 12), C('♦', 5)],
+      currentTrick: [{ seat: 'N', card: C('♦', 14) }],
+      litCards: [SHEEP],
+      revealedLights: [{ card: SHEEP, seat: 'N', isAuto: false }],
+      trickNumber: 2,
+      firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'NOT_LED', '♦': 'LED', '♣': 'NOT_LED' },
+      handCounts: { S: 8, E: 8, N: 8, W: 8 },
+      leaderSeat: 'N',
+    }));
+    expect(decision.card).toBe(C('♦', 13));
+    expect(decision.card).not.toBe(C('♦', 12));
+    expect(decision.reason).toContain('跟♦K否认♦A');
+    expect(decision.reason).toContain('保留♦Q');
+  });
+
+  it('pads a small diamond and keeps ♦KQ control on our own positive route', () => {
+    const hand = [
+      C('♥', 14), C('♥', 13), C('♥', 12), C('♥', 11), C('♥', 10),
+      C('♦', 13), C('♦', 12), C('♦', 5),
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'S',
+      hand,
+      legalCards: [C('♦', 13), C('♦', 12), C('♦', 5)],
+      currentTrick: [{ seat: 'N', card: C('♦', 14) }],
+      capturedCards: { S: [C('♥', 8), C('♥', 9)], E: [], N: [], W: [] },
+      litCards: [SHEEP],
+      revealedLights: [{ card: SHEEP, seat: 'N', isAuto: false }],
+      trickNumber: 4,
+      firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'NOT_LED', '♦': 'LED', '♣': 'NOT_LED' },
+      handCounts: { S: 8, E: 8, N: 8, W: 8 },
+      leaderSeat: 'N',
+    }));
+    expect(decision.card).toBe(C('♦', 5));
+    expect(decision.reason).toContain('保留♦KQ控盘');
+  });
+
+  it('opens the short diamond with a self-lit pig even after the sheep is lit', () => {
+    const hand = [
+      PIG, C('♦', 5), C('♣', 12), C('♥', 6), C('♣', 5), C('♥', 8),
+      C('♠', 9), C('♠', 7), C('♠', 6), C('♥', 5), C('♥', 4), C('♠', 2),
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'S',
+      hand,
+      legalCards: hand,
+      litCards: [PIG, SHEEP],
+      revealedLights: [
+        { card: PIG, seat: 'S', isAuto: false },
+        { card: SHEEP, seat: 'E', isAuto: false },
+      ],
+      handCounts: { S: 12, E: 12, N: 12, W: 12 },
+      leaderSeat: 'S',
+    }));
+    expect(decision.card).toBe(C('♦', 5));
+    expect(decision.reason).toContain('方片短门');
+    expect(decision.reason).not.toContain('推演');
+  });
+
+  it('keeps ♦A while an opponent’s lit sheep is unresolved', () => {
+    const hand = [
+      C('♦', 14), C('♦', 8), C('♣', 2), C('♥', 3),
+      C('♠', 4), C('♣', 5), C('♥', 6),
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'E',
+      hand,
+      legalCards: [C('♦', 14), C('♦', 8)],
+      currentTrick: [{ seat: 'S', card: C('♦', 4) }],
+      litCards: [SHEEP],
+      revealedLights: [{ card: SHEEP, seat: 'N', isAuto: false }],
+      trickNumber: 3,
+      firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'NOT_LED', '♦': 'LED', '♣': 'NOT_LED' },
+      handCounts: { S: 7, E: 7, N: 7, W: 7 },
+      leaderSeat: 'S',
+    }));
+    expect(decision.card).toBe(C('♦', 8));
+    expect(decision.reason).toContain('保留♦A守羊');
+  });
+
+  it('sheds ♣A early while helping partner collect all red', () => {
+    const hand = [
+      C('♥', 2), C('♥', 3), C('♥', 4), C('♥', 5), C('♥', 6),
+      C('♣', 14), C('♣', 4),
+    ];
+    const partnerHearts = [
+      C('♥', 7), C('♥', 8), C('♥', 9), C('♥', 10),
+      C('♥', 11), C('♥', 12), C('♥', 13), C('♥', 14),
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'S',
+      hand,
+      legalCards: [C('♣', 14), C('♣', 4)],
+      currentTrick: [
+        { seat: 'E', card: C('♣', 8) },
+        { seat: 'N', card: C('♣', 7) },
+        { seat: 'W', card: C('♣', 5) },
+      ],
+      capturedCards: { S: [], E: [], N: partnerHearts, W: [] },
+      trickNumber: 5,
+      firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'LED' },
+      handCounts: { S: 7, E: 7, N: 7, W: 7 },
+      leaderSeat: 'E',
+    }));
+    expect(decision.card).toBe(C('♣', 14));
+    expect(decision.reason).toContain('先卸♣A');
+  });
+
+  it('leads the largest heart to break an opponent’s full red', () => {
+    const hand = [
+      C('♥', 9), C('♥', 6), C('♥', 4), C('♣', 2), C('♠', 3),
+    ];
+    const played = plays([
+      ['S', C('♣', 3)], ['E', C('♣', 7)],
+      ['N', C('♣', 8)], ['W', C('♣', 9)],
+    ]);
+    const decision = choosePlayV15(context({
+      seat: 'S',
+      hand,
+      legalCards: hand,
+      playedCards: played,
+      litCards: [HEART_A],
+      revealedLights: [{ card: HEART_A, seat: 'E', isAuto: false }],
+      trickNumber: 2,
+      firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'LED' },
+      handCounts: { S: 5, E: 4, N: 4, W: 4 },
+      leaderSeat: 'S',
+    }));
+    expect(decision.card).toBe(C('♥', 9));
+    expect(decision.reason).toContain('领出最大红桃♥9');
+  });
+
+  it('discards the largest heart void to break an opponent’s full red without lookahead override', () => {
+    const hand = [
+      C('♥', 9), C('♥', 6), C('♠', 14), C('♣', 2),
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'S',
+      hand,
+      legalCards: hand,
+      currentTrick: [
+        { seat: 'E', card: C('♦', 8) },
+        { seat: 'N', card: C('♦', 11) },
+        { seat: 'W', card: C('♦', 5) },
+      ],
+      trickNumber: 10,
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'LED', '♣': 'LED' },
+      handCounts: { S: 4, E: 4, N: 4, W: 4 },
+      leaderSeat: 'E',
+    }));
+    expect(decision.card).toBe(C('♥', 9));
+    expect(decision.reason).toContain('缺门垫最大红桃♥9');
+    expect(decision.reason).not.toContain('推演');
+    expect(decision.reason).not.toContain('残局MCTS');
+  });
+
+  it('discards the largest heart as an early void while an opponent is still collecting all red', () => {
+    const hand = [
+      C('♥', 6), C('♦', 2), C('♥', 8), C('♣', 3), C('♦', 13),
+      C('♣', 10), C('♣', 7), C('♣', 11), C('♦', 14), C('♣', 12),
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand,
+      legalCards: hand,
+      currentTrick: [
+        { seat: 'S', card: C('♠', 10) },
+        { seat: 'E', card: C('♠', 14) },
+      ],
+      trickNumber: 4,
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'LED' },
+      handCounts: { S: 10, E: 10, N: 10, W: 10 },
+      leaderSeat: 'S',
+    }));
+    expect(decision.card).toBe(C('♥', 8));
+    expect(decision.reason).toContain('缺门垫最大红桃♥8');
+  });
+
+  it('follows under partner’s winning heart instead of covering it', () => {
+    const hand = [
+      C('♥', 12), C('♥', 8), C('♥', 6), C('♥', 5),
+      C('♣', 2), C('♠', 3),
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand,
+      legalCards: [C('♥', 12), C('♥', 8), C('♥', 6), C('♥', 5)],
+      currentTrick: [
+        { seat: 'S', card: C('♥', 10) },
+        { seat: 'E', card: C('♥', 3) },
+      ],
+      trickNumber: 3,
+      firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'LED', '♦': 'NOT_LED', '♣': 'NOT_LED' },
+      handCounts: { S: 6, E: 6, N: 6, W: 6 },
+      leaderSeat: 'S',
+    }));
+    expect(decision.card).toBe(C('♥', 8));
+    expect(decision.reason).toContain('P-20');
+    expect(decision.reason).toContain('不盖同伴');
+  });
+
+  it('does not overtake an opponent’s heart when all-red is already broken', () => {
+    const hand = [
+      C('♥', 12), C('♥', 8), C('♥', 5), C('♣', 2), C('♠', 3),
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'S',
+      hand,
+      legalCards: [C('♥', 12), C('♥', 8), C('♥', 5)],
+      currentTrick: [
+        { seat: 'E', card: C('♥', 10) },
+        { seat: 'N', card: C('♥', 3) },
+        { seat: 'W', card: C('♥', 4) },
+      ],
+      capturedCards: { S: [C('♥', 2)], E: [], N: [], W: [] },
+      trickNumber: 3,
+      firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'LED', '♦': 'NOT_LED', '♣': 'NOT_LED' },
+      handCounts: { S: 5, E: 5, N: 5, W: 5 },
+      leaderSeat: 'E',
+    }));
+    expect(decision.card).toBe(C('♥', 8));
+    expect(decision.reason).toContain('不盖对手');
+  });
+
+  it('plays the relative middle spade to keep both ends', () => {
+    const hand = [
+      C('♠', 11), C('♦', 12), C('♠', 10), C('♠', 5), C('♠', 13),
+      C('♠', 4), C('♦', 11), C('♦', 5), C('♥', 14), C('♦', 10),
+      C('♦', 4), C('♦', 3),
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'S',
+      hand,
+      legalCards: [C('♠', 11), C('♠', 10), C('♠', 5), C('♠', 13), C('♠', 4)],
+      currentTrick: [{ seat: 'W', card: C('♠', 7) }],
+      capturedCards: {
+        S: [],
+        E: [],
+        N: [],
+        W: [C('♣', 8), C('♣', 6), C('♣', 9), C('♣', 13)],
+      },
+      litCards: [SHEEP],
+      revealedLights: [{ card: SHEEP, seat: 'S', isAuto: false }],
+      teamScores: { A: -20, B: -210 },
+      roundNumber: 1,
+      dealNumber: 4,
+      trickNumber: 2,
+      firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'LED' },
+      playedCards: plays([
+        ['S', C('♣', 7)], ['E', C('♣', 5)],
+        ['N', C('♣', 8)], ['W', C('♣', 12)],
+        ['W', C('♠', 7)],
+      ]),
+      handCounts: { S: 12, E: 12, N: 12, W: 11 },
+      leaderSeat: 'W',
+    }));
+    expect(decision.card).toBe(C('♠', 11));
+    expect(decision.reason).toContain('中间张');
+  });
+
+  it('plays ♣J instead of ♣2 when the final-player trick value favors the higher club', () => {
+    const hand = [
+      C('♣', 11), C('♥', 5), C('♣', 2), C('♥', 14), C('♥', 2),
+      C('♥', 12), C('♦', 6), C('♦', 4), C('♥', 8),
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'S',
+      hand,
+      legalCards: [C('♣', 11), C('♣', 2)],
+      currentTrick: [
+        { seat: 'E', card: C('♣', 6) },
+        { seat: 'N', card: C('♣', 4) },
+        { seat: 'W', card: C('♣', 3) },
+      ],
+      capturedCards: {
+        S: [C('♠', 9), C('♠', 10), C('♠', 7), C('♠', 8)],
+        E: [C('♦', 3), C('♦', 10), C('♦', 14), C('♦', 8)],
+        N: [],
+        W: [C('♣', 9), C('♣', 8), C('♣', 7), C('♣', 13),
+          C('♥', 10), C('♥', 9), C('♥', 3), C('♥', 6)],
+      },
+      litCards: [HEART_A],
+      revealedLights: [{ card: HEART_A, seat: 'S', isAuto: false }],
+      redDoubled: true,
+      teamScores: { A: 100, B: 200 },
+      roundNumber: 1,
+      dealNumber: 2,
+      trickNumber: 5,
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'LED', '♣': 'LED' },
+      handCounts: { S: 9, E: 8, N: 8, W: 8 },
+      leaderSeat: 'E',
+    }));
+    expect(decision.card).toBe(C('♣', 11));
+    expect(decision.reason).not.toContain('缺门垫牌安全信号');
+  });
+
+  it('prefers the largest exit card in the second half when the hand is mostly negative', () => {
+    const hand = [
+      C('♣', 14), C('♣', 13), C('♥', 3),
+      C('♥', 4), C('♥', 5), PIG,
+    ];
+    const played = plays([
+      ['E', C('♠', 2)], ['N', C('♠', 3)],
+      ['W', C('♠', 4)], ['S', C('♠', 5)],
+    ]);
+    const decision = choosePlayV15(context({
+      seat: 'S',
+      hand,
+      legalCards: hand,
+      playedCards: played,
+      trickNumber: 9,
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'LED', '♣': 'LED' },
+      handCounts: { S: 6, E: 6, N: 6, W: 6 },
+      leaderSeat: 'S',
+    }));
+    expect(decision.card).toBe(C('♣', 14));
+    expect(decision.reason).toContain('后半副余牌多为负分');
+  });
+
+  it('leads the larger of connected low hearts first', () => {
+    const hand = [
+      C('♥', 6), C('♥', 5), C('♦', 4), C('♦', 5), C('♦', 2),
+    ];
+    const played = plays([
+      ['E', C('♣', 2)], ['N', C('♣', 3)],
+      ['W', C('♣', 4)], ['S', C('♣', 5)],
+      ['W', C('♠', 3)], ['E', C('♠', 4)],
+      ['N', C('♠', 5)], ['S', C('♠', 6)],
+    ]);
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand,
+      legalCards: hand,
+      playedCards: played,
+      trickNumber: 9,
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'LED', '♣': 'LED' },
+      handCounts: { S: 5, E: 5, N: 5, W: 5 },
+      leaderSeat: 'N',
+    }));
+    expect(decision.card).toBe(C('♥', 6));
+    expect(decision.reason).toContain('连张先出较大一张');
+  });
+});
