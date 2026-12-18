@@ -341,8 +341,8 @@ describe('V1.5-lite lighting golden vectors', () => {
     const pigB = [
       PIG,
       C('♠', 14),
+      C('♠', 13),
       C('♠', 5),
-      C('♠', 4),
       ...cards([['♥', 2], ['♥', 3], ['♥', 4]]),
       ...cards([['♦', 14], ['♦', 2], ['♦', 3], ['♦', 4], ['♦', 5]]),
       C('♣', 2),
@@ -352,6 +352,47 @@ describe('V1.5-lite lighting golden vectors', () => {
     expect(chooseLightingV15(pigB, ctx()).cards).toEqual([]);
     expect(chooseLightingV15(heartB, ctx({ A: 900, B: 0 })).cards).toEqual([HEART_A]);
     expect(chooseLightingV15(pigB, ctx({ A: 900, B: 0 })).cards).toEqual([PIG]);
+  });
+
+  it('vetoes a balanced four-card pig even in a favourable window', () => {
+    /*
+     * Four-card pig hard structure: without a side singleton/void discard
+     * window and both ♠A and ♠K protecting the pig suit, a 4-3-3-3 average
+     * shape must be a V-route veto in every score window; it must never fall
+     * through to a speculative C window.
+     */
+    const balanced = cards([
+      ['♠', 12], ['♠', 9], ['♠', 13], ['♠', 4],
+      ['♥', 3], ['♥', 7], ['♥', 2],
+      ['♦', 4], ['♦', 3], ['♦', 11],
+      ['♣', 7], ['♣', 14], ['♣', 4],
+    ]);
+    for (const scores of [
+      { A: 0, B: 0 },
+      { A: 900, B: 0 },
+      { A: 0, B: -900 },
+    ]) {
+      const evaluation = evaluateLightingV15(balanced, ctx(scores));
+      const pig = evaluation.candidates.find(({ card }) => card === PIG);
+      expect(pig?.grade).toBe('V');
+      expect(pig?.policyVetoReasons).toContain('PIG_NO_EXIT_PATH');
+      expect(chooseLightingV15(balanced, ctx(scores)).cards).not.toContain(PIG);
+    }
+    const danger = evaluateLightingV15(balanced, ctx({ A: -800, B: 0 }));
+    expect(danger.candidates.find(({ card }) => card === PIG)?.grade).toBe('V');
+    expect(chooseLightingV15(balanced, ctx({ A: -800, B: 0 })).cards).not.toContain(PIG);
+
+    const oneProtector = cards([
+      ['♠', 12], ['♠', 14], ['♠', 5], ['♠', 4],
+      ['♥', 2], ['♥', 3], ['♥', 4],
+      ['♦', 14], ['♦', 2], ['♦', 3], ['♦', 4], ['♦', 5],
+      ['♣', 2],
+    ]);
+    const evaluation = evaluateLightingV15(oneProtector, ctx({ A: 900, B: 0 }));
+    const pig = evaluation.candidates.find(({ card }) => card === PIG);
+    expect(pig?.grade).toBe('V');
+    expect(pig?.policyVetoReasons).toContain('PIG_NO_EXIT_PATH');
+    expect(chooseLightingV15(oneProtector, ctx({ A: 900, B: 0 })).cards).not.toContain(PIG);
   });
 
   it('is deterministic for the same public input', () => {

@@ -6,6 +6,7 @@ import {
   TRANSFORMER,
   cardSuit,
   encodeCard,
+  resolveTrickWinner,
   type CardCode,
   type PlayDecisionContext,
   type Seat,
@@ -1159,6 +1160,118 @@ describe('V1.5.2 convention and discipline regressions', () => {
     }));
     expect(decision.card).toBe(C('♣', 14));
     expect(decision.reason).toContain('后半副余牌多为负分');
+  });
+
+  it('sheds a dead spade boss early when our side has no full-red or slam route', () => {
+    /*
+     * North has no active full-red/slam plan and holds ♠A plus ♠2. Partner
+     * already wins the clean spade trick with a lower card; keeping ♠A would
+     * leave it as North's only spade on the next spade round, forcing North to
+     * overtake and swallow an opponent's heart dump meant for partner. Shed the
+     * boss now while the trick carries no scoring card, even though it means
+     * overtaking partner this trick.
+     */
+    const playedBeforeTrick = plays([
+      ['W', C('♠', 9)], ['S', C('♠', 10)], ['E', C('♠', 3)], ['N', C('♠', 6)],
+      ['S', C('♦', 3)], ['E', C('♦', 6)], ['N', C('♦', 8)], ['W', C('♦', 7)],
+      ['N', C('♣', 9)], ['W', C('♣', 11)], ['S', C('♣', 10)], ['E', C('♣', 7)],
+    ]);
+    const currentTrick: TrickPlay[] = [
+      { seat: 'W', card: C('♠', 5) },
+      { seat: 'S', card: C('♠', 8) },
+      { seat: 'E', card: C('♠', 7) },
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand: [
+        C('♠', 2), C('♠', 14), C('♣', 4), C('♥', 8), C('♥', 9),
+        C('♦', 5), C('♥', 11), C('♦', 2), C('♦', 12), C('♦', 4),
+      ],
+      legalCards: [C('♠', 2), C('♠', 14)],
+      currentTrick,
+      capturedCards: {
+        S: [C('♠', 9), C('♠', 10), C('♠', 3), C('♠', 6)],
+        E: [],
+        N: [C('♦', 3), C('♦', 6), C('♦', 8), C('♦', 7)],
+        W: [C('♣', 9), C('♣', 11), C('♣', 10), C('♣', 7)],
+      },
+      litCards: [PIG, SHEEP],
+      revealedLights: [
+        { card: PIG, seat: 'S', isAuto: false },
+        { card: SHEEP, seat: 'E', isAuto: false },
+      ],
+      teamScores: { A: 110, B: -330 },
+      roundNumber: 2,
+      dealNumber: 5,
+      trickNumber: 4,
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'NOT_LED', '♦': 'LED', '♣': 'LED' },
+      playedCards: [...playedBeforeTrick, ...currentTrick],
+      handCounts: { S: 10, E: 10, N: 10, W: 10 },
+      leaderSeat: 'W',
+    }));
+    expect(decision.card).toBe(C('♠', 14));
+    expect(decision.reason).toContain('顶张早卸');
+    expect(decision.reason).not.toContain('2字约定战术例外');
+
+    /*
+     * After shedding ♠A, North keeps ♠2 as the only remaining small spade.
+     * On the later spade trick partner's ♠K wins and collects the opponent's
+     * dumped ♥Q; North cannot overtake and swallow it.
+     */
+    const laterHand = [
+      C('♠', 2), C('♣', 4), C('♥', 11), C('♦', 5),
+      C('♦', 2), C('♦', 12), C('♦', 4),
+    ];
+    const laterDecision = choosePlayV15(context({
+      seat: 'N',
+      hand: laterHand,
+      legalCards: [C('♠', 2)],
+      currentTrick: plays([
+        ['S', C('♠', 13)],
+        ['E', C('♥', 12)],
+      ]),
+      capturedCards: {
+        S: [
+          C('♠', 9), C('♠', 10), C('♠', 3), C('♠', 6),
+          C('♥', 9), C('♥', 4), C('♥', 10), C('♥', 3),
+        ],
+        N: [
+          C('♦', 3), C('♦', 6), C('♦', 8), C('♦', 7),
+          C('♠', 5), C('♠', 8), C('♠', 7), C('♠', 14),
+          C('♥', 8), C('♥', 6), C('♥', 7), C('♥', 5),
+        ],
+        E: [],
+        W: [C('♣', 9), C('♣', 11), C('♣', 10), C('♣', 7)],
+      },
+      litCards: [PIG, SHEEP],
+      revealedLights: [
+        { card: PIG, seat: 'S', isAuto: false },
+        { card: SHEEP, seat: 'E', isAuto: false },
+      ],
+      teamScores: { A: 110, B: -330 },
+      roundNumber: 2,
+      dealNumber: 5,
+      trickNumber: 7,
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'LED', '♣': 'LED' },
+      playedCards: [
+        ...playedBeforeTrick, ...currentTrick,
+        { seat: 'N', card: C('♠', 14) },
+        { seat: 'N', card: C('♥', 8) }, { seat: 'W', card: C('♥', 6) },
+        { seat: 'S', card: C('♥', 7) }, { seat: 'E', card: C('♥', 5) },
+        { seat: 'N', card: C('♥', 9) }, { seat: 'W', card: C('♥', 4) },
+        { seat: 'S', card: C('♥', 10) }, { seat: 'E', card: C('♥', 3) },
+        { seat: 'S', card: C('♠', 13) }, { seat: 'E', card: C('♥', 12) },
+      ],
+      handCounts: { S: 7, E: 7, N: 7, W: 7 },
+      leaderSeat: 'S',
+    }));
+    expect(laterDecision.card).toBe(C('♠', 2));
+    expect(resolveTrickWinner([
+      { seat: 'S', card: C('♠', 13) },
+      { seat: 'E', card: C('♥', 12) },
+      { seat: 'N', card: laterDecision.card },
+      { seat: 'W', card: C('♠', 4) },
+    ])).toBe('S');
   });
 
   it('leads the larger of connected low hearts first', () => {

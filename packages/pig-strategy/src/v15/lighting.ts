@@ -754,31 +754,36 @@ function gradePig(
     };
   }
 
-  if (
-    s.spades === 4 &&
-    hasSideSingletonOrVoid(s, '♠') &&
-    (s.hasSpadeA || s.hasSpadeK || sideControl)
-  ) {
+  /*
+   * Four-card pig hard structure: a four-spade hand only has a sell-pig route
+   * when it has both (1) a concrete side singleton/void discard window and
+   * (2) two spade protectors (♠A + ♠K). Without either, an average shape puts
+   * ♠Q right back into our own hand; never fall through to a speculative C
+   * window that lets a balanced four-card pig be lit.
+   */
+  if (s.spades === 4) {
+    const hasSideExit = hasSideSingletonOrVoid(s, '♠');
+    const hasTwoSpadeProtectors = s.hasSpadeA && s.hasSpadeK;
+    if (hasSideExit && hasTwoSpadeProtectors) {
+      return {
+        grade: 'B',
+        route: 'sellPig',
+        reasons: ['黑桃4张含♠Q且有旁门单缺卖猪窗口', '猪门有♠A与♠K两张保护张'],
+      };
+    }
     return {
-      grade: 'B',
-      route: 'sellPig',
-      reasons: ['黑桃4张含♠Q且有单缺门', '猪门有A/K级保护或别门强控'],
+      grade: 'V',
+      route: 'none',
+      reasons: [
+        hasSideExit
+          ? '四张猪牌仅有不足两张猪门大牌保护张（需♠A与♠K）'
+          : '四张猪牌无旁门缺门/单张卖猪窗口，平均牌型不宜亮猪',
+      ],
+      policyVetoReasons: ['PIG_NO_EXIT_PATH'],
     };
   }
   if (s.spades >= 5 && middle <= 5 && sideProtectedExits >= 4 && sideControl) {
     return { grade: 'B', route: 'sellPig', reasons: ['黑桃≥5但trap中等，提高评分不强制'] };
-  }
-  if (s.spades === 4 && !s.hasSpadeA && !s.hasSpadeK && !sideControl) {
-    return {
-      grade: 'V',
-      route: 'none',
-      reasons: ['无保护四张亮猪且无别门强控'],
-      policyVetoReasons: ['PIG_NO_EXIT_PATH'],
-    };
-  }
-
-  if (s.spades === 4) {
-    return { grade: 'C', route: 'sellPig', reasons: ['黑桃4张但保护不足、trap偏高'] };
   }
   return { grade: 'D', route: 'none', reasons: ['未命中亮猪有利结构'] };
 }

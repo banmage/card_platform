@@ -1589,6 +1589,14 @@ function buildCandidates(
       ],
     }];
   }
+  const forcedEarlyBoss = forcedEarlyShedSpadeBossCard(context, taskPlan, knownPlayed);
+  if (forcedEarlyBoss !== null) {
+    return [{
+      card: forcedEarlyBoss.card,
+      score: Number.MAX_SAFE_INTEGER,
+      reasons: [forcedEarlyBoss.reason],
+    }];
+  }
   /*
    * 通用硬规则（仅用自己手牌与公开信息）：
    * - 同伴亮羊首张方片为♦A：自己持♦KQx 时跟♦K（非满贯/全红路线）；
@@ -1877,6 +1885,73 @@ function forcedRedundantPigPenShedCard(
   if (winner === context.seat || isTeammate(context.seat, winner)) return null;
   const shed = pens.find((held) => context.legalCards.includes(held));
   return shed ?? null;
+}
+
+/**
+ * 顶张早卸（无收红/满贯希望时）：
+ * 己方没有活跃的收全红/满贯路线时，公开最大的黑桃顶张（♠A/♠K）已没有
+ * “控全红”或“保满贯”的价值。若自己手里还另有本门小牌，本墩又由同伴
+ * 以较低黑桃赢着且没有任何计分牌，末家跟小牌会把顶张留成之后唯一能跟的
+ * 黑桃，从而在后续被迫超车收进敌方垫给同伴的红桃/负分。此时趁本墩干净
+ * 直接卸掉顶张，保留小牌做安全跟牌垫。
+ *
+ * 只依赖手牌与公开信息；已有活跃收全红/满贯任务时保留顶张；敌方亮猪未落
+ * 时顶张还要用来决定谁接猪（P-04/P-57），不在此规则内提前卸掉。
+ */
+function forcedEarlyShedSpadeBossCard(
+  context: PlayDecisionContext,
+  taskPlan: ReturnType<typeof buildTaskPlan>,
+  knownPlayed: ReadonlySet<CardCode>,
+): { readonly card: CardCode; readonly reason: string } | null {
+  if (context.hand.includes(PIG)) return null;
+  if (context.currentTrick.length === 0) return null;
+  if (cardSuit(context.currentTrick[0].card) !== '♠') return null;
+  if (pendingSeatsAfterActingSeat(context).length > 0) return null;
+  if (
+    taskPlan.tasks.some(
+      (task) =>
+        task.status === 'ACTIVE' &&
+        (task.kind === 'OWN_FULL_RED' ||
+          task.kind === 'HELP_PARTNER_FULL_RED' ||
+          task.kind === 'OWN_SLAM' ||
+          task.kind === 'HELP_PARTNER_SLAM'),
+    )
+  ) {
+    return null;
+  }
+  const pigLighter =
+    context.revealedLights?.find((light) => light.card === PIG)?.seat ?? null;
+  const enemyLitPigLive =
+    context.litCards.includes(PIG) &&
+    !knownPlayed.has(PIG) &&
+    (pigLighter === null || !isTeammate(context.seat, pigLighter));
+  if (enemyLitPigLive) return null;
+  const winner = knownTrickWinner(context.currentTrick);
+  if (!isTeammate(context.seat, winner)) return null;
+  if (context.currentTrick.some((play) => isScoringCard(play.card))) return null;
+  const winningSpadeRank = Math.max(
+    ...context.currentTrick
+      .filter((play) => cardSuit(play.card) === '♠')
+      .map((play) => cardRank(play.card)),
+  );
+  const ownSpades = context.hand
+    .filter((held) => cardSuit(held) === '♠')
+    .sort((left, right) => cardRank(right) - cardRank(left));
+  if (ownSpades.length < 2) return null;
+  const boss = ownSpades.find(
+    (held) =>
+      cardRank(held) >= 13 &&
+      cardRank(held) > winningSpadeRank &&
+      context.legalCards.includes(held) &&
+      isPubliclyHighestRemaining(held, knownPlayed),
+  );
+  if (boss === undefined) return null;
+  return {
+    card: boss,
+    reason:
+      `P-70 顶张早卸：己方无收红/满贯希望，${cardLabel(boss)}是公开最大黑桃且本门另留小牌；本墩无计分牌，` +
+      `趁同伴已赢直接卸掉顶张，避免后续被迫用${cardLabel(boss)}超车收进负分`,
+  };
 }
 
 /**
@@ -2475,6 +2550,11 @@ function applyLookahead(
     return [...candidates];
   }
   if (
+    forcedEarlyShedSpadeBossCard(
+      context,
+      taskPlan,
+      knownPlayedSet(context.playedCards ?? [], context.capturedCards),
+    ) !== null ||
     forcedOwnLitSheepLeadCard(context, taskPlan) !== null ||
     forcedOpeningPigShortDiamondLeadCard(context, taskPlan) !== null ||
     forcedKeepDiamondAceForEnemyLitSheepCard(context, taskPlan) !== null ||
