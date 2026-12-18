@@ -48,6 +48,7 @@ import {
   type LightingDecision,
   type PlayDecision,
   type PlayDecisionContext,
+  type PlayDecisionWithTrace,
   type StrategySession,
 } from './strategy';
 
@@ -892,6 +893,20 @@ export class MatchController {
     return this.recommendCardDecision('S');
   }
 
+  /**
+   * Trace-capable human recommendation. Returns the decision plus the
+   * session's structured trace when the mounted strategy supports one. The
+   * exact same public context, legal set and legality assertion are shared
+   * with the plain recommendation path.
+   */
+  recommendHumanPlayWithTrace(): PlayDecisionWithTrace | null {
+    return this.recommendCardDecisionWithTrace('S');
+  }
+
+  recommendHumanPlayDecisionWithTrace(): PlayDecisionWithTrace | null {
+    return this.recommendHumanPlayWithTrace();
+  }
+
   recommendHumanCard(): CardCode | null {
     return this.recommendHumanPlayDecision()?.card ?? null;
   }
@@ -952,7 +967,7 @@ export class MatchController {
     };
   }
 
-  recommendCardDecision(seat: Seat): PlayDecision | null {
+  private recommendPlay(seat: Seat): PlayDecisionWithTrace | null {
     const state = this.currentState;
     if (
       state.phase !== 'PLAYING' ||
@@ -970,11 +985,30 @@ export class MatchController {
       state.firstLedSuitStatus,
     );
     if (legalCards.length === 0) return null;
-    const decision = this.strategies[seat].choosePlay(
-      this.buildPlayDecisionContext(seat, legalCards),
-    );
+    const session = this.strategies[seat];
+    const context = this.buildPlayDecisionContext(seat, legalCards);
+    if (typeof session.choosePlayWithTrace === 'function') {
+      const result = session.choosePlayWithTrace(context);
+      assertDecisionIsLegal(result.decision, legalCards);
+      return result.trace === undefined
+        ? { decision: result.decision }
+        : { decision: result.decision, trace: result.trace };
+    }
+    const decision = session.choosePlay(context);
     assertDecisionIsLegal(decision, legalCards);
-    return decision;
+    return { decision };
+  }
+
+  recommendCardDecision(seat: Seat): PlayDecision | null {
+    return this.recommendPlay(seat)?.decision ?? null;
+  }
+
+  /**
+   * Trace-capable per-seat recommendation sharing the exact context builder,
+   * legal set and legality assertion with `recommendCardDecision`.
+   */
+  recommendCardDecisionWithTrace(seat: Seat): PlayDecisionWithTrace | null {
+    return this.recommendPlay(seat);
   }
 
   recommendCard(seat: Seat): CardCode | null {

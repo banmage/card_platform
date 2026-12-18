@@ -11,6 +11,7 @@ import {
   type PlayDecision,
 } from '@card-platform/pig-domain';
 import { evaluateLightingPosture } from '@card-platform/pig-strategy';
+import { buildDecisionTraceView, isV2PlayDecisionTrace } from './decisionTrace';
 
 export interface RecommendationContextLine {
   readonly label: string;
@@ -132,11 +133,38 @@ function keyCardJudgment(state: MatchGameState, card: CardCode): string {
 export function buildRecommendationDetail(
   state: MatchGameState,
   decision: PlayDecision,
+  trace?: unknown,
 ): RecommendationDetail {
   const posture = evaluateLightingPosture(state.teamScores, 'S', state.dealNumber);
   const postureText = POSTURE_TEXT[posture.kind];
-  const { summary, rules } = parseDecisionReason(decision.reason);
-  const sourceLabel = summary.includes('V1.5-lite') ? 'V1.5-lite 原生策略' : '规则基线';
+  const v2Trace =
+    isV2PlayDecisionTrace(trace) && trace.chosenCard === decision.card
+      ? trace
+      : null;
+  const { summary, rules } = parseDecisionReason(
+    v2Trace ? v2Trace.reason : decision.reason,
+  );
+  const sourceLabel = v2Trace
+    ? `V2 团队搜索 ${v2Trace.packageVersion} · 启发式未校准`
+    : summary.includes('V1.5-lite')
+      ? 'V1.5-lite 原生策略'
+      : '规则基线';
+  const context: RecommendationContextLine[] = [
+    { label: '当前主要矛盾', value: postureText.contradiction },
+    {
+      label: '姿态与比分',
+      value: `${postureText.label}（己方 ${posture.ownScore} / 敌方 ${posture.opponentScore}）`,
+    },
+    { label: '威胁信息', value: threatLines(state).join('；') },
+    { label: '关键牌判断', value: keyCardJudgment(state, decision.card) },
+  ];
+  if (v2Trace) {
+    const view = buildDecisionTraceView(v2Trace);
+    context.push({
+      label: 'V2 搜索',
+      value: `${view.packageId} ${view.packageVersion} · ${view.search.modeLabel} · 世界 ${view.search.worlds} · 模拟 ${view.search.simulations} · ${view.calibrationLabel}`,
+    });
+  }
 
   return {
     card: decision.card,
@@ -144,14 +172,6 @@ export function buildRecommendationDetail(
     sourceLabel,
     headline: prettifySummary(summary),
     rules,
-    context: [
-      { label: '当前主要矛盾', value: postureText.contradiction },
-      {
-        label: '姿态与比分',
-        value: `${postureText.label}（己方 ${posture.ownScore} / 敌方 ${posture.opponentScore}）`,
-      },
-      { label: '威胁信息', value: threatLines(state).join('；') },
-      { label: '关键牌判断', value: keyCardJudgment(state, decision.card) },
-    ],
+    context,
   };
 }

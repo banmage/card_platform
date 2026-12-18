@@ -1,9 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
+  DEFAULT_V2_PACKAGE,
   ORIGINAL_SIGNAL_SYSTEM_ID,
   latestSignalVersion,
   type SignalDefinitionDraft,
 } from '@card-platform/pig-strategy';
+import {
+  EMPTY_FIRST_LED_STATUS,
+  SEATS,
+  encodeCard,
+  type PlayDecisionContext,
+} from '@card-platform/pig-domain';
 import {
   getSignalSystemStore,
   reloadSignalSystemsForTests,
@@ -13,10 +20,12 @@ import {
   reloadStrategySystemsForTests,
   resetStrategySystemsForTests,
 } from './strategySystems';
+import { isV2PlayDecisionTrace } from './decisionTrace';
 import {
   createTeamMountedSession,
   previewTeamMount,
   resolveSignalMount,
+  resolveStrategyMount,
   signalModeLabel,
 } from './mounting';
 
@@ -175,6 +184,103 @@ describe('team strategy + signal mounting', () => {
     expect(preview.error).toBe('');
     expect(preview.warnings.map((warning) => warning.code)).toContain('CONFIG_HASH_MISMATCH');
     expect(preview.snapshot?.warnings).toHaveLength(preview.warnings.length);
+  });
+
+  it('resolves builtin:v2-core as a decision package while keeping v15-core as the fallback', () => {
+    const mount = resolveStrategyMount('builtin:v2-core', null, 'v15-core');
+    expect(mount.kind).toBe('builtin');
+    expect(mount.strategySystemId).toBe('builtin:v2-core');
+    expect(mount.implementation).toBe('v15-core');
+    expect(mount.runtime).toBe('v2-core');
+    expect(mount.strategyConfigHash).toBe(DEFAULT_V2_PACKAGE.hash);
+    expect(mount.decisionPackage).toEqual({
+      id: DEFAULT_V2_PACKAGE.systemId,
+      version: DEFAULT_V2_PACKAGE.version,
+      hash: DEFAULT_V2_PACKAGE.hash,
+    });
+  });
+
+  it('records but does not use an independent signal system when V2 is mounted', async () => {
+    const none = previewTeamMount('builtin:v2-core', 'none', null, 'v15-core');
+    expect(none.error).toBe('');
+    expect(none.warnings.map((warning) => warning.code)).not.toContain(
+      'V2_SIGNAL_IGNORED',
+    );
+    expect(signalModeLabel(none)).toBe('V2内嵌约定（未挂独立信号）');
+
+    const withSignal = previewTeamMount(
+      'builtin:v2-core',
+      'inherit',
+      null,
+      'v15-core',
+    );
+    expect(withSignal.error).toBe('');
+    expect(withSignal.warnings.map((warning) => warning.code)).toContain(
+      'V2_SIGNAL_IGNORED',
+    );
+    expect(signalModeLabel(withSignal)).toBe('仅记录（V2内嵌约定不参与出牌）');
+
+    const mounted = await createTeamMountedSession(
+      'builtin:v2-core',
+      'inherit',
+      null,
+      'v15-core',
+    );
+    expect(mounted.session.strategyId).toBe(DEFAULT_V2_PACKAGE.systemId);
+    expect(mounted.session.strategyVersion).toBe(DEFAULT_V2_PACKAGE.version);
+    expect(mounted.session.choosePlayWithTrace).toBeTypeOf('function');
+    expect(mounted.session.mountSnapshot?.strategySystemId).toBe('builtin:v2-core');
+    expect(mounted.session.mountSnapshot?.configurationHash).toBe(
+      withSignal.snapshot?.configurationHash,
+    );
+    expect(mounted.preview.strategy.runtime).toBe('v2-core');
+  });
+
+  it('returns a V2 trace through the mounted session without relaxing legality', async () => {
+    const mounted = await createTeamMountedSession(
+      'builtin:v2-core',
+      'none',
+      null,
+      'v15-core',
+    );
+    if (!mounted.session.choosePlayWithTrace) {
+      throw new Error('V2 session must expose choosePlayWithTrace');
+    }
+    const legalCard = encodeCard('♠', 8);
+    const context: PlayDecisionContext = {
+      seat: 'S',
+      hand: [legalCard, encodeCard('♠', 10)],
+      legalCards: [legalCard],
+      currentTrick: [{ seat: 'E', card: encodeCard('♥', 5) }],
+      capturedCards: { S: [], E: [], N: [], W: [] },
+      litCards: [],
+      redDoubled: false,
+      teamScores: { A: 0, B: 0 },
+      totalPigHeads: { A: 0, B: 0 },
+      wins: { A: 0, B: 0 },
+      roundNumber: 1,
+      dealNumber: 1,
+      trickNumber: 1,
+      firstLedSuitStatus: { ...EMPTY_FIRST_LED_STATUS },
+      playedCards: [{ seat: 'E', card: encodeCard('♥', 5) }],
+      handCounts: { S: 2, E: 13, N: 13, W: 13 },
+      leaderSeat: 'E',
+      lightingStatus: SEATS.map((seat) => ({ seat, submitted: true, count: 0 })),
+      revealedLights: [],
+    };
+
+    const result = mounted.session.choosePlayWithTrace(context);
+    expect(result.decision.card).toBe(legalCard);
+    expect(isV2PlayDecisionTrace(result.trace)).toBe(true);
+    if (!isV2PlayDecisionTrace(result.trace)) {
+      throw new Error('expected a V2 play decision trace');
+    }
+    expect(result.trace.packageId).toBe(DEFAULT_V2_PACKAGE.systemId);
+    expect(result.trace.packageVersion).toBe(DEFAULT_V2_PACKAGE.version);
+    expect(result.trace.chosenCard).toBe(legalCard);
+    expect(result.trace.legalCards).toEqual([legalCard]);
+    expect(result.trace.search.degradedMode).toBe('UNIQUE_LEGAL');
+    expect(result.trace.actingSeat).toBe('S');
   });
 
   it('rejects unknown selector values instead of silently falling back', () => {

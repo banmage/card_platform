@@ -15,6 +15,7 @@ import DealSummary from './components/DealSummary.vue';
 import MatchScoreBoard from './components/MatchScoreBoard.vue';
 import PreviousTrickPreview from './components/PreviousTrickPreview.vue';
 import DynamicAnalysisDialog from './components/DynamicAnalysisDialog.vue';
+import DecisionTraceDialog from './components/DecisionTraceDialog.vue';
 import StrategyPanel from './components/StrategyPanel.vue';
 import StrategySystemsPanel from './components/StrategySystemsPanel.vue';
 import SeatInfoTip from './components/SeatInfoTip.vue';
@@ -40,6 +41,8 @@ import {
   type TeamMountPreview,
 } from './mounting';
 import { buildRecommendationDetail } from './recommendation';
+import { isV2PlayDecisionTrace } from './decisionTrace';
+import type { V2PlayDecisionTrace } from '@card-platform/pig-strategy';
 import { buildDealRoundScore, type CompletedMatchExport } from './dealReview';
 import { loadDealCorrections } from './dealAnnotations';
 import { nextMatchNumber } from './matchReview';
@@ -153,6 +156,7 @@ const strategyMountOptions = computed(() => {
   const options = [
     { value: 'inherit', label: '跟随策略设置（默认）' },
     { value: 'builtin:v15-core', label: '内置 v15-core' },
+    { value: 'builtin:v2-core', label: '内置 v2-core（实验·内嵌约定）' },
     { value: 'builtin:baseline', label: '内置 baseline' },
   ];
   for (const system of listStrategySystems()) {
@@ -205,6 +209,9 @@ const teamMountSummaries = computed(() => [
 
 function strategyShortLabel(preview: TeamMountPreview): string {
   const id = preview.strategy.strategySystemId;
+  if (preview.strategy.decisionPackage) {
+    return `内置 ${id.replace('builtin:', '')} · 包 ${preview.strategy.decisionPackage.version}`;
+  }
   if (id.startsWith('builtin:')) return id.replace('builtin:', '内置 ');
   return id;
 }
@@ -271,6 +278,7 @@ const showRecommendation = ref(true);
 const detailsVisible = ref(false);
 const previousPreviewOpen = ref(false);
 const dynamicAnalysisVisible = ref(false);
+const decisionTraceVisible = ref(false);
 const matchKey = ref<string | null>(null);
 /** 已打完的盘快照，供复盘“按盘导出”选择；只保存本次浏览器会话。 */
 const completedMatches = ref<CompletedMatchExport[]>([]);
@@ -573,10 +581,15 @@ const lightingRecommendationView = computed(() => {
         : '',
   };
 });
-const recommendedPlay = computed(() => {
+/**
+ * Recommendation plus optional structured trace for the current human turn.
+ * The controller reuses the exact recommendation context, legal set and
+ * legality assertion for both paths, so the UI can never see a different
+ * decision than the plain recommendation.
+ */
+const humanPlayRecommendation = computed(() => {
   const state = gameState.value;
   if (
-    !showRecommendation.value ||
     !state ||
     state.phase !== 'PLAYING' ||
     state.mode !== 'HUMAN_SOUTH' ||
@@ -585,13 +598,22 @@ const recommendedPlay = computed(() => {
   ) {
     return null;
   }
-  return matchController.value?.recommendHumanPlayDecision() ?? null;
+  return matchController.value?.recommendHumanPlayWithTrace() ?? null;
+});
+const recommendedPlay = computed(() =>
+  showRecommendation.value ? humanPlayRecommendation.value?.decision ?? null : null,
+);
+const recommendedTrace = computed<V2PlayDecisionTrace | null>(() => {
+  const trace = humanPlayRecommendation.value?.trace;
+  return isV2PlayDecisionTrace(trace) ? trace : null;
 });
 const recommendedHumanCard = computed(() => recommendedPlay.value?.card ?? null);
 const recommendedPlayDetail = computed(() => {
   const state = gameState.value;
   const decision = recommendedPlay.value;
-  return state && decision ? buildRecommendationDetail(state, decision) : null;
+  return state && decision
+    ? buildRecommendationDetail(state, decision, recommendedTrace.value)
+    : null;
 });
 
 function isSeatTurn(seat: Seat): boolean {
@@ -1039,6 +1061,7 @@ function returnToStart(): void {
   fastFinishRunning.value = false;
   detailsVisible.value = false;
   previousPreviewOpen.value = false;
+  decisionTraceVisible.value = false;
   matchMenuOpen.value = false;
   importPickerVisible.value = false;
   pendingTrialImport.value = null;
@@ -2316,6 +2339,14 @@ watch(singleLegalCardKey, () => {
               >
                 动态分析
               </button>
+              <button
+                v-if="recommendedTrace"
+                class="previous-deal-button decision-trace-button"
+                type="button"
+                @click="decisionTraceVisible = true"
+              >
+                V2 决策追踪
+              </button>
               <div
                 class="previous-deal-widget"
                 @mouseenter="previousPreviewOpen = true"
@@ -2543,6 +2574,11 @@ watch(singleLegalCardKey, () => {
     <DynamicAnalysisDialog
       v-model="dynamicAnalysisVisible"
       :state="gameState"
+    />
+
+    <DecisionTraceDialog
+      v-model="decisionTraceVisible"
+      :trace="recommendedTrace"
     />
   </main>
 </template>

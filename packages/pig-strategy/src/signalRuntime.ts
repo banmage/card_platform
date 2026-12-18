@@ -29,7 +29,9 @@ export type SignalMountWarningCode =
   | 'DISABLED_SIGNAL'
   | 'MISSING_IMPLEMENTATION'
   /** Stored config hash does not match the mounted content; audit it before use. */
-  | 'CONFIG_HASH_MISMATCH';
+  | 'CONFIG_HASH_MISMATCH'
+  /** V2 embeds its own conventions; the independently mounted signal system is recorded but never used for V2 play. */
+  | 'V2_SIGNAL_IGNORED';
 
 export interface SignalMountWarning {
   readonly code: SignalMountWarningCode;

@@ -151,6 +151,20 @@ describe('V2 plan library lifecycle (P3)', () => {
     expect(planById(noHighSpade, 'ENEMY_PIG_CAPTURE')?.status).toBe('CANCELLED');
   });
 
+  it('keeps cancelled plan lifecycle entries in the decision trace for explanation', () => {
+    const context = contextWith({
+      hand: [c('♠', 9), c('♦', 3)],
+      litCards: [PIG],
+      revealedLights: [lit(PIG, 'E')],
+    });
+    const result = choosePlayV2WithTrace(context, { worlds: 1 });
+    const cancelled = result.trace.plans.find(
+      (plan) => plan.planId === 'ENEMY_PIG_CAPTURE',
+    );
+    expect(cancelled?.status).toBe('CANCELLED');
+    expect((cancelled?.reason ?? '').length).toBeGreaterThan(0);
+  });
+
   it('shows the diamond ace on the first diamond lead, then cashes it', () => {
     const show = contextWith({
       hand: [c('♦', 14), c('♦', 3), c('♥', 4)],

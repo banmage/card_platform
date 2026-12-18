@@ -5,13 +5,17 @@ import {
   type JsonValue,
 } from '@card-platform/strategy-runtime';
 import {
+  DEFAULT_V2_PACKAGE,
   ORIGINAL_SIGNAL_SYSTEM_ID,
   ORIGINAL_STRATEGY_SYSTEM_ID,
+  V15_SIGNAL_SYSTEM,
   compileSignalRuntime,
   computeSignalVersionConfigHash,
   computeStrategyVersionConfigHash,
   createMountSnapshot,
   createStrategySession,
+  createV15CoreSession,
+  createV2CoreSession,
   latestStrategyVersion,
   profileFromResolvedStrategy,
   toStrategyExtensionProfile,
@@ -56,12 +60,29 @@ const NO_SIGNAL_VERSION_OBJECT: SignalSystemVersion = Object.freeze({
   configHash: NO_SIGNAL_CONFIG_HASH,
 });
 
+export type WebStrategyRuntime = StrategyImplementation | 'v2-core';
+
+/** Web-only V2 runtime identity; never persisted as a stored baseImplementation. */
+export interface DecisionPackageIdentity {
+  readonly id: string;
+  readonly version: string;
+  readonly hash: string;
+}
+
 export interface ResolvedStrategyMount {
   readonly kind: 'inherit' | 'builtin' | 'system';
   readonly strategySystemId: string;
   readonly strategyVersion: number;
   readonly strategyConfigHash: string;
+  /**
+   * Persisted/fallback base implementation. For `builtin:v2-core` this stays
+   * `v15-core`, the frozen fallback used when V2 degrades.
+   */
   readonly implementation: StrategyImplementation;
+  /** Concrete runtime used when creating sessions. */
+  readonly runtime: WebStrategyRuntime;
+  /** Present only for the V2 decision package mount. */
+  readonly decisionPackage?: DecisionPackageIdentity;
   readonly profile: StrategyExtensionProfile | null;
   /** Version shape used only for signal-trust compatibility checks. */
   readonly trustVersion: StrategySystemVersion;
@@ -134,6 +155,7 @@ export function resolveStrategyMount(
         strategyVersion: activeBinding.profile?.revision ?? 1,
         strategyConfigHash: activeBinding.binding.paramsHash,
         implementation: 'baseline',
+        runtime: 'baseline',
         profile,
         trustVersion: trustVersionFor(originalVersion, profile),
         storedVersion: null,
@@ -145,6 +167,26 @@ export function resolveStrategyMount(
       strategyVersion: 1,
       strategyConfigHash: builtinHash(fallbackImplementation),
       implementation: fallbackImplementation,
+      runtime: fallbackImplementation,
+      profile: null,
+      trustVersion: originalVersion,
+      storedVersion: null,
+    };
+  }
+  if (choice === 'builtin:v2-core') {
+    return {
+      kind: 'builtin',
+      strategySystemId: 'builtin:v2-core',
+      strategyVersion: 1,
+      strategyConfigHash: DEFAULT_V2_PACKAGE.hash,
+      // Frozen V1.5.1 fallback remains the persisted base implementation.
+      implementation: 'v15-core',
+      runtime: 'v2-core',
+      decisionPackage: {
+        id: DEFAULT_V2_PACKAGE.systemId,
+        version: DEFAULT_V2_PACKAGE.version,
+        hash: DEFAULT_V2_PACKAGE.hash,
+      },
       profile: null,
       trustVersion: originalVersion,
       storedVersion: null,
@@ -158,6 +200,7 @@ export function resolveStrategyMount(
       strategyVersion: 1,
       strategyConfigHash: builtinHash(implementation),
       implementation,
+      runtime: implementation,
       profile: null,
       trustVersion: originalVersion,
       storedVersion: null,
@@ -175,6 +218,7 @@ export function resolveStrategyMount(
     strategyVersion: version.version,
     strategyConfigHash: version.configHash,
     implementation: version.baseImplementation,
+    runtime: version.baseImplementation,
     profile: toStrategyExtensionProfile(system, version),
     trustVersion: version,
     storedVersion: version,
@@ -281,6 +325,7 @@ export function previewTeamMount(
       strategyVersion: 1,
       strategyConfigHash: '',
       implementation: fallbackImplementation,
+      runtime: fallbackImplementation,
       profile: null,
       trustVersion: {
         schemaVersion: 2,
@@ -320,6 +365,13 @@ export function previewTeamMount(
       { mode: signal.explicit ? 'EXPLICIT' : 'INHERITED' },
     );
     const warnings = [...mountedSignal.warnings, ...verifyMountHashes(strategy, signal)];
+    if (strategy.runtime === 'v2-core' && signal.systemId !== NO_SIGNAL_SYSTEM_ID) {
+      warnings.push({
+        code: 'V2_SIGNAL_IGNORED',
+        message:
+          'V2 决策包内嵌约定；独立挂载的信号系统只记录在挂载快照中，不参与 V2 出牌决策',
+      });
+    }
     const snapshot = createMountSnapshot({
       strategySystemId: strategy.strategySystemId,
       strategyVersion: strategy.strategyVersion,
@@ -367,6 +419,31 @@ export async function createTeamMountedSession(
   if (preview.error || !preview.mountedSignal || !preview.snapshot) {
     throw new Error(preview.error || '信号系统挂载失败');
   }
+  if (preview.strategy.runtime === 'v2-core') {
+    const packageConfig = DEFAULT_V2_PACKAGE;
+    const configurationHash = preview.snapshot.configurationHash.replace(/^sha256:/, '');
+    // V2 embeds its conventions; the only signal system reachable from V2 is
+    // the frozen V1.5.1 fallback used when the whole decision degrades.
+    const fallback = createV15CoreSession(
+      null,
+      configurationHash,
+      V15_SIGNAL_SYSTEM,
+    );
+    const session = createV2CoreSession(null, configurationHash, {
+      package: packageConfig,
+      fallback: {
+        chooseLighting: fallback.chooseLighting,
+        choosePlay: fallback.choosePlay,
+      },
+    });
+    return {
+      session: Object.freeze({
+        ...session,
+        mountSnapshot: preview.snapshot,
+      }),
+      preview,
+    };
+  }
   const session = await createStrategySession(
     preview.strategy.profile,
     preview.strategy.implementation,
@@ -401,6 +478,11 @@ export function signalMountOptions(
 /** Signal hint mode label including whether any positive trust can take effect. */
 export function signalModeLabel(preview: TeamMountPreview): string {
   if (!preview.mountedSignal) return '未挂载';
+  if (preview.strategy.runtime === 'v2-core') {
+    return preview.signal.systemId === NO_SIGNAL_SYSTEM_ID
+      ? 'V2内嵌约定（未挂独立信号）'
+      : '仅记录（V2内嵌约定不参与出牌）';
+  }
   if (preview.mountedSignal.hintMode === 'NONE') return '只记录';
   return Object.values(preview.mountedSignal.effectiveTrust).some((weight) => weight > 0)
     ? '影响选牌'

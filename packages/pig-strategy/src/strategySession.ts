@@ -1,4 +1,8 @@
-import type { CardCode, LightingContext } from '@card-platform/pig-domain';
+import type {
+  CardCode,
+  LightingContext,
+  PlayDecisionWithTrace,
+} from '@card-platform/pig-domain';
 import { canonicalJson, sha256Checksum, type JsonValue } from '@card-platform/strategy-runtime';
 import {
   assertDecisionIsLegal,
@@ -85,6 +89,7 @@ export interface StrategySession {
   readonly extension: StrategyExtensionProfile | null;
   chooseLighting(hand: readonly CardCode[], context?: LightingContext): LightingDecision;
   choosePlay(context: PlayDecisionContext): PlayDecision;
+  choosePlayWithTrace?(context: PlayDecisionContext): PlayDecisionWithTrace;
 }
 
 async function hashConfiguration(

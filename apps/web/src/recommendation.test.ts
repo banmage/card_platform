@@ -9,6 +9,7 @@ import {
   type MatchGameState,
   type PlayDecision,
 } from '@card-platform/pig-domain';
+import type { V2PlayDecisionTrace } from '@card-platform/pig-strategy';
 import { buildRecommendationDetail, parseDecisionReason } from './recommendation';
 
 const SPADE_8 = encodeCard('♠', 8);
@@ -31,6 +32,55 @@ function stateWith(overrides: Partial<MatchGameState> = {}): MatchGameState {
     totalPigHeads: { A: 1, B: 2 },
     ...overrides,
   } as MatchGameState;
+}
+
+function v2Trace(card: CardCode = SPADE_8): V2PlayDecisionTrace {
+  const evaluation = {
+    card,
+    legal: true as const,
+    planProposals: [],
+    expectedTeamValue: 0.2,
+    riskAdjustedValue: 0.15,
+    worldValues: [0.2],
+    risk: {
+      tailLoss: 0,
+      worstWorldValue: 0.2,
+      eventProbabilities: {},
+    },
+  };
+  return {
+    packageId: 'v2-team-search',
+    packageVersion: '2.0.0-p3',
+    packageHash: `sha256:${'b'.repeat(64)}`,
+    ruleEngineVersion: 'pig-domain@0.1.0',
+    legalCards: [card],
+    chosenCard: card,
+    reason: 'V2团队效用：选择♠8；计划OWN_PIG_EXIT',
+    plans: [
+      {
+        planId: 'OWN_PIG_EXIT',
+        status: 'ACTIVE',
+        proposalCards: [card],
+        reason: '清门卖猪',
+      },
+    ],
+    partnerIntent: [],
+    candidates: [evaluation],
+    chosenEvaluation: evaluation,
+    conventionLabels: [],
+    conflicts: [],
+    strategyAssumptions: [],
+    search: {
+      mode: 'EXACT_ENDGAME',
+      worlds: 2,
+      depthTricks: 1,
+      simulations: 4,
+      lowSample: true,
+      heuristic: true,
+      calibrated: false,
+    },
+    actingSeat: 'S',
+  };
 }
 
 function v15Decision(card: CardCode = SPADE_8): PlayDecision {
@@ -70,6 +120,30 @@ describe('recommendation explanation', () => {
     expect(context['关键牌判断']).toContain('手中关键牌：羊');
     expect(context['关键牌判断']).toContain('场上已亮关键牌：猪、红桃A、变压器');
     expect(context['猪头']).toBeUndefined();
+  });
+
+  it('uses the V2 trace reason, source label and search summary when the trace matches', () => {
+    const trace = v2Trace(SPADE_8);
+    const detail = buildRecommendationDetail(stateWith(), v15Decision(SPADE_8), trace);
+
+    expect(detail.card).toBe(SPADE_8);
+    expect(detail.sourceLabel).toBe('V2 团队搜索 2.0.0-p3 · 启发式未校准');
+    expect(detail.headline).toContain('V2团队效用');
+    const context = Object.fromEntries(detail.context.map(({ label, value }) => [label, value]));
+    expect(context['V2 搜索']).toContain('v2-team-search');
+    expect(context['V2 搜索']).toContain('残局精确团队效用搜索');
+    expect(context['V2 搜索']).toContain('世界 2');
+    expect(context['V2 搜索']).toContain('模拟 4');
+    expect(context['V2 搜索']).toContain('启发式，未校准');
+  });
+
+  it('ignores a mismatched or malformed V2 trace and keeps the plain V1 decision', () => {
+    const mismatched = v2Trace(SPADE_10);
+    for (const trace of [mismatched, { card: SPADE_8 }, null]) {
+      const detail = buildRecommendationDetail(stateWith(), v15Decision(SPADE_8), trace);
+      expect(detail.sourceLabel).toBe('V1.5-lite 原生策略');
+      expect(detail.context.find(({ label }) => label === 'V2 搜索')).toBeUndefined();
+    }
   });
 
   it('keeps the baseline reason readable when it has no V1.5 rules', () => {

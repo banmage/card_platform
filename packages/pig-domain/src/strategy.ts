@@ -127,6 +127,16 @@ export interface PlayDecision {
   readonly reason: string;
 }
 
+/**
+ * Recommendation result that optionally carries a structured decision trace.
+ * Traces are diagnostic only; the decision card remains authoritative and is
+ * still checked against the legal set by the caller.
+ */
+export interface PlayDecisionWithTrace {
+  readonly decision: PlayDecision;
+  readonly trace?: unknown;
+}
+
 export interface StrategySession {
   readonly strategyId: string;
   readonly strategyVersion: string;
@@ -136,6 +146,12 @@ export interface StrategySession {
   readonly signalSystemVersion?: string;
   chooseLighting(hand: readonly CardCode[], context?: LightingContext): LightingDecision;
   choosePlay(context: PlayDecisionContext): PlayDecision;
+  /**
+   * Optional trace-capable play decision hook used by V2-family sessions. The
+   * game domain reuses its normal context builder and legal-card assertion so
+   * a trace can never change legality or read hidden information.
+   */
+  choosePlayWithTrace?(context: PlayDecisionContext): PlayDecisionWithTrace;
 }
 
 export class IllegalStrategyDecisionError extends Error {

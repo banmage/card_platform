@@ -170,16 +170,14 @@ function buildPlanLayerBase(
 function planSnapshots(
   plans: readonly V2PlanEvaluation[],
 ): readonly V2PlanStateSnapshot[] {
-  return plans
-    .filter((plan) => plan.status !== 'CANCELLED')
-    .map((plan) => ({
-      planId: plan.planId,
-      status: plan.status,
-      stepId: plan.stepId,
-      confidence: plan.confidence,
-      proposalCards: [...plan.proposalCards],
-      reason: plan.reason,
-    }));
+  return plans.map((plan) => ({
+    planId: plan.planId,
+    status: plan.status,
+    stepId: plan.stepId,
+    confidence: plan.confidence,
+    proposalCards: [...plan.proposalCards],
+    reason: plan.reason,
+  }));
 }
 
 function planConflicts(

@@ -10,6 +10,7 @@ import {
 } from '../src/cards';
 import { MatchController, detectFastFinish } from '../src/game';
 import { getLegalCards } from '../src/legality';
+import type { PlayDecisionContext, StrategySession } from '../src/strategy';
 
 const SEED = '000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f';
 
@@ -197,6 +198,51 @@ describe('match controller', () => {
     await match.playHumanCard(play!.card);
     expect(match.recommendHumanPlayDecision()).toBeNull();
     expect(match.recommendHumanLighting()).toBeNull();
+  });
+
+  it('shares recommendation context with a trace-capable strategy session', async () => {
+    const trace = { packageId: 'v2-team-search', marker: 'trace-only' };
+    let seenContext: PlayDecisionContext | null = null;
+    const traceSession: StrategySession = {
+      strategyId: 'trace-test',
+      strategyVersion: '1',
+      configurationHash: 'trace-test',
+      chooseLighting: () => ({ cards: [], reasons: ['test: no lighting'] }),
+      choosePlay: (context) => ({
+        card: context.legalCards[0] as CardCode,
+        reason: 'test: plain',
+      }),
+      choosePlayWithTrace: (context) => {
+        seenContext = context;
+        return {
+          decision: {
+            card: context.legalCards[0] as CardCode,
+            reason: 'test: traced',
+          },
+          trace,
+        };
+      },
+    };
+    const match = await MatchController.create({
+      mode: 'HUMAN_SOUTH',
+      seed: SEED,
+      dealLimit: 1,
+      strategies: { S: traceSession },
+    });
+    match.submitHumanLighting([]);
+
+    while (match.state.turnSeat !== 'S') {
+      if (match.state.currentTrick.length === 4) await match.settleCurrentTrick();
+      else await match.advanceAi();
+    }
+
+    const traced = match.recommendHumanPlayWithTrace();
+    const capturedContext = seenContext as PlayDecisionContext | null;
+    expect(capturedContext).not.toBeNull();
+    expect(traced?.decision.card).toBe(capturedContext?.legalCards[0]);
+    expect(traced?.trace).toEqual(trace);
+    expect(match.recommendHumanPlayDecision()).toEqual(traced?.decision);
+    expect(match.recommendHumanPlayDecisionWithTrace()).toEqual(traced);
   });
 });
 
