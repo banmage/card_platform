@@ -269,8 +269,8 @@ describe('round and match settlements', () => {
   });
 
   it('sets slam small scores and derives heads and statuses through the threshold', () => {
-    expect(slamRoundScores('S', false)).toEqual({ A: 990, B: -1000 });
-    expect(slamRoundScores('S', true)).toEqual({ A: 1000, B: -990 });
+    expect(slamRoundScores('S', false)).toEqual({ A: 990, B: -1200 });
+    expect(slamRoundScores('S', true)).toEqual({ A: 1600, B: -990 });
 
     expect(settleRoundAfterDeal({ A: 0, B: 0 }, 'S', false, 1, 20)).toMatchObject({
       pigHeads: { A: 0, B: 1 },

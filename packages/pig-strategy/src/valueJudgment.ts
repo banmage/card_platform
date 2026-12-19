@@ -218,7 +218,7 @@ function minBy<T>(values: readonly T[], score: (value: T) => number): T {
  * captured cards.
  *
  * This mirrors `finishDeal`:
- * - a slam replaces the round small score with ±990/±1000 before settlement;
+ * - a slam replaces the round small score with +990/-1200 or +1600/-990 before settlement;
  * - otherwise the projected deal score is added to the score before the deal;
  * - a threshold or deal-limit settlement then distributes pig heads.
  *

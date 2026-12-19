@@ -244,8 +244,8 @@ export function teamStatuses(scores: TeamValues): TeamStatuses {
 /** R-64: a slam overwrites (does not add to) the round's small score. */
 export function slamRoundScores(slamSeat: Seat, slamAllLit: boolean): TeamValues {
   const winner = teamForSeat(slamSeat);
-  const winningScore = slamAllLit ? 1000 : 990;
-  const losingScore = slamAllLit ? -990 : -1000;
+  const winningScore = slamAllLit ? 1600 : 990;
+  const losingScore = slamAllLit ? -990 : -1200;
   return winner === 'A'
     ? { A: winningScore, B: losingScore }
     : { A: losingScore, B: winningScore };

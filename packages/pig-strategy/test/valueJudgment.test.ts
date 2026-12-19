@@ -207,7 +207,7 @@ describe('value judgment', () => {
 
     expect(outlook.slamSeat).toBe('S');
     expect(outlook.dealScores).toEqual({ A: 0, B: 0 });
-    expect(outlook.teamScores).toEqual({ A: 990, B: -1_000 });
+    expect(outlook.teamScores).toEqual({ A: 990, B: -1_200 });
     expect(outlook.status).toEqual({ A: null, B: 'BANKRUPT' });
     expect(outlook.settlement?.reason).toBe('SLAM');
     expect(outlook.settlement?.result).toBe('A_WIN');

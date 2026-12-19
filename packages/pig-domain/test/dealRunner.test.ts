@@ -145,8 +145,8 @@ describe('DealRunner', () => {
     const expectedAfter = result.score.isSlam
       ? (() => {
           const slamTeam = result.score.slamSeat === 'S' || result.score.slamSeat === 'N' ? 'A' : 'B';
-          const winning = result.score.slamAllLit ? 1000 : 990;
-          const losing = result.score.slamAllLit ? -990 : -1000;
+          const winning = result.score.slamAllLit ? 1600 : 990;
+          const losing = result.score.slamAllLit ? -990 : -1200;
           return slamTeam === 'A'
             ? { A: winning, B: losing }
             : { A: losing, B: winning };

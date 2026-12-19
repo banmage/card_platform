@@ -179,8 +179,8 @@ describe('deal round score progression', () => {
 
     expect(buildDealRoundScore([deal1, slam], slam)).toEqual({
       before: { A: 100, B: -100 },
-      deal: { A: 890, B: -900 },
-      after: { A: 990, B: -1000 },
+      deal: { A: 890, B: -1100 },
+      after: { A: 990, B: -1200 },
     });
   });
 
