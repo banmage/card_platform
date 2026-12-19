@@ -2525,3 +2525,76 @@ describe('V1.5.15 transformer risk, short-suit self-win, third-hand sheep pen (2
     expect(decision.reason).toContain('羊圈');
   });
 });
+
+describe('V1.5.17 partner slam unblock and +1000 threshold exception (deal 1_1_2 T12)', () => {
+  function t12North(teamScores: { A: number; B: number }) {
+    /*
+     * Export 1_1_2 T12 North: South has captured 12 hearts and leads the
+     * final ♥2; East discards the lit transformer ♣10. North is void in hearts
+     * with ♠K/♠6 and must discard. South is about to complete all-red and
+     * holds the pig ♠Q for the final trick; keeping ♠K would overtake ♠Q and
+     * capture East's lit sheep ♦J, breaking the slam.
+     */
+    const hand = [C('♠', 6), C('♠', 13)];
+    const currentTrick = plays([
+      ['S', C('♥', 2)],
+      ['E', C('♣', 10)],
+    ]);
+    return context({
+      seat: 'N',
+      hand,
+      legalCards: hand,
+      currentTrick,
+      capturedCards: {
+        S: [
+          C('♥', 4), C('♥', 5), C('♥', 11), C('♥', 6),
+          C('♣', 9), C('♣', 11), C('♣', 5), C('♣', 7),
+          C('♠', 14), C('♦', 5), C('♠', 7), C('♥', 14),
+          C('♥', 13), C('♣', 2), C('♥', 10), C('♥', 7),
+          C('♥', 12), C('♣', 3), C('♥', 3), C('♥', 9),
+          C('♥', 8), C('♦', 14), C('♦', 3), C('♦', 4),
+        ],
+        E: [
+          C('♠', 10), C('♠', 8), C('♠', 3), C('♠', 11),
+          C('♦', 10), C('♦', 7), C('♦', 9), C('♦', 13),
+        ],
+        N: [
+          C('♠', 4), C('♠', 9), C('♠', 5), C('♠', 2),
+          C('♦', 6), C('♦', 8), C('♦', 2), C('♣', 6),
+        ],
+        W: [C('♣', 8), C('♣', 12), C('♣', 13), C('♣', 14)],
+      },
+      litCards: [SHEEP],
+      revealedLights: [{ card: SHEEP, seat: 'E', isAuto: false }],
+      teamScores,
+      roundNumber: 1,
+      dealNumber: 2,
+      trickNumber: 12,
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'LED', '♣': 'LED' },
+      playedCards: [...currentTrick],
+      handCounts: { S: 1, E: 1, N: 2, W: 2 },
+      leaderSeat: 'S',
+    });
+  }
+
+  it('sheds ♠K instead of ♠6 so partner South keeps the pig for the slam', () => {
+    const decision = choosePlayV15(t12North({ A: -440, B: -120 }));
+    expect(decision.card).toBe(C('♠', 13));
+    expect(decision.reason).toContain('P-74');
+    expect(decision.reason).toContain('♠K');
+    expect(decision.reason).toContain('♠Q');
+  });
+
+  it('keeps ♠K only when ordinary scoring can cross +1000 for two opponent pig heads', () => {
+    const below = choosePlayV15(t12North({ A: 499, B: -120 }));
+    expect(below.card).toBe(C('♠', 13));
+    expect(below.reason).toContain('P-74');
+    expect(below.reason).not.toContain('P-74 例外');
+
+    const threshold = choosePlayV15(t12North({ A: 500, B: -120 }));
+    expect(threshold.card).toBe(C('♠', 6));
+    expect(threshold.reason).toContain('P-74 例外');
+    expect(threshold.reason).toContain('♠K');
+    expect(threshold.reason).toContain('+1000');
+  });
+});

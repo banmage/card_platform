@@ -9,6 +9,8 @@ import {
   cardSuit,
   encodeCard,
   isScoringCard,
+  slamRoundScores,
+  settleRoundAfterDeal,
   teamForSeat,
   type CardCode,
   type PlayDecision,
@@ -68,6 +70,7 @@ import {
   formatTaskPlan,
   guaranteedHeartStopper,
 } from './tasks';
+import { projectScoreOutlook } from '../valueJudgment';
 
 export interface PlayTrace {
   readonly decision: PlayDecision;
@@ -2038,6 +2041,14 @@ export function buildCandidates(
   const preserveBigForSlam = taskPlan.tasks.some(
     (task) => task.kind === 'OWN_SLAM' || task.kind === 'HELP_PARTNER_SLAM',
   );
+  const partnerSlamUnblock = partnerSlamUnblockCard(context, taskPlan, knownPlayed);
+  if (partnerSlamUnblock !== null) {
+    return [{
+      card: partnerSlamUnblock.card,
+      score: Number.MAX_SAFE_INTEGER,
+      reasons: [partnerSlamUnblock.reason],
+    }];
+  }
   /*
    * Hard rule: when an opponent lit the pig and the spade trick is already
    * won by a card above our pen (partner's ♠A or an opponent's ♠A), shed the
@@ -2535,6 +2546,180 @@ function forcedEarlyShedSpadeBossCard(
     reason:
       `P-70 顶张早卸：己方无收红/满贯希望，${cardLabel(boss)}是公开最大黑桃且本门另留小牌；本墩无计分牌，` +
       `趁同伴已赢直接卸掉顶张，避免后续被迫用${cardLabel(boss)}超车收进负分`,
+  };
+}
+
+
+/**
+ * P-74 同伴满贯让路：同伴本墩即将收齐红桃（或已完成全红转满贯）且已必胜
+ * 本墩时，自己缺门垫牌要先卸掉同花里会压过同伴关键满贯张（猪♠Q/羊♦J/变
+ * ♣10）的大牌，避免下一墩同伴领出关键张时被自己的大牌反超、既抢走关键牌
+ * 又断掉满贯。只读自己手牌、当前墩、公开捕获/出牌与分数。
+ *
+ * 例外（分数冲线）：若保留该阻挡张、破坏未全亮满贯后走普通计分反而能让己方
+ * 冲过 +1000，使对手画 2 头（非全亮满贯只让对手画 1 头），则保留阻挡张并
+ * 先垫非阻挡牌。普通计分投影按“本墩归当前赢家同伴，未落关键张由我方收下”
+ * 保守估算；只有结算画头严格优于满贯时才保留。
+ */
+function partnerSlamUnblockCard(
+  context: PlayDecisionContext,
+  taskPlan: ReturnType<typeof buildTaskPlan>,
+  knownPlayed: ReadonlySet<CardCode>,
+): { readonly card: CardCode; readonly reason: string } | null {
+  if (context.currentTrick.length === 0) return null;
+  const partner = taskPlan.partner;
+  const partnerCollecting = taskPlan.tasks.some(
+    (task) =>
+      task.status === 'ACTIVE' &&
+      (task.kind === 'HELP_PARTNER_FULL_RED' || task.kind === 'HELP_PARTNER_SLAM'),
+  );
+  if (!partnerCollecting) return null;
+
+  const leadSuit = cardSuit(context.currentTrick[0]!.card);
+  if (context.hand.some((card) => cardSuit(card) === leadSuit)) return null;
+  if (context.legalCards.some((card) => cardSuit(card) === leadSuit)) return null;
+
+  const currentWinner = knownTrickWinner(context.currentTrick);
+  if (currentWinner !== partner) return null;
+  const winningRank = Math.max(
+    ...context.currentTrick
+      .filter((play) => cardSuit(play.card) === leadSuit)
+      .map((play) => cardRank(play.card)),
+  );
+  const seen = new Set<CardCode>(knownPlayed);
+  for (const play of context.currentTrick) seen.add(play.card);
+  for (const card of context.hand) seen.add(card);
+  if (
+    unseenSuitCards(leadSuit, context.hand, seen).some(
+      (card) => cardRank(card) > winningRank,
+    )
+  ) {
+    return null;
+  }
+
+  const heartsInTrick = context.currentTrick.filter(
+    (play) => cardSuit(play.card) === '♥',
+  ).length;
+  const partnerHearts = taskPlan.heartsBySeat[partner].length;
+  const partnerCompletesFullRed =
+    partnerHearts === 13 ||
+    (heartsInTrick > 0 && partnerHearts + heartsInTrick === 13);
+  if (!partnerCompletesFullRed) return null;
+
+  const keyCards: readonly CardCode[] = [PIG, SHEEP, TRANSFORMER];
+  const blockerEntries: {
+    readonly keyCard: CardCode;
+    readonly blockers: readonly CardCode[];
+  }[] = [];
+  for (const keyCard of keyCards) {
+    if (taskPlan.capturedBySeat[partner].includes(keyCard)) continue;
+    if (context.currentTrick.some((play) => play.card === keyCard)) continue;
+    if (
+      SEATS.some(
+        (seat) =>
+          seat !== partner && taskPlan.capturedBySeat[seat].includes(keyCard),
+      )
+    ) {
+      return null;
+    }
+    if (context.hand.includes(keyCard)) return null;
+    const blockers = context.legalCards
+      .filter(
+        (card) =>
+          cardSuit(card) === cardSuit(keyCard) &&
+          cardRank(card) > cardRank(keyCard),
+      )
+      .sort(
+        (left, right) =>
+          cardRank(right) - cardRank(left) || left - right,
+      );
+    if (blockers.length > 0) {
+      blockerEntries.push({ keyCard, blockers });
+    }
+  }
+  const allBlockers = blockerEntries.flatMap((entry) => entry.blockers);
+  if (allBlockers.length === 0) return null;
+  const blockerSet = new Set<CardCode>(allBlockers);
+
+  /*
+   * Compare the round pig-head outcome if we keep the blocker and break the
+   * non-all-lit slam through ordinary scoring against letting partner take the
+   * slam.
+   */
+  const ordinaryCaptures = Object.fromEntries(
+    SEATS.map((seat) => [seat, [...context.capturedCards[seat]]]),
+  ) as Record<Seat, CardCode[]>;
+  for (const play of context.currentTrick) {
+    if (!ordinaryCaptures[partner].includes(play.card)) {
+      ordinaryCaptures[partner].push(play.card);
+    }
+  }
+  for (const keyCard of keyCards) {
+    const alreadyCaptured = SEATS.some((seat) =>
+      ordinaryCaptures[seat].includes(keyCard),
+    );
+    if (!alreadyCaptured) ordinaryCaptures[context.seat].push(keyCard);
+  }
+  const dealNumber = context.dealNumber ?? context.roundNumber ?? 1;
+  const dealLimit = 20;
+  const slamAllLit = [PIG, SHEEP, TRANSFORMER, HEART_A].every((card) =>
+    context.litCards.includes(card),
+  );
+  const slamSettlement = settleRoundAfterDeal(
+    slamRoundScores(partner, slamAllLit),
+    partner,
+    slamAllLit,
+    dealNumber,
+    dealLimit,
+  );
+  const ordinaryOutlook = projectScoreOutlook(context, ordinaryCaptures, {
+    dealNumber,
+    dealLimit,
+  });
+  const ownTeam = teamForSeat(context.seat);
+  const opponentTeam = ownTeam === 'A' ? 'B' : 'A';
+  const slamHeads = slamSettlement?.pigHeads ?? { A: 0, B: 0 };
+  const ordinaryHeads = ordinaryOutlook.settlement?.pigHeads ?? { A: 0, B: 0 };
+  const slamMargin = slamHeads[opponentTeam] - slamHeads[ownTeam];
+  const ordinaryMargin = ordinaryHeads[opponentTeam] - ordinaryHeads[ownTeam];
+  const keepBlockerForThreshold = ordinaryMargin > slamMargin;
+
+  if (keepBlockerForThreshold) {
+    const nonBlockers = context.legalCards
+      .filter((card) => !blockerSet.has(card))
+      .sort(
+        (left, right) =>
+          Number(isScoringCard(left)) - Number(isScoringCard(right)) ||
+          cardRank(left) - cardRank(right) ||
+          left - right,
+      );
+    const discard = nonBlockers[0];
+    if (discard === undefined) return null;
+    const kept = allBlockers
+      .slice()
+      .sort((left, right) => cardRank(right) - cardRank(left) || left - right)
+      .map(cardLabel)
+      .join('/');
+    return {
+      card: discard,
+      reason:
+        `P-74 例外：保留${kept}可在普通计分中冲过+1000使对手画2头` +
+        `（未全亮满贯仅让对手画1头），先垫${cardLabel(discard)}，保留关键牌阻挡张破满贯`,
+    };
+  }
+
+  const discard = allBlockers
+    .slice()
+    .sort((left, right) => cardRank(right) - cardRank(left) || left - right)[0]!;
+  const blockedKeys = blockerEntries
+    .filter((entry) => entry.blockers.includes(discard))
+    .map((entry) => cardLabel(entry.keyCard))
+    .join('/');
+  return {
+    card: discard,
+    reason:
+      `P-74 同伴满贯让路：同伴即将完成收全红/满贯且已必胜本墩，` +
+      `缺门先卸会压过关键张${blockedKeys}的${cardLabel(discard)}，避免下一墩反超同伴抢走关键牌`,
   };
 }
 
@@ -3582,6 +3767,11 @@ export function applyLookahead(
     forcedBreakFullRedHeartCard(context, taskPlan) !== null ||
     forcedHeartFollowDisciplineCard(context, taskPlan) !== null ||
     forcedPreserveHeartStopperCard(
+      context,
+      taskPlan,
+      knownPlayedSet(context.playedCards ?? [], context.capturedCards),
+    ) !== null ||
+    partnerSlamUnblockCard(
       context,
       taskPlan,
       knownPlayedSet(context.playedCards ?? [], context.capturedCards),
