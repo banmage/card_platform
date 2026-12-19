@@ -1968,6 +1968,34 @@ function transformerNegativeGoodsInPlay(
   );
 }
 
+/**
+ * 收下变压器前，按自己当前手牌结构给未来“得猪/吃红桃负分”定价。
+ *
+ * 变压器会把收下者的最终堆乘 ×2（未亮）或 ×4（亮变）。`projectedSeatScore`
+ * 只看到已捕获牌，看不到自己手里尚未打出的猪与红桃负分；若自己是潜在
+ * 收墩方且手里仍有这些负货，每保留一份负分就多承担一份倍率放大风险。
+ * 这里按公开可见的自身手牌求和这些未解决负分的绝对值，作为风险暴露下界；
+ * 不读取任何别家暗牌。
+ */
+function transformerOwnNegativeRisk(
+  context: PlayDecisionContext,
+  seat: Seat,
+  exclude: CardCode | undefined,
+  lit: ReadonlySet<CardCode>,
+  redDoubled: boolean,
+): { readonly value: number; readonly cards: readonly CardCode[] } {
+  const cards = context.hand.filter((card) => {
+    if (card === exclude) return false;
+    if (card === PIG) return true;
+    return cardSuit(card) === '♥' && cardValue(card, lit, redDoubled) < 0;
+  });
+  const value = cards.reduce(
+    (total, card) => total + Math.max(0, -cardValue(card, lit, redDoubled)),
+    0,
+  );
+  return { value, cards };
+}
+
 /** Original club length for self, including clubs already played by self. */
 function originalClubCount(
   context: PlayDecisionContext,
@@ -2531,6 +2559,38 @@ function transformerBias(
       };
     }
     /*
+     * 收下未亮/敌方变压器时的自身负分风险：若自己手里还有猪或负分红桃，
+     * 把变压器收入自家堆会把这些未来负分一并乘 ×2/×4。旧逻辑只看当前
+     * 捕获堆为 0 就给“己方独拿变压器为正”+130，导致 1_1_2 T3 北家持
+     * ♠Q/♥Q/J 却用♣Q 抢收东家的♣10。这里不再按独拿正分处理：按自己当前
+     * 牌型的未解决负分暴露定价（至少等同已有负分堆收变的禁忌罚分）。
+     */
+    if (facts.winner === seat && hasNegatives) {
+      const risk = transformerOwnNegativeRisk(
+        context,
+        seat,
+        card,
+        lit,
+        context.redDoubled,
+      );
+      if (risk.value > 0) {
+        const penalty = -Math.max(
+          Math.abs(TASK_SCORE.TRANSFORMER_TEAM_NEGATIVE),
+          risk.value,
+        );
+        return {
+          score: penalty,
+          reason:
+            `任务：变压器管理，收下变压器但自己仍有${risk.cards.map(cardLabel).join('/')}` +
+            `（公开牌型负分暴露约−${risk.value}），倍率会放大自身负分堆，不按独拿正分处理`,
+        };
+      }
+      return {
+        score: 0,
+        reason: '任务：变压器管理，自己仍有未解决负分，不按独拿变压器给正分，交给基础期望值决策',
+      };
+    }
+    /*
      * This guard is about *donating* ♣10 to the partner's winning pile. It was
      * also firing when we ourselves win the trick, which wrongly blocked the
      * deal 1_2_1 line: North, on lead with a secure lit-sheep route, should
@@ -2828,10 +2888,21 @@ function partnerIntentBias(
             `同伴${shortSuit}短套已打光（${shortProfile.parity === 'EVEN' ? '偶数' : shortProfile.parity === 'ODD' ? '奇数' : '未知'}张信号）：领最小${shortSuit}给其垫货`,
           );
         } else if (!hasSmall && cardRank(card) === highestRank) {
-          score += TASK_SCORE.PARTNER_INTENT_SHORT_BIG_TO_SECOND;
-          reasons.push(
-            `同伴${shortSuit}短套已打光且己方无小${shortSuit}：领大牌${cardLabel(card)}让同伴垫出次短花色${shortProfile.secondShortSuit ?? ''}`,
-          );
+          /*
+           * P-71 领大牌让同伴垫次短花色，前提是这张大牌可能被对手压过/
+           * 或至少不会把对手的负货全收进自家。若本门未见牌已无法压过它
+           * （例如红桃只剩自己手里的 K/Q，三家全缺红桃），领出必自赢：
+           * 1_1_3 T7 北家已收 ♣10 变压器，再领♥K 会被东家垫♠Q 猪并收下
+           * 整墩负分。此时禁止 P-71 的 +150 加分，让基础负分惩罚生效。
+           */
+          const guaranteedSelfWin = !canUnseenCardBeat(card, context, knownPlayed);
+          const unsafeHeartSelfWin = suit === '♥' && guaranteedSelfWin;
+          if (!unsafeHeartSelfWin) {
+            score += TASK_SCORE.PARTNER_INTENT_SHORT_BIG_TO_SECOND;
+            reasons.push(
+              `同伴${shortSuit}短套已打光且己方无小${shortSuit}：领大牌${cardLabel(card)}让同伴垫出次短花色${shortProfile.secondShortSuit ?? ''}`,
+            );
+          }
         }
       }
     }

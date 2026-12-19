@@ -2147,6 +2147,21 @@ export function buildCandidates(
       reasons: [forcedDiamondK.reason],
     }];
   }
+  /*
+   * 9.3 第三家羊圈硬锁只用于真实决策：推演内部沿用简化策略，避免低样本
+   * rollout 因新硬锁改变既有牌序平局结果；实际触发时 applyLookahead 会直接
+   * 跳过推演。
+   */
+  const forcedSheepPen = withDynamic
+    ? forcedSheepPenThirdHandCard(context, taskPlan, knownPlayed)
+    : null;
+  if (forcedSheepPen !== null) {
+    return [{
+      card: forcedSheepPen.card,
+      score: Number.MAX_SAFE_INTEGER,
+      reasons: [forcedSheepPen.reason],
+    }];
+  }
   const forcedClubAce = forcedPartnerFullRedClubAceCard(context, taskPlan);
   if (forcedClubAce !== null) {
     return [{
@@ -2684,6 +2699,62 @@ function forcedKeepSheepControlDiscardCard(
   return {
     card: pick,
     reason: `任务：擒获敌方亮羊，保留守羊控制张与高顶张，先垫小牌${cardLabel(pick)}，不把控制张垫进同伴赢墩`,
+  };
+}
+
+/**
+ * P-27 / 原则 9.3：羊未亮时，同伴不得已领出羊牌（方片），自己是第三家且持有
+ * 羊圈（♦A/♦K/♦Q）时，必须下最小能压过当前最大方片的羊圈，负起守羊责任，
+ * 不让第四家用♦J 落羊。
+ *
+ * 只使用自己的合法牌与公开牌局：仅当羊仍未落、领出方为同伴、当前最大♦低于
+ * ♦J（否则第四家已不可能用羊赢墩）、且自己不是持羊者时触发；全红/满贯路线
+ * 保留既有控牌口径不强行覆盖。
+ */
+function forcedSheepPenThirdHandCard(
+  context: PlayDecisionContext,
+  taskPlan: ReturnType<typeof buildTaskPlan>,
+  knownPlayed: ReadonlySet<CardCode>,
+): { readonly card: CardCode; readonly reason: string } | null {
+  if (context.currentTrick.length !== 2) return null;
+  const [leaderPlay] = context.currentTrick;
+  if (leaderPlay === undefined || cardSuit(leaderPlay.card) !== '♦') return null;
+  if (!isTeammate(context.seat, leaderPlay.seat)) return null;
+  /* 该原则属于“没有亮羊时”；已亮羊沿用亮羊路线的既有约定。 */
+  if (context.litCards.includes(SHEEP)) return null;
+  if (!hasUnresolvedSheep(context, knownPlayed)) return null;
+  if (context.hand.includes(SHEEP)) return null;
+  if (
+    taskPlan.tasks.some((task) =>
+      task.kind === 'OWN_FULL_RED' ||
+      task.kind === 'HELP_PARTNER_FULL_RED' ||
+      task.kind === 'OWN_SLAM' ||
+      task.kind === 'HELP_PARTNER_SLAM',
+    )
+  ) {
+    return null;
+  }
+  const bestDiamondRank = Math.max(
+    ...context.currentTrick
+      .filter((play) => cardSuit(play.card) === '♦')
+      .map((play) => cardRank(play.card)),
+  );
+  /* 当前最大♦已不低于♦J 时，第四家的羊不可能赢墩，不必浪费羊圈。 */
+  if (bestDiamondRank >= cardRank(SHEEP)) return null;
+  const pen = context.legalCards
+    .filter(
+      (card) =>
+        cardSuit(card) === '♦' &&
+        cardRank(card) > cardRank(SHEEP) &&
+        cardRank(card) > bestDiamondRank,
+    )
+    .sort((left, right) => cardRank(left) - cardRank(right))[0];
+  if (pen === undefined) return null;
+  return {
+    card: pen,
+    reason:
+      `9.3/P-27 同伴领♦、自己第三家有羊圈：下最小羊圈${cardLabel(pen)}守住羊，` +
+      `不让第四家用♦J 落羊`,
   };
 }
 
@@ -3472,6 +3543,11 @@ export function applyLookahead(
       knownPlayedSet(context.playedCards ?? [], context.capturedCards),
     ) !== null ||
     forcedDiamondKFollowConventionCard(context, taskPlan) !== null ||
+    forcedSheepPenThirdHandCard(
+      context,
+      taskPlan,
+      knownPlayedSet(context.playedCards ?? [], context.capturedCards),
+    ) !== null ||
     forcedPartnerFullRedClubAceCard(context, taskPlan) !== null ||
     forcedBreakFullRedHeartCard(context, taskPlan) !== null ||
     forcedHeartFollowDisciplineCard(context, taskPlan) !== null ||
