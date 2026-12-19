@@ -64,6 +64,10 @@ export const TASK_SCORE = {
   BREAK_OTHER_WIN_KEY: 80,
   BREAK_TARGET_KEEPS_KEY: -200,
   BREAK_LEAD_KEY: 45,
+  /** 满贯目标只差关键牌时，不能把该关键牌领出去送给对方收墩。 */
+  BREAK_LEAD_KEY_RISK: -220,
+  /** 破满贯时先领非关键小牌脱手，避免把大牌/关键牌的控制权交出去。 */
+  BREAK_LEAD_SAFE: 20,
 
   OWN_WIN_HEART: 190,
   /**
@@ -383,10 +387,22 @@ export const TASK_SCORE = {
   OPENING_PARTNER_SHEEP_DKQ: 100,
   OPENING_PARTNER_SHEEP_DKQ_KING_STEP: 40,
   OPENING_PARTNER_SHEEP_DK_SHORT: 110,
+  /**
+   * Partner lit sheep, we have no ♦A and no diamond-pen route: per
+   * 出牌策略_1 2.3 lead our own long suit and use a non-minimum middle card
+   * (prefer the third-highest) so the top honors stay for a later sheep lead.
+   */
+  OPENING_PARTNER_SHEEP_LONG_SUIT: 120,
   OPENING_PARTNER_SHEEP_BAD_DIAMOND: -100,
   OPENING_PIG_SHORT_DIAMOND: 110,
   OPENING_SHEEP_DAK_ACE: 200,
   OPENING_SHEEP_DAK_OTHER_DIAMOND: -60,
+  /**
+   * 羊未亮且持♦AK，首手♦A示控并拿到羊后应换门。继续领第二轮♦时，
+   * 六张方片长套第二轮很可能已有对手缺门，把猪/变压器/红桃垫进方片墩；
+   * 这个风险需要压过 P-16/P-03 的中间张与长套建立加分。
+   */
+  POST_SHEEP_DIAMOND_SWITCH_RISK: -140,
   OPENING_SLAM_DIAMOND: 90,
   OPENING_SHORT_SUIT: 45,
 
@@ -615,8 +631,11 @@ function selfStuckPigRisk(context: PlayDecisionContext, plan: TaskPlan): boolean
 
 function partnerLitNegative(plan: TaskPlan): readonly CardCode[] {
   return [PIG, HEART_A].filter(
-    (card) => plan.lightsBySeat[plan.partner].includes(card) &&
-      plan.capturedBySeat[plan.partner].indexOf(card) === -1,
+    (card) =>
+      plan.lightsBySeat[plan.partner].includes(card) &&
+      Object.values(plan.capturedBySeat).every(
+        (cards) => cards.indexOf(card) === -1,
+      ),
   );
 }
 
@@ -626,6 +645,68 @@ function partnerLitSheep(plan: TaskPlan): boolean {
 
 function partnerLitSheepUnclaimed(plan: TaskPlan): boolean {
   return plan.lightsBySeat[plan.partner].includes(SHEEP) && plan.sheepOwner === null;
+}
+
+/**
+ * P-56 branch A (长套牵羊): partner lit the sheep, we have no ♦A / ♦KQ / ♦K+small
+ * diamond route of our own, we have no own goods to sell, and no live
+ * partner-full-red route. On our first lead, play the third-highest card of
+ * our longest non-diamond suit so the top honors are kept to win the later
+ * sheep-shedding trick.
+ *
+ * Only public information and our own hand are used. Returning the exact card
+ * lets both the planner bias and the spade pig-pen guard agree on the same
+ * "partner-sheep long-suit lead" semantics instead of opening up every spade
+ * lead with two pig pens.
+ */
+export function partnerSheepLongSuitLeadCard(
+  context: PlayDecisionContext,
+  plan: TaskPlan,
+): CardCode | null {
+  if (context.currentTrick.length > 0) return null;
+  if (!plan.firstLead) return null;
+  if ((context.trickNumber ?? 1) > 3) return null;
+  if (!partnerLitSheepUnclaimed(plan)) return null;
+  if (context.hand.includes(DIAMOND_A)) return null;
+  const diamondCount = suitLength(context.hand, '♦');
+  const hasDiamondK = context.hand.includes(DIAMOND_K);
+  const hasDiamondQ = context.hand.includes(DIAMOND_Q);
+  if (diamondCount >= 2 && hasDiamondK && hasDiamondQ) return null;
+  if (diamondCount === 2 && hasDiamondK) return null;
+  const ownLitPigInHand =
+    new Set(context.litCards).has(PIG) && context.hand.includes(PIG);
+  if (
+    ownLitPigInHand ||
+    plan.tasks.some((task) =>
+      task.kind === 'OWN_FULL_RED' ||
+      task.kind === 'OWN_SLAM' ||
+      task.kind === 'HELP_PARTNER_FULL_RED' ||
+      task.kind === 'HELP_PARTNER_SLAM' ||
+      task.kind === 'CLEAR_PIG_EXIT' ||
+      isOwnSellTaskKind(task.kind),
+    )
+  ) {
+    return null;
+  }
+  const candidates = (['♠', '♥', '♣'] as const)
+    .map((suit) => {
+      const cards = context.hand.filter((card) => cardSuit(card) === suit);
+      const top = cards.length > 0
+        ? Math.max(...cards.map((card) => cardRank(card)))
+        : 0;
+      return { suit, cards, top };
+    })
+    .sort((left, right) =>
+      right.cards.length - left.cards.length ||
+      right.top - left.top ||
+      left.suit.localeCompare(right.suit),
+    );
+  const longest = candidates[0];
+  if (longest === undefined || longest.cards.length < 4) return null;
+  const sorted = [...longest.cards].sort(
+    (left, right) => cardRank(right) - cardRank(left) || left - right,
+  );
+  return sorted[2] ?? null;
 }
 
 type SheepShedRoute = {
@@ -655,6 +736,14 @@ function sheepShedStatusForLead(
     // Partner must follow diamonds because it still holds the sheep.
     return 'guaranteed';
   }
+  /*
+   * Public void is the cleanest proof that partner can shed the unclaimed lit
+   * sheep onto this publicly boss lead (e.g. 1_1_3 (1): South already discarded
+   * on a spade trick, North holds ♠A/K/2 and ♠Q is still unlit; leading ♠A
+   * lets South discard ♦J into our winning trick). Do not require the first
+   * lead to be a non-spade short-suit signal when the void is already shown.
+   */
+  if (shownVoidIn(context, plan.partner, suit)) return 'guaranteed';
   const shortProfile = partnerShortSuitProfile(context, plan.partner);
   if (
     shortProfile !== null &&
@@ -859,10 +948,39 @@ function taskBias(
 
     case 'BREAK_OPP_SLAM': {
       if (facts.leading) {
-        if (cardIsHeart || cardIsPig || cardIsSheep || cardIsTransformer) {
+        /*
+         * The slam target already owns every heart, so it cannot win a heart
+         * lead; hearts are safe to throw in. Pig/sheep/transformer are exactly
+         * the missing key cards the target needs, so leading one is only safe
+         * when the target is publicly void in that suit (it cannot win the
+         * trick and capture the card). In 1_2_6 T9 North held ♣10 while West
+         * held ♣A and had full-red + pig + sheep; the old "lead a key card"
+         * bonus donated the transformer for a slam instead of shedding a safe
+         * small non-key card first.
+         */
+        if (cardIsHeart) {
           return {
             score: TASK_SCORE.BREAK_LEAD_KEY,
-            reason: `任务：${task.reason}，领出关键牌逼其他家接走`,
+            reason: `任务：${task.reason}，目标已无红桃，领红桃安全脱手`,
+          };
+        }
+        if (cardIsPig || cardIsSheep || cardIsTransformer) {
+          if (shownVoidIn(context, task.target, cardSuit(card))) {
+            return {
+              score: TASK_SCORE.BREAK_LEAD_KEY,
+              reason: `任务：${task.reason}，目标已缺${cardSuit(card)}，领关键牌不会被其收走`,
+            };
+          }
+          return {
+            score: TASK_SCORE.BREAK_LEAD_KEY_RISK,
+            reason: `任务：${task.reason}，不能把关键牌${cardLabel(card)}领给满贯目标收走`,
+            critical: true,
+          };
+        }
+        if (!isScoringCard(card) && cardRank(card) <= 10) {
+          return {
+            score: TASK_SCORE.BREAK_LEAD_SAFE,
+            reason: `任务：${task.reason}，先领安全小牌脱手，保留大牌控制`,
           };
         }
         return { score: 0, reason: null };
@@ -2792,6 +2910,13 @@ function openingBias(
     const diamondCount = suitLength(context.hand, '♦');
     const hasDiamondK = context.hand.includes(DIAMOND_K);
     const hasDiamondQ = context.hand.includes(DIAMOND_Q);
+    const longSuitLead = partnerSheepLongSuitLeadCard(context, plan);
+    if (longSuitLead === card) {
+      score += TASK_SCORE.OPENING_PARTNER_SHEEP_LONG_SUIT;
+      reasons.push(
+        `开局：同伴亮羊且无♦A，领长套${cardSuit(card)}第3大${cardLabel(card)}，保留长套大牌准备领羊`,
+      );
+    }
     if (!diamondHasBeenLed(context)) {
       if (hasDiamondA) {
         const signal = smallDiamondSignal(context.hand);
@@ -3056,6 +3181,40 @@ function throwInRiskBias(
   return score === 0
     ? { score: 0, reason: null }
     : { score, reason: reasons.join('；') };
+}
+
+function postSheepDiamondSwitchBias(
+  context: PlayDecisionContext,
+  plan: TaskPlan,
+  card: CardCode,
+): { score: number; reason: string | null } {
+  if (context.currentTrick.length > 0) return { score: 0, reason: null };
+  if (!context.capturedCards[context.seat]?.includes(SHEEP)) {
+    return { score: 0, reason: null };
+  }
+  const ownLeads = completedTrickPlays(context)
+    .filter((trick) => trick[0]?.seat === context.seat)
+    .map((trick) => trick[0]!.card);
+  if (ownLeads.length === 0 || ownLeads[0] !== DIAMOND_A) {
+    return { score: 0, reason: null };
+  }
+  if (ownLeads.some((lead) => cardSuit(lead) !== '♦')) {
+    return { score: 0, reason: null };
+  }
+  if (cardSuit(card) !== '♦') return { score: 0, reason: null };
+  if (
+    plan.tasks.some((task) =>
+      task.kind !== 'AVOID_PIG' &&
+      task.kind !== 'AVOID_HEARTS' &&
+      task.kind !== 'DUMP_NEGATIVE',
+    )
+  ) {
+    return { score: 0, reason: null };
+  }
+  return {
+    score: TASK_SCORE.POST_SHEEP_DIAMOND_SWITCH_RISK,
+    reason: '开局：♦A示控得羊后应换门，不续领第二轮♦，避免长套第二轮被缺门垫货',
+  };
 }
 
 function continuityBias(
@@ -3414,6 +3573,12 @@ export function evaluateCardWithTaskPlan(
   if (opening.score !== 0) {
     score += opening.score;
     if (opening.reason !== null) reasons.push(opening.reason);
+  }
+
+  const postSheepSwitch = postSheepDiamondSwitchBias(context, plan, card);
+  if (postSheepSwitch.score !== 0) {
+    score += postSheepSwitch.score;
+    if (postSheepSwitch.reason !== null) reasons.push(postSheepSwitch.reason);
   }
 
   const partnerIntent = partnerIntentBias(context, plan, card, leading);

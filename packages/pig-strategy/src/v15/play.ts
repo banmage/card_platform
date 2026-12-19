@@ -54,6 +54,7 @@ import {
 import {
   evaluateCardWithTaskPlan,
   ownLitPigExitRoute,
+  partnerSheepLongSuitLeadCard,
   partnerShowedDiamondAce,
 } from './planner';
 import {
@@ -275,6 +276,31 @@ function isPartnerShortSellSuit(
  * P-51 最小牌纪律的例外：收全红/满贯/收满贯时垫小留大、只剩羊需要控牌、
  * 残局阶段需要用最小牌脱手、主动用最小牌给同伴卖货。
  */
+/**
+ * Whether keeping the minimum card would block an explicit partnership sell:
+ * partner's short suit has been emptied, partner lit the sheep and we are
+ * working the diamond sheep suit, or partner lit negative goods and is
+ * publicly void/emptied in this suit. This deliberately does NOT exempt every
+ * suit just because HELP_PARTNER_SELL is active (1_1_3 (1) T1 ♥2).
+ */
+function minimumCardHelpsPartnerSell(
+  card: CardCode,
+  context: PlayDecisionContext,
+  taskPlan: ReturnType<typeof buildTaskPlan>,
+): boolean {
+  const suit = cardSuit(card);
+  if (isPartnerShortSellSuit(context, taskPlan, suit)) return true;
+  const partner = taskPlan.partner;
+  const partnerLights = taskPlan.lightsBySeat[partner];
+  const partnerLightSheep = partnerLights.includes(SHEEP) && taskPlan.sheepOwner === null;
+  if (partnerLightSheep && suit === '♦') return true;
+  const partnerLitNegative = [PIG, HEART_A].some((goods) =>
+    partnerLights.includes(goods) &&
+    !Object.values(context.capturedCards).some((cards) => cards.includes(goods)),
+  );
+  return partnerLitNegative && partnerPubliclyVoidOrEmptied(context, partner, suit);
+}
+
 function minimumCardException(
   card: CardCode,
   context: PlayDecisionContext,
@@ -289,14 +315,14 @@ function minimumCardException(
     task.kind === 'HELP_PARTNER_SLAM' ||
     task.kind === 'CAPTURE_OPP_SHEEP' ||
     task.kind === 'SELL_OWN_SHEEP' ||
-    task.kind === 'HELP_PARTNER_SELL' ||
     task.kind === 'CLEAR_PIG_EXIT'
   )) {
     return true;
   }
+  if (context.hand.includes(SHEEP)) return true;
   if (
-    context.hand.includes(SHEEP) ||
-    taskPlan.lightsBySeat[taskPlan.partner].includes(SHEEP)
+    tasks.some((task) => task.kind === 'HELP_PARTNER_SELL') &&
+    minimumCardHelpsPartnerSell(card, context, taskPlan)
   ) {
     return true;
   }
@@ -342,6 +368,18 @@ function isLateNegativeShedCard(
       task.kind === 'HELP_PARTNER_FULL_RED' ||
       task.kind === 'OWN_SLAM' ||
       task.kind === 'HELP_PARTNER_SLAM'
+    )
+  ) {
+    return false;
+  }
+  /*
+   * While an opponent's lit sheep is still live and we hold its capture
+   * control, high cards are not dead negative-shed exits: they are the future
+   * sheep-capture controls. Shed small cards and keep the big ones.
+   */
+  if (
+    taskPlan.tasks.some(
+      (task) => task.kind === 'CAPTURE_OPP_SHEEP' && task.status === 'ACTIVE',
     )
   ) {
     return false;
@@ -706,9 +744,14 @@ function twoAllowedDespiteSignal(
     task.kind === 'SELL_OWN_HEART_A' ||
     task.kind === 'SELL_OWN_SHEEP' ||
     task.kind === 'SELL_OWN_TRANSFORMER' ||
-    task.kind === 'HELP_PARTNER_SELL' ||
     task.kind === 'CLEAR_PIG_EXIT'
   )) {
+    return true;
+  }
+  if (
+    plan.tasks.some((task) => task.kind === 'HELP_PARTNER_SELL') &&
+    minimumCardHelpsPartnerSell(card, context, plan)
+  ) {
     return true;
   }
   if (isPartnerShortSellSuit(context, plan, suit)) return true;
@@ -834,6 +877,15 @@ export function scoreLead(
    */
   const spadeLeadShowsNoDifficulty =
     !hasPig && (spadePenCount === 0 || (spadePenCount === 1 && spadeCount >= 4));
+  /*
+   * Partner lit sheep and we deliberately lead the third-highest card of our
+   * long suit (P-56 branch A). This is not the "no difficulty" S-01 spade
+   * declaration, so the two-pig-pen guard must not punish exactly that card;
+   * other spade leads with two pens keep the guard.
+   */
+  const partnerSheepLongSuitLead = partnerSheepLongSuitLeadCard(context, taskPlan);
+  const isPartnerSheepLongSuitLead =
+    partnerSheepLongSuitLead !== null && card === partnerSheepLongSuitLead;
   const pigUnlanded = !knownPlayed.has(PIG);
   /** 亮猪归谁：`revealedLights` 里猪的亮牌者，可能缺席（信息不全）。 */
   const pigLighter = context.revealedLights?.find((light) => light.card === PIG)?.seat ?? null;
@@ -914,7 +966,8 @@ export function scoreLead(
     suit === '♠' &&
     pigUnlanded &&
     !spadeLeadShowsNoDifficulty &&
-    !runningOpponentPigPen
+    !runningOpponentPigPen &&
+    !isPartnerSheepLongSuitLead
   ) {
     if (hasPig) {
       /*
@@ -966,11 +1019,17 @@ export function scoreLead(
     }
   }
 
+  const ownFullRedHeartOrdering =
+    cardSuit(card) === '♥' &&
+    taskPlan.tasks.some((task) =>
+      task.kind === 'OWN_FULL_RED' || task.kind === 'OWN_SLAM',
+    );
   if (
     !lateNegativeShed &&
     hasLowerConnectedCard(card, hand) &&
     rank >= 4 &&
-    rank <= 6 &&
+    (rank <= 6 || ownFullRedHeartOrdering) &&
+    rank <= 10 &&
     !(
       isEndgame(context) &&
       !isScoringCard(card) &&
@@ -1056,8 +1115,18 @@ export function scoreLead(
   }
   if (card === TRANSFORMER) {
     const solo = hand.every((candidate) => candidate === TRANSFORMER || !isScoringCard(candidate));
-    score += solo ? 80 : -40;
-    reasons.push(solo ? '独拿变结构，可领出' : '非独拿变，避免主动领出放大风险');
+    const opponentSlamOrFullRed = taskPlan.tasks.some(
+      (task) =>
+        (task.kind === 'BREAK_OPP_FULL_RED' || task.kind === 'BREAK_OPP_SLAM') &&
+        task.status === 'ACTIVE',
+    );
+    if (solo && opponentSlamOrFullRed) {
+      score -= 120;
+      reasons.push('P-61 敌方正在收全红/满贯：独拿变压器也不能主动领出送关键牌');
+    } else {
+      score += solo ? 80 : -40;
+      reasons.push(solo ? '独拿变结构，可领出' : '非独拿变，避免主动领出放大风险');
+    }
   }
   if (card === HEART_A) {
     score -= 40;
@@ -1359,7 +1428,6 @@ export function scoreFollow(
     fullRedStillPossible(existingWinner);
   const litTransformerFullRedDonation =
     card === TRANSFORMER &&
-    lit.has(TRANSFORMER) &&
     recipientCollectingFullRed;
 
   let score = immediate;
@@ -1474,7 +1542,7 @@ export function scoreFollow(
 
   if (litTransformerFullRedDonation) {
     score += PLAY_SCORE.LIT_TRANSFORMER_FULL_RED_DONATION;
-    reasons.push('P-61 敌方正在收全红：不把亮变垫进将翻正的正分堆');
+    reasons.push('P-61 敌方正在收全红：不把变压器垫进将翻正的正分堆');
   }
 
   // Holding the sheep and letting an opponent win a safe trick is how the
@@ -1578,11 +1646,17 @@ export function scoreFollow(
    * the smaller sibling stays as a safe exit. Keep the bonus strictly a
    * tie-breaker so real tactical signals still dominate.
    */
+  const ownFullRedHeartOrdering =
+    cardSuit(card) === '♥' &&
+    taskPlan.tasks.some((task) =>
+      task.kind === 'OWN_FULL_RED' || task.kind === 'OWN_SLAM',
+    );
   if (
     !lateNegativeShed &&
     hasLowerConnectedCard(card, hand) &&
     rank >= 4 &&
-    rank <= 6 &&
+    (rank <= 6 || ownFullRedHeartOrdering) &&
+    rank <= 10 &&
     !(
       isEndgame(context) &&
       !isScoringCard(card) &&
@@ -1859,8 +1933,12 @@ export function applySuitOrderingPreference(
      * 同伴已缺门/短套打光的卖货路线必须保留最低牌；同门“两张先大后小”
      * 不能反过来破坏给同伴垫货的低牌。同伴亮羊仍按大牌领羊，不跳过。
      */
+    const ownFullRedOrdering = taskPlan.tasks.some((task) =>
+      task.kind === 'OWN_FULL_RED' || task.kind === 'OWN_SLAM',
+    );
     if (
       !partnerLitSheep &&
+      !(ownFullRedOrdering && suit === '♥') &&
       (partnerPubliclyVoidOrEmptied(context, taskPlan.partner, suit) ||
         isPartnerShortSellSuit(context, taskPlan, suit))
     ) {
@@ -2000,6 +2078,14 @@ export function buildCandidates(
       reasons: [forcedEarlyBoss.reason],
     }];
   }
+  const forcedPostSheepSwitch = forcedPostSheepSwitchCard(context, taskPlan);
+  if (forcedPostSheepSwitch !== null) {
+    return [{
+      card: forcedPostSheepSwitch.card,
+      score: Number.MAX_SAFE_INTEGER,
+      reasons: [forcedPostSheepSwitch.reason],
+    }];
+  }
   /*
    * 通用硬规则（仅用自己手牌与公开信息）：
    * - 同伴亮羊首张方片为♦A：自己持♦KQx 时跟♦K（非满贯/全红路线）；
@@ -2039,6 +2125,18 @@ export function buildCandidates(
       reasons: [
         `P-36 敌方亮羊未落：保留♦A守羊，先跟${cardLabel(forcedKeepDiamondAce)}`,
       ],
+    }];
+  }
+  const forcedSheepControlDiscard = forcedKeepSheepControlDiscardCard(
+    context,
+    taskPlan,
+    knownPlayed,
+  );
+  if (forcedSheepControlDiscard !== null) {
+    return [{
+      card: forcedSheepControlDiscard.card,
+      score: Number.MAX_SAFE_INTEGER,
+      reasons: [forcedSheepControlDiscard.reason],
     }];
   }
   const forcedDiamondK = forcedDiamondKFollowConventionCard(context, taskPlan);
@@ -2452,6 +2550,141 @@ function firstDiamondPlayedBySeat(
     if (cardSuit(play.card) === '♦') return play.card;
   }
   return null;
+}
+
+function ownLeadCards(context: PlayDecisionContext): readonly CardCode[] {
+  return completedTrickPlays(context)
+    .filter((trick) => trick[0]?.seat === context.seat)
+    .map((trick) => trick[0]!.card);
+}
+
+/**
+ * 开局 ♦AK 示控后，领♦A 拿到羊应立即换门：
+ * 1) 先拔旁门 ♣A 表示没有困难（本副 1_1_6(1) 北家持♣A）；
+ * 2) 拔完♣A后若无猪且无短猪圈，回归基本原则领♠示无困难并保留脱手张；
+ * 3) 不续领第二轮♦——六张方片第二轮很可能有人缺门，把负货/变压器垫进来。
+ * 仅在没有全红/满贯、卖货、强接猪等其它主线时生效。
+ */
+function forcedPostSheepSwitchCard(
+  context: PlayDecisionContext,
+  taskPlan: ReturnType<typeof buildTaskPlan>,
+): { readonly card: CardCode; readonly reason: string } | null {
+  if (context.currentTrick.length > 0) return null;
+  if (taskPlan.firstLead) return null;
+  if (!context.capturedCards[context.seat]?.includes(SHEEP)) return null;
+  const ownLeads = ownLeadCards(context);
+  if (ownLeads.length === 0 || ownLeads[0] !== DIAMOND_A) return null;
+  if (
+    taskPlan.tasks.some((task) =>
+      task.kind !== 'AVOID_PIG' &&
+      task.kind !== 'AVOID_HEARTS' &&
+      task.kind !== 'DUMP_NEGATIVE',
+    )
+  ) {
+    return null;
+  }
+  if (context.hand.includes(PIG)) return null;
+  const spadeCount = suitLength(context.hand, '♠');
+  const spadePenCount = context.hand.filter(
+    (card) => cardSuit(card) === '♠' && cardRank(card) >= 13,
+  ).length;
+  const spadeLeadShowsNoDifficulty =
+    spadePenCount === 0 || (spadePenCount === 1 && spadeCount >= 4);
+  if (!spadeLeadShowsNoDifficulty) return null;
+  const spades = context.legalCards
+    .filter((card) => cardSuit(card) === '♠')
+    .sort((left, right) => cardRank(right) - cardRank(left) || left - right);
+  const lastOwnLead = ownLeads[ownLeads.length - 1];
+  if (
+    lastOwnLead === DIAMOND_A &&
+    context.legalCards.some((card) => cardSuit(card) === '♦')
+  ) {
+    if (context.legalCards.includes(CLUB_A)) {
+      return {
+        card: CLUB_A,
+        reason:
+          '开局：♦A示控得羊后换门，先拔♣A示无困难，不续领第二轮♦（长套第二轮易被缺门垫货）',
+      };
+    }
+    if (spades[0] !== undefined) {
+      return {
+        card: spades[0],
+        reason: `开局：♦A示控得羊后换门，无猪/无猪圈先领${cardLabel(spades[0])}示无困难，不续领第二轮♦`,
+      };
+    }
+    return null;
+  }
+  if (lastOwnLead === CLUB_A && spades[0] !== undefined) {
+    return {
+      card: spades[0],
+      reason:
+        `开局：得羊并拔♣A后回归基本原则，无猪/无猪圈领${cardLabel(spades[0])}示无困难，保留控制张与脱手张`,
+    };
+  }
+  return null;
+}
+
+/**
+ * 敌方已亮羊且羊仍未落，我方持有擒羊控制张（如♦A）时，跟/垫同伴已经赢着
+ * 的旁门墩不能把控制张或高顶张随手垫掉。保留顶张/守羊控制，先垫小牌
+ * （无分小牌优先于小红桃），避免后续羊被敌方收走或失去上手控制。
+ */
+function forcedKeepSheepControlDiscardCard(
+  context: PlayDecisionContext,
+  taskPlan: ReturnType<typeof buildTaskPlan>,
+  knownPlayed: ReadonlySet<CardCode>,
+): { readonly card: CardCode; readonly reason: string } | null {
+  if (context.currentTrick.length === 0) return null;
+  if (!context.litCards.includes(SHEEP)) return null;
+  if (knownPlayed.has(SHEEP)) return null;
+  if (context.hand.includes(SHEEP)) return null;
+  if (context.currentTrick.some((play) => play.card === SHEEP)) return null;
+  if (
+    !taskPlan.tasks.some(
+      (task) => task.kind === 'CAPTURE_OPP_SHEEP' && task.status === 'ACTIVE',
+    )
+  ) {
+    return null;
+  }
+  if (
+    taskPlan.tasks.some((task) =>
+      task.kind === 'OWN_FULL_RED' ||
+      task.kind === 'HELP_PARTNER_FULL_RED' ||
+      task.kind === 'OWN_SLAM' ||
+      task.kind === 'HELP_PARTNER_SLAM',
+    )
+  ) {
+    return null;
+  }
+  const leadSuit = cardSuit(context.currentTrick[0].card);
+  /* Only off-suit discards: when holding the led suit we must follow it. */
+  if (context.legalCards.some((card) => cardSuit(card) === leadSuit)) return null;
+  const winner = knownTrickWinner(context.currentTrick);
+  if (winner === context.seat || !isTeammate(context.seat, winner)) return null;
+  const hasCaptureControl = context.hand.some(
+    (held) =>
+      held !== SHEEP &&
+      context.legalCards.includes(held) &&
+      isSheepCaptureControl(held, context, knownPlayed),
+  );
+  if (!hasCaptureControl) return null;
+  const keep = (card: CardCode): boolean =>
+    isSheepCaptureControl(card, context, knownPlayed) ||
+    (!isScoringCard(card) && cardRank(card) >= 13);
+  const candidates = context.legalCards.filter((card) => !keep(card));
+  if (candidates.length === 0) return null;
+  const nonScoring = candidates
+    .filter((card) => !isScoringCard(card))
+    .sort((left, right) => cardRank(left) - cardRank(right) || left - right);
+  const hearts = candidates
+    .filter((card) => cardSuit(card) === '♥')
+    .sort((left, right) => cardRank(left) - cardRank(right) || left - right);
+  const pick = nonScoring[0] ?? hearts[0];
+  if (pick === undefined) return null;
+  return {
+    card: pick,
+    reason: `任务：擒获敌方亮羊，保留守羊控制张与高顶张，先垫小牌${cardLabel(pick)}，不把控制张垫进同伴赢墩`,
+  };
 }
 
 /**
@@ -3229,9 +3462,15 @@ export function applyLookahead(
       taskPlan,
       knownPlayedSet(context.playedCards ?? [], context.capturedCards),
     ) !== null ||
+    forcedPostSheepSwitchCard(context, taskPlan) !== null ||
     forcedOwnLitSheepLeadCard(context, taskPlan) !== null ||
     forcedOpeningPigShortDiamondLeadCard(context, taskPlan) !== null ||
     forcedKeepDiamondAceForEnemyLitSheepCard(context, taskPlan) !== null ||
+    forcedKeepSheepControlDiscardCard(
+      context,
+      taskPlan,
+      knownPlayedSet(context.playedCards ?? [], context.capturedCards),
+    ) !== null ||
     forcedDiamondKFollowConventionCard(context, taskPlan) !== null ||
     forcedPartnerFullRedClubAceCard(context, taskPlan) !== null ||
     forcedBreakFullRedHeartCard(context, taskPlan) !== null ||

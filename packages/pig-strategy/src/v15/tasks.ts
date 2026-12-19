@@ -728,13 +728,21 @@ function fullRedFacts(
       cardSuit(play.card) === '♥' &&
       cardRank(play.card) >= 10,
   );
+  /*
+   * Merely lighting ♥A is a declaration, not proof that the partner is
+   * actually collecting all red. Without a heart already captured, a current
+   * heart trick where the partner shows high-heart control, or enough hearts
+   * under our combined control, treating the lit ♥A as a live full-red plan
+   * makes us lead hearts blindly (e.g. 1_1_3 (1) T1: partner only lit ♥A and
+   * sheep, we held ♥2/Q/10, and the old task forced a low-heart lead). Keep
+   * the task impossible until public play supplies real heart evidence.
+   */
   const partnerFullRedNotCredible =
     target !== seat &&
     isTeammate(seat, target) &&
     !ownHeartsAreFeedable &&
     controlledHearts < 8 &&
     unseenHearts > 2 &&
-    !litHeartA &&
     targetHighHearts < 2 &&
     !currentTrickHighHeartByTarget;
   /*
@@ -778,7 +786,7 @@ function fullRedFacts(
 
   const relevant = !notCredible && (
     captured > 0 ||
-    litHeartA ||
+    (target !== seat && litHeartA) ||
     (target === seat && ownHandHearts.length >= 4)
   );
   return {

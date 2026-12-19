@@ -1761,7 +1761,11 @@ describe('V1.5.2 convention and discipline regressions', () => {
     ]));
     const naturalDecision = choosePlayV15(natural);
     expect(cardSuit(naturalDecision.card)).not.toBe('♥');
-    expect(naturalDecision.card).toBe(C('♦', 7));
+    /*
+     * P-51 最小牌纪律收紧后不再因 HELP_PARTNER_SELL 放行所有最小牌，
+     * 自然线保留本门最小♦7/♣5，改垫下一档非红桃♦8；仍然不垫红桃。
+     */
+    expect(naturalDecision.card).toBe(C('♦', 8));
   });
 
   it('follows ♦6 and ♣4 on 1_1_2 T4/T5 instead of burning ♦9/♦K or ♣K', () => {
@@ -1846,4 +1850,463 @@ describe('V1.5.2 convention and discipline regressions', () => {
     expect(t5.card).toBe(C('♣', 4));
   });
 
+});
+
+describe('V1.5.13 reviewed sheep/slam/full-red discipline (2026-12-19)', () => {
+  it('keeps sheep capture control and bosses while partner wins (deal 1_1_4 T6/T9/T10)', () => {
+    /*
+     * 1_1_4：南家亮羊♦J 未落，东家持♦A 守羊控制。第6墩北家♣6、西家♣8、
+     * 南家♣5，东家缺♣且同伴西家赢墩；实际东家垫♥10，随后第7墩又垫♠A、
+     * 第9墩垫♠K、第10墩甚至垫掉♦A，等于把守羊控制与高顶张都送进同伴墩。
+     * 正确路线：同伴赢着旁门墩且自己缺门时，保留♦A 与高顶张，先垫无分
+     * 小牌♦2；无无分小牌时垫最小红桃，不能把控制张/大牌随手垫掉。
+     */
+    const t6Hand = [
+      C('♥', 10), C('♠', 14), C('♦', 2), C('♠', 13), C('♦', 14),
+      C('♥', 9), C('♥', 8), C('♥', 2),
+    ];
+    const t6 = choosePlayV15(context({
+      seat: 'E',
+      hand: t6Hand,
+      legalCards: t6Hand,
+      currentTrick: plays([['N', C('♣', 6)], ['W', C('♣', 8)], ['S', C('♣', 5)]]),
+      capturedCards: {
+        S: [C('♦', 7), C('♦', 13), C('♦', 5), C('♦', 9)],
+        E: [],
+        N: [C('♥', 5), C('♥', 7), C('♥', 12), C('♥', 6)],
+        W: [
+          C('♣', 3), C('♣', 12), C('♣', 14), C('♣', 9), C('♠', 10),
+          C('♠', 4), C('♠', 7), C('♠', 8), C('♠', 9), C('♣', 13),
+          C('♠', 2), C('♠', 3),
+        ],
+      },
+      litCards: [C('♦', 11)],
+      revealedLights: [{ card: C('♦', 11), seat: 'S', isAuto: false }],
+      teamScores: { A: -470, B: -470 },
+      roundNumber: 1,
+      dealNumber: 4,
+      trickNumber: 6,
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'LED', '♣': 'LED' },
+      playedCards: plays([
+        ['E', C('♣', 3)], ['N', C('♣', 12)], ['W', C('♣', 14)], ['S', C('♣', 9)],
+        ['W', C('♠', 10)], ['S', C('♠', 4)], ['E', C('♠', 7)], ['N', C('♠', 8)],
+        ['W', C('♠', 9)], ['S', C('♣', 13)], ['E', C('♠', 2)], ['N', C('♠', 3)],
+        ['W', C('♦', 7)], ['S', C('♦', 13)], ['E', C('♦', 5)], ['N', C('♦', 9)],
+        ['S', C('♥', 5)], ['E', C('♥', 7)], ['N', C('♥', 12)], ['W', C('♥', 6)],
+      ]),
+      handCounts: { S: 7, E: 8, N: 7, W: 7 },
+      leaderSeat: 'N',
+    }));
+    expect(t6.card).toBe(C('♦', 2));
+    expect(t6.reason).toContain('保留守羊控制张与高顶张');
+    expect(t6.reason).not.toContain('把♥10');
+
+    const t9Hand = [C('♠', 13), C('♦', 14), C('♥', 9), C('♥', 8), C('♥', 2)];
+    const t9 = choosePlayV15(context({
+      seat: 'E',
+      hand: t9Hand,
+      legalCards: t9Hand,
+      currentTrick: plays([['W', C('♣', 11)], ['S', C('♥', 4)]]),
+      capturedCards: {
+        S: [C('♦', 7), C('♦', 13), C('♦', 5), C('♦', 9)],
+        E: [],
+        N: [C('♥', 5), C('♥', 7), C('♥', 12), C('♥', 6)],
+        W: [
+          C('♣', 3), C('♣', 12), C('♣', 14), C('♣', 9), C('♠', 10),
+          C('♠', 4), C('♠', 7), C('♠', 8), C('♠', 9), C('♣', 13),
+          C('♠', 2), C('♠', 3), C('♣', 6), C('♣', 8), C('♣', 5),
+          C('♥', 10), C('♣', 7), C('♣', 2), C('♠', 14), C('♠', 12),
+          C('♣', 4), C('♥', 11), C('♦', 2), C('♥', 14),
+        ],
+      },
+      litCards: [C('♦', 11)],
+      revealedLights: [{ card: C('♦', 11), seat: 'S', isAuto: false }],
+      teamScores: { A: -470, B: -470 },
+      roundNumber: 1,
+      dealNumber: 4,
+      trickNumber: 9,
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'LED', '♣': 'LED' },
+      playedCards: plays([
+        ['E', C('♣', 3)], ['N', C('♣', 12)], ['W', C('♣', 14)], ['S', C('♣', 9)],
+        ['W', C('♠', 10)], ['S', C('♠', 4)], ['E', C('♠', 7)], ['N', C('♠', 8)],
+        ['W', C('♠', 9)], ['S', C('♣', 13)], ['E', C('♠', 2)], ['N', C('♠', 3)],
+        ['W', C('♦', 7)], ['S', C('♦', 13)], ['E', C('♦', 5)], ['N', C('♦', 9)],
+        ['S', C('♥', 5)], ['E', C('♥', 7)], ['N', C('♥', 12)], ['W', C('♥', 6)],
+        ['N', C('♣', 6)], ['W', C('♣', 8)], ['S', C('♣', 5)], ['E', C('♥', 10)],
+        ['W', C('♣', 7)], ['S', C('♣', 2)], ['E', C('♠', 14)], ['N', C('♠', 12)],
+        ['W', C('♣', 4)], ['S', C('♥', 11)], ['E', C('♦', 2)], ['N', C('♥', 14)],
+      ]),
+      handCounts: { S: 4, E: 5, N: 5, W: 4 },
+      leaderSeat: 'W',
+    }));
+    expect(t9.card).toBe(C('♥', 2));
+    expect(t9.card).not.toBe(C('♦', 14));
+    expect(t9.reason).toContain('保留守羊控制张与高顶张');
+
+    const t10Hand = [C('♦', 14), C('♥', 9), C('♥', 8), C('♥', 2)];
+    const t10 = choosePlayV15(context({
+      seat: 'E',
+      hand: t10Hand,
+      legalCards: t10Hand,
+      currentTrick: plays([['W', C('♠', 11)], ['S', C('♥', 3)]]),
+      capturedCards: {
+        S: [C('♦', 7), C('♦', 13), C('♦', 5), C('♦', 9)],
+        E: [],
+        N: [C('♥', 5), C('♥', 7), C('♥', 12), C('♥', 6)],
+        W: [
+          C('♣', 3), C('♣', 12), C('♣', 14), C('♣', 9), C('♠', 10),
+          C('♠', 4), C('♠', 7), C('♠', 8), C('♠', 9), C('♣', 13),
+          C('♠', 2), C('♠', 3), C('♣', 6), C('♣', 8), C('♣', 5),
+          C('♥', 10), C('♣', 7), C('♣', 2), C('♠', 14), C('♠', 12),
+          C('♣', 4), C('♥', 11), C('♦', 2), C('♥', 14), C('♣', 11),
+          C('♥', 4), C('♠', 13), C('♦', 3),
+        ],
+      },
+      litCards: [C('♦', 11)],
+      revealedLights: [{ card: C('♦', 11), seat: 'S', isAuto: false }],
+      teamScores: { A: -470, B: -470 },
+      roundNumber: 1,
+      dealNumber: 4,
+      trickNumber: 10,
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'LED', '♣': 'LED' },
+      playedCards: plays([
+        ['E', C('♣', 3)], ['N', C('♣', 12)], ['W', C('♣', 14)], ['S', C('♣', 9)],
+        ['W', C('♠', 10)], ['S', C('♠', 4)], ['E', C('♠', 7)], ['N', C('♠', 8)],
+        ['W', C('♠', 9)], ['S', C('♣', 13)], ['E', C('♠', 2)], ['N', C('♠', 3)],
+        ['W', C('♦', 7)], ['S', C('♦', 13)], ['E', C('♦', 5)], ['N', C('♦', 9)],
+        ['S', C('♥', 5)], ['E', C('♥', 7)], ['N', C('♥', 12)], ['W', C('♥', 6)],
+        ['N', C('♣', 6)], ['W', C('♣', 8)], ['S', C('♣', 5)], ['E', C('♥', 10)],
+        ['W', C('♣', 7)], ['S', C('♣', 2)], ['E', C('♠', 14)], ['N', C('♠', 12)],
+        ['W', C('♣', 4)], ['S', C('♥', 11)], ['E', C('♦', 2)], ['N', C('♥', 14)],
+        ['W', C('♣', 11)], ['S', C('♥', 4)], ['E', C('♠', 13)], ['N', C('♦', 3)],
+      ]),
+      handCounts: { S: 3, E: 4, N: 4, W: 3 },
+      leaderSeat: 'W',
+    }));
+    expect(t10.card).toBe(C('♥', 2));
+    expect(t10.card).not.toBe(C('♦', 14));
+    expect(t10.reason).toContain('保留守羊控制张与高顶张');
+  });
+
+  it('does not donate an unlit transformer into an opponent full-red pile (deal 1_1_6 T4)', () => {
+    /*
+     * 1_1_6 第4墩：西家已收9张红桃，正领♥6 推进全红；北家末家缺♥，
+     * 手里持未亮的♣10变压器。实际北家把♣10垫进西家将翻正的红桃堆。
+     * 即使变压器未亮，进入全红×2堆同样会放大正分；全红未断时不送变压器。
+     */
+    const hand = [
+      C('♣', 10), C('♠', 14), C('♠', 3), C('♦', 5), C('♣', 8),
+      C('♣', 12), C('♣', 7), C('♦', 12), C('♦', 14), C('♦', 11),
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand,
+      legalCards: hand,
+      currentTrick: plays([['W', C('♥', 6)], ['S', C('♦', 9)], ['E', C('♥', 4)]]),
+      capturedCards: {
+        S: [],
+        E: [],
+        N: [],
+        W: [
+          C('♥', 11), C('♠', 12), C('♥', 10), C('♥', 8), C('♥', 14),
+          C('♣', 6), C('♥', 12), C('♥', 9), C('♥', 13), C('♣', 5),
+          C('♥', 5), C('♥', 3),
+        ],
+      },
+      litCards: [C('♠', 12), C('♦', 11)],
+      revealedLights: [
+        { card: C('♠', 12), seat: 'S', isAuto: false },
+        { card: C('♦', 11), seat: 'N', isAuto: false },
+      ],
+      teamScores: { A: -560, B: -640 },
+      roundNumber: 1,
+      dealNumber: 6,
+      trickNumber: 4,
+      firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'LED', '♦': 'NOT_LED', '♣': 'NOT_LED' },
+      playedCards: plays([
+        ['W', C('♥', 11)], ['S', C('♠', 12)], ['E', C('♥', 10)], ['N', C('♥', 8)],
+        ['W', C('♥', 14)], ['S', C('♣', 6)], ['E', C('♥', 12)], ['N', C('♥', 9)],
+        ['W', C('♥', 13)], ['S', C('♣', 5)], ['E', C('♥', 5)], ['N', C('♥', 3)],
+      ]),
+      handCounts: { S: 9, E: 9, N: 10, W: 9 },
+      leaderSeat: 'W',
+    }));
+    expect(decision.card).not.toBe(TRANSFORMER);
+    expect(decision.card).toBe(C('♠', 14));
+    expect(decision.reason).toContain('避免W家收全红');
+  });
+
+  it('leads the larger connected heart on the full-red finish (deals 1_1_6 T4 / 1_2_6 T5)', () => {
+    /*
+     * 全红收尾持♥7/♥6/♥2（外面红桃都压不过），实际两家都领♥6。
+     * P-51 相邻连张先出较大一张：先领♥7，再♥6，保留♥2 收尾；
+     * 全红/满贯路线的红桃也应按连张先大后小。
+     */
+    const deal116Hand = [
+      C('♥', 6), C('♥', 7), C('♥', 2), C('♠', 10), C('♣', 14),
+      C('♣', 2), C('♠', 8), C('♦', 7), C('♦', 10), C('♠', 11),
+    ];
+    const deal116 = choosePlayV15(context({
+      seat: 'W',
+      hand: deal116Hand,
+      legalCards: deal116Hand,
+      capturedCards: {
+        S: [],
+        E: [],
+        N: [],
+        W: [
+          C('♥', 11), C('♠', 12), C('♥', 10), C('♥', 8), C('♥', 14),
+          C('♣', 6), C('♥', 12), C('♥', 9), C('♥', 13), C('♣', 5),
+          C('♥', 5), C('♥', 3),
+        ],
+      },
+      litCards: [C('♠', 12), C('♦', 11)],
+      revealedLights: [
+        { card: C('♠', 12), seat: 'S', isAuto: false },
+        { card: C('♦', 11), seat: 'N', isAuto: false },
+      ],
+      teamScores: { A: -560, B: -640 },
+      roundNumber: 1,
+      dealNumber: 6,
+      trickNumber: 4,
+      firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'LED', '♦': 'NOT_LED', '♣': 'NOT_LED' },
+      playedCards: plays([
+        ['W', C('♥', 11)], ['S', C('♠', 12)], ['E', C('♥', 10)], ['N', C('♥', 8)],
+        ['W', C('♥', 14)], ['S', C('♣', 6)], ['E', C('♥', 12)], ['N', C('♥', 9)],
+        ['W', C('♥', 13)], ['S', C('♣', 5)], ['E', C('♥', 5)], ['N', C('♥', 3)],
+      ]),
+      handCounts: { S: 10, E: 10, N: 10, W: 10 },
+      leaderSeat: 'W',
+    }));
+    expect(deal116.card).toBe(C('♥', 7));
+    expect(deal116.reason).toContain('连张先出较大一张');
+
+    const deal126Hand = [
+      C('♥', 6), C('♥', 7), C('♣', 12), C('♣', 11), C('♣', 14),
+      C('♦', 3), C('♠', 11), C('♦', 9), C('♦', 13),
+    ];
+    const deal126 = choosePlayV15(context({
+      seat: 'W',
+      hand: deal126Hand,
+      legalCards: deal126Hand,
+      capturedCards: {
+        S: [],
+        E: [],
+        N: [],
+        W: [
+          C('♠', 10), C('♠', 6), C('♠', 14), C('♠', 9), C('♥', 11),
+          C('♥', 10), C('♥', 8), C('♥', 5), C('♥', 14), C('♥', 9),
+          C('♥', 4), C('♥', 12), C('♥', 13), C('♥', 3), C('♦', 11),
+          C('♥', 2),
+        ],
+      },
+      teamScores: { A: 120, B: -400 },
+      roundNumber: 2,
+      dealNumber: 6,
+      trickNumber: 5,
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'NOT_LED', '♣': 'NOT_LED' },
+      playedCards: plays([
+        ['E', C('♠', 10)], ['N', C('♠', 6)], ['W', C('♠', 14)], ['S', C('♠', 9)],
+        ['W', C('♥', 11)], ['S', C('♥', 10)], ['E', C('♥', 8)], ['N', C('♥', 5)],
+        ['W', C('♥', 14)], ['S', C('♥', 9)], ['E', C('♥', 4)], ['N', C('♥', 12)],
+        ['W', C('♥', 13)], ['S', C('♥', 3)], ['E', C('♦', 11)], ['N', C('♥', 2)],
+      ]),
+      handCounts: { S: 9, E: 9, N: 9, W: 9 },
+      leaderSeat: 'W',
+    }));
+    expect(deal126.card).toBe(C('♥', 7));
+    expect(deal126.reason).toContain('连张先出较大一张');
+  });
+
+  it('does not lead a key transformer to an opponent slam target (deal 1_2_6 T9)', () => {
+    /*
+     * 1_2_6 第9墩：西家已完成收红并转向满贯，剩下还缺的关键牌包括变压器。
+     * 北家领出持♣10/♦2/♠K/♣3/♦Q，实际北家把♣10领出去送给西家收满贯。
+     * 破坏满贯时应先领安全小牌脱手、保留大牌控制；不能把满贯目标还缺的
+     * 关键牌（猪/羊/变压器）领进其能收下的墩。
+     */
+    const hand = [C('♣', 10), C('♦', 2), C('♠', 13), C('♣', 3), C('♦', 12)];
+    const ctx = context({
+      seat: 'N',
+      hand,
+      legalCards: hand,
+      capturedCards: {
+        S: [],
+        E: [],
+        N: [C('♣', 11), C('♠', 7), C('♣', 6), C('♣', 13)],
+        W: [
+          C('♠', 10), C('♠', 6), C('♠', 14), C('♠', 9), C('♥', 11),
+          C('♥', 10), C('♥', 8), C('♥', 5), C('♥', 14), C('♥', 9),
+          C('♥', 4), C('♥', 12), C('♥', 13), C('♥', 3), C('♦', 11),
+          C('♥', 2), C('♥', 6), C('♣', 8), C('♦', 6), C('♠', 12),
+          C('♥', 7), C('♣', 7), C('♠', 2), C('♦', 4), C('♣', 12),
+          C('♣', 4), C('♣', 9), C('♣', 5),
+        ],
+      },
+      teamScores: { A: 120, B: -400 },
+      roundNumber: 2,
+      dealNumber: 6,
+      trickNumber: 9,
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'NOT_LED', '♣': 'LED' },
+      playedCards: plays([
+        ['E', C('♠', 10)], ['N', C('♠', 6)], ['W', C('♠', 14)], ['S', C('♠', 9)],
+        ['W', C('♥', 11)], ['S', C('♥', 10)], ['E', C('♥', 8)], ['N', C('♥', 5)],
+        ['W', C('♥', 14)], ['S', C('♥', 9)], ['E', C('♥', 4)], ['N', C('♥', 12)],
+        ['W', C('♥', 13)], ['S', C('♥', 3)], ['E', C('♦', 11)], ['N', C('♥', 2)],
+        ['W', C('♥', 6)], ['S', C('♣', 8)], ['E', C('♦', 6)], ['N', C('♠', 12)],
+        ['W', C('♥', 7)], ['S', C('♣', 7)], ['E', C('♠', 2)], ['N', C('♦', 4)],
+        ['W', C('♣', 12)], ['S', C('♣', 4)], ['E', C('♣', 9)], ['N', C('♣', 5)],
+        ['W', C('♣', 11)], ['S', C('♠', 7)], ['E', C('♣', 6)], ['N', C('♣', 13)],
+      ]),
+      handCounts: { S: 5, E: 5, N: 5, W: 5 },
+      leaderSeat: 'N',
+    });
+    const plan = buildTaskPlan(ctx);
+    const transformerEval = evaluateCardWithTaskPlan(ctx, TRANSFORMER, plan, true);
+    expect(transformerEval.reasons.join(' ')).toContain('不能把关键牌♣10领给满贯目标收走');
+
+    const decision = choosePlayV15(ctx);
+    expect(decision.card).toBe(C('♣', 3));
+    expect(decision.card).not.toBe(TRANSFORMER);
+    expect(decision.reason).toContain('先领安全小牌脱手，保留大牌控制');
+  });
+});
+
+describe('V1.5.14 reviewed diamond exit and spade signal (deal 1_1_6 (1), 2026-12-19)', () => {
+  const t1Played = plays([
+    ['N', C('♦', 14)], ['W', C('♦', 9)], ['S', C('♦', 11)], ['E', C('♦', 6)],
+  ]);
+  const t2Played = plays([
+    ['N', C('♣', 14)], ['W', C('♣', 11)], ['S', C('♣', 12)], ['E', C('♣', 9)],
+  ]);
+  const openingHand = [
+    C('♦', 14), C('♦', 10), C('♠', 7), C('♣', 14), C('♦', 4),
+    C('♠', 3), C('♣', 4), C('♥', 6), C('♥', 2), C('♦', 3),
+    C('♥', 13), C('♦', 13), C('♦', 8),
+  ];
+
+  it('keeps ♦A as the correct opening declaration', () => {
+    /*
+     * 1_1_6 (1) 第1墩：北家 ♦AK6张，首攻♦A 表示还有♦K 是正确的。
+     * 按无猪/无猪圈原则首攻♠示无困难也可行，但不要破坏既有的♦A示控开局。
+     */
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand: openingHand,
+      legalCards: openingHand,
+      capturedCards: { S: [], E: [], N: [], W: [] },
+      teamScores: { A: -230, B: -270 },
+      roundNumber: 1,
+      dealNumber: 6,
+      trickNumber: 1,
+      firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'NOT_LED' },
+      playedCards: [],
+      handCounts: { S: 13, E: 13, N: 13, W: 13 },
+      leaderSeat: 'N',
+    }));
+    expect(decision.card).toBe(C('♦', 14));
+    expect(decision.reason).toContain('领♦A示控后换门');
+  });
+
+  it('switches to ♣A instead of leading a second diamond after winning the sheep', () => {
+    /*
+     * 第1墩北家♦A 收下南家的羊♦J；第2墩若续领♦10，六张方片长套第二轮
+     * 很可能已有对手缺门，把猪/变/红桃垫进方片墩。正确打法是换门先拔♣A
+     * 示无困难。旧逻辑因 P-16 + P-03 给♦10 58 分、♣A 0 分，会继续打♦。
+     */
+    const hand = openingHand.filter((card) => card !== C('♦', 14));
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand,
+      legalCards: hand,
+      currentTrick: [],
+      capturedCards: {
+        S: [],
+        E: [],
+        N: [C('♦', 14), C('♦', 9), C('♦', 11), C('♦', 6)],
+        W: [],
+      },
+      teamScores: { A: -230, B: -270 },
+      roundNumber: 1,
+      dealNumber: 6,
+      trickNumber: 2,
+      firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'NOT_LED', '♦': 'LED', '♣': 'NOT_LED' },
+      playedCards: t1Played,
+      handCounts: { S: 12, E: 12, N: 12, W: 12 },
+      leaderSeat: 'N',
+    }));
+    expect(decision.card).toBe(C('♣', 14));
+    expect(cardSuit(decision.card)).toBe('♣');
+    expect(decision.reason).toContain('先拔♣A示无困难');
+    expect(decision.reason).toContain('不续领第二轮♦');
+  });
+
+  it('returns to a spade lead after cashing ♣A with no pig or pig pen', () => {
+    /*
+     * 接上面的正确路线：第2墩北家拔♣A，南家持♥A 顺势跟♣Q，北家收墩。
+     * 第3墩北家手里已无猪、也无猪圈（仅♠7/♠3），应回归基本原则领♠
+     * 表明自己没有困难；按同门两张先大后小领♠7，保留♠3脱手张与控制张。
+     * 不能让 P-03 再次把北家拉回方片。
+     */
+    const hand = openingHand.filter(
+      (card) => card !== C('♦', 14) && card !== C('♣', 14),
+    );
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand,
+      legalCards: hand,
+      currentTrick: [],
+      capturedCards: {
+        S: [],
+        E: [],
+        N: [...t1Played, ...t2Played].map((play) => play.card),
+        W: [],
+      },
+      teamScores: { A: -230, B: -270 },
+      roundNumber: 1,
+      dealNumber: 6,
+      trickNumber: 3,
+      firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'NOT_LED', '♦': 'LED', '♣': 'LED' },
+      playedCards: [...t1Played, ...t2Played],
+      handCounts: { S: 11, E: 11, N: 11, W: 11 },
+      leaderSeat: 'N',
+    }));
+    expect(decision.card).toBe(C('♠', 7));
+    expect(cardSuit(decision.card)).toBe('♠');
+    expect(decision.reason).toContain('回归基本原则');
+    expect(decision.reason).toContain('示无困难');
+    expect(decision.reason).toContain('S-01');
+  });
+
+  it('does not continue diamonds after the sheep even without ♣A', () => {
+    /*
+     * ♣A 不一定是固定路线：若北家首攻♦A 得羊后手里没有♣A，也不能因为
+     * P-03 长套建立继续打第二轮♦，应直接换到无猪/无猪圈的黑桃示无困难。
+     */
+    const hand = openingHand
+      .filter((card) => card !== C('♦', 14) && card !== C('♣', 14));
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand,
+      legalCards: hand,
+      currentTrick: [],
+      capturedCards: {
+        S: [],
+        E: [],
+        N: [C('♦', 14), C('♦', 9), C('♦', 11), C('♦', 6)],
+        W: [],
+      },
+      teamScores: { A: -230, B: -270 },
+      roundNumber: 1,
+      dealNumber: 6,
+      trickNumber: 2,
+      firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'NOT_LED', '♦': 'LED', '♣': 'NOT_LED' },
+      playedCards: t1Played,
+      handCounts: { S: 12, E: 12, N: 11, W: 12 },
+      leaderSeat: 'N',
+    }));
+    expect(decision.card).toBe(C('♠', 7));
+    expect(cardSuit(decision.card)).toBe('♠');
+    expect(decision.reason).toContain('不续领第二轮♦');
+  });
 });

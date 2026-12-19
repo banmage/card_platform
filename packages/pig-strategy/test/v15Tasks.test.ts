@@ -1675,7 +1675,7 @@ describe('V1.5 task planner', () => {
     );
   });
 
-  it('lets own ♥K/Q feed partner full red instead of marking it blocked by own hearts', () => {
+  it('does not treat a partner’s lit ♥A alone as a live full-red plan', () => {
     const hand = [C('♥', 13), C('♥', 12), C('♣', 4), C('♦', 5), C('♣', 7)];
     const ctx = context({
       seat: 'N',
@@ -1685,6 +1685,44 @@ describe('V1.5 task planner', () => {
         { seat: 'S', card: C('♠', 14) },
         { seat: 'E', card: C('♠', 4) },
       ],
+      trickNumber: 2,
+      leaderSeat: 'S',
+      litCards: [HEART_A, SHEEP],
+      revealedLights: [
+        { card: HEART_A, seat: 'S', isAuto: false },
+        { card: SHEEP, seat: 'S', isAuto: false },
+      ],
+      handCounts: { S: 12, E: 12, N: 5, W: 12 },
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'NOT_LED' },
+    });
+    const plan = buildTaskPlan(ctx);
+    expect(plan.partnerFullRed).toMatchObject({
+      status: 'ACTIVE',
+      relevant: false,
+      notCredible: true,
+    });
+    expect(plan.tasks.some((task) => task.kind === 'HELP_PARTNER_FULL_RED')).toBe(false);
+  });
+
+  it('lets own ♥K/Q feed partner full red once partner has real heart control', () => {
+    const hand = [C('♥', 13), C('♥', 12), C('♣', 4), C('♦', 5), C('♣', 7)];
+    const ctx = context({
+      seat: 'N',
+      hand,
+      legalCards: hand,
+      currentTrick: [
+        { seat: 'S', card: C('♠', 14) },
+        { seat: 'E', card: C('♠', 4) },
+      ],
+      capturedCards: {
+        S: [
+          C('♥', 2), C('♥', 3), C('♥', 4),
+          C('♥', 5), C('♥', 6), C('♥', 7),
+        ],
+        E: [],
+        N: [],
+        W: [],
+      },
       trickNumber: 2,
       leaderSeat: 'S',
       litCards: [HEART_A],
@@ -1733,6 +1771,12 @@ describe('V1.5 task planner', () => {
       hand,
       legalCards: hand,
       currentTrick: [{ seat: 'E', card: C('♠', 14) }],
+      capturedCards: {
+        S: [C('♥', 2), C('♥', 3), C('♥', 4), C('♥', 6)],
+        E: [],
+        N: [],
+        W: [],
+      },
       trickNumber: 2,
       leaderSeat: 'E',
       litCards: [HEART_A],
