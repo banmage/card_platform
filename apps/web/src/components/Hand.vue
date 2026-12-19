@@ -380,7 +380,6 @@ function cardTitle(card: CardCode): string {
 
 .card-slot.selected,
 .card-slot.light-selected {
-  z-index: 7;
   transform: translateY(-24px);
 }
 

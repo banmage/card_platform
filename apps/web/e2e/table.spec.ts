@@ -276,8 +276,15 @@ test.describe('phase-1 table vertical slice', () => {
     await page.getByRole('button', { name: '← 返回开局' }).click();
     await page.locator('.welcome-panel').getByRole('button', { name: '新建对局' }).click();
     await expect(page.locator('.card-table')).toBeVisible();
-    await expect(page.getByText('第 1 / 5 局')).toBeVisible();
-    await expect(page.getByText('亮牌阶段')).toBeVisible();
+    const header = page.locator('.header-match-info');
+    await expect(header).toContainText('第 1 盘');
+    await expect(header).toContainText('第 1 局');
+    await expect(header).toContainText('第 1 副');
+    await expect(header).toContainText('第 1 墩');
+    await expect(header).not.toContainText('/ 5');
+    await expect(header).not.toContainText('/ 20');
+    await expect(header).not.toContainText('V1.5');
+    await expect(page.locator('.lighting-submit')).toBeVisible();
     await expect(page.getByText('推荐', { exact: true })).toBeVisible();
 
     await expect(page).toHaveScreenshot('table-lighting.png', {
@@ -289,14 +296,14 @@ test.describe('phase-1 table vertical slice', () => {
   test('submits lighting and reaches the playing phase with a fixed seed', async ({ page }) => {
     await page.goto(`/?seed=${FIXED_SEED}`);
     await page.locator('.welcome-panel').getByRole('button', { name: '新建对局' }).click();
-    await expect(page.getByText('亮牌阶段')).toBeVisible();
+    await expect(page.locator('.lighting-submit')).toBeVisible();
     // Hidden lighting: no seat may expose a submission, a lit card or a card
     // back before the atomic reveal.
     await expect(page.locator('.seat-lit-cards')).toHaveCount(0);
     await expect(page.locator('.lit-card')).toHaveCount(0);
     await expect(page.getByText('已亮', { exact: true })).toHaveCount(0);
     await page.getByRole('button', { name: '不亮' }).click();
-    await expect(page.getByText('出牌阶段')).toBeVisible();
+    await expect(page.locator('.lighting-submit')).toHaveCount(0);
     // Wait until the AI turn loop settles on the human decision point; this
     // avoids capturing a transient trick while background plays are running.
     await expect(page.getByText(/轮到你出牌/)).toBeVisible();
@@ -316,18 +323,20 @@ test.describe('phase-1 table vertical slice', () => {
     await page.goto(`/?seed=${seed}`);
     await page.locator('.welcome-panel').getByRole('button', { name: '新建对局' }).click();
 
-    await expect(page.getByText('亮牌阶段')).toBeVisible();
+    await expect(page.locator('.lighting-submit')).toBeVisible();
     await expect(page.locator('.lighting-recommendation-grade')).toContainText(/^L-[SABCDV]$/);
     await expect(page.locator('.lighting-recommendation-heuristic')).toHaveText('启发式，未校准');
     const selectedLight = page.locator('.hand.pos-S .card-slot.light-selected');
     await expect(selectedLight).toHaveCount(1);
     await expect(selectedLight).toHaveAttribute('title', /羊/);
     await expect(selectedLight.locator('.card-flag')).toHaveText('亮');
+    await expect(selectedLight).toHaveCSS('transform', 'matrix(1, 0, 0, 1, 0, -24)');
+    await expect(selectedLight).toHaveCSS('z-index', '1');
     await expect(page.getByRole('button', { name: '提交亮牌' })).toBeVisible();
     await expect(page.locator('.lighting-skip')).toBeVisible();
 
     await page.getByRole('button', { name: '提交亮牌' }).click();
-    await expect(page.getByText('出牌阶段')).toBeVisible();
+    await expect(page.locator('.lighting-submit')).toHaveCount(0);
     await expect(page.getByText(/轮到你出牌/)).toBeVisible();
     await page.waitForTimeout(1_500);
 
@@ -343,13 +352,19 @@ test.describe('phase-1 table vertical slice', () => {
     await expect(tip.locator('.recommendation-tip-headline')).not.toBeEmpty();
     // 详细视角已移到「动态分析」弹窗，牌桌气泡只保留卡牌与一句结论。
     await expect(page.getByRole('button', { name: '动态分析' })).toBeVisible();
+
+    await recommended.locator('.pc').click({ position: { x: 24, y: 20 } });
+    const selectedPlay = page.locator('.hand.pos-S .card-slot.selected');
+    await expect(selectedPlay).toHaveCount(1);
+    await expect(selectedPlay).toHaveCSS('transform', 'matrix(1, 0, 0, 1, 0, -24)');
+    await expect(selectedPlay).toHaveCSS('z-index', '1');
   });
 
   test('opens the dynamic holding analysis during lighting', async ({ page }) => {
     const seed = '0'.repeat(62) + '23';
     await page.goto(`/?seed=${seed}`);
     await page.locator('.welcome-panel').getByRole('button', { name: '新建对局' }).click();
-    await expect(page.getByText('亮牌阶段')).toBeVisible();
+    await expect(page.locator('.lighting-submit')).toBeVisible();
 
     await page.getByRole('button', { name: '动态分析' }).click();
     await expect(page.getByRole('dialog', { name: '动态持牌分析' })).toBeVisible();
@@ -367,7 +382,7 @@ test.describe('phase-1 table vertical slice', () => {
   test('underlines a viewer-held key card in the card overview', async ({ page }) => {
     await page.goto(`/?seed=${FIXED_SEED}`);
     await page.locator('.welcome-panel').getByRole('button', { name: '新建对局' }).click();
-    await expect(page.getByText('亮牌阶段')).toBeVisible();
+    await expect(page.locator('.lighting-submit')).toBeVisible();
 
     await page.getByRole('button', { name: '动态分析' }).click();
     await expect(page.getByRole('dialog', { name: '动态持牌分析' })).toBeVisible();
@@ -384,9 +399,9 @@ test.describe('phase-1 table vertical slice', () => {
     const seed = '0'.repeat(62) + '23';
     await page.goto(`/?seed=${seed}`);
     await page.locator('.welcome-panel').getByRole('button', { name: '新建对局' }).click();
-    await expect(page.getByText('亮牌阶段')).toBeVisible();
+    await expect(page.locator('.lighting-submit')).toBeVisible();
     await page.getByRole('button', { name: '提交亮牌' }).click();
-    await expect(page.getByText('出牌阶段')).toBeVisible();
+    await expect(page.locator('.lighting-submit')).toHaveCount(0);
     await expect(page.getByText(/轮到你出牌/)).toBeVisible();
 
     await page.getByRole('button', { name: '动态分析' }).click();
@@ -707,7 +722,7 @@ test.describe('phase-1 table vertical slice', () => {
     });
 
     await expect(page.locator('.card-table')).toBeVisible();
-    await expect(page.getByText('亮牌阶段')).toBeVisible();
+    await expect(page.locator('.lighting-submit')).toBeVisible();
     // Hidden until the human completes the lighting phase, even though AI
     // seats have already submitted their imported lighting choices.
     await expect(page.locator('.seat-lit-cards')).toHaveCount(0);
@@ -715,7 +730,7 @@ test.describe('phase-1 table vertical slice', () => {
     await expect(page.locator('.hand.pos-S .card-slot.light-selected')).toHaveCount(2);
 
     await page.getByRole('button', { name: '提交亮牌' }).click();
-    await expect(page.getByText('出牌阶段')).toBeVisible();
+    await expect(page.locator('.lighting-submit')).toHaveCount(0);
 
     const southLit = page.locator('.seat-lit-cards[aria-label="S 家亮出的牌"]');
     const northLit = page.locator('.seat-lit-cards[aria-label="N 家亮出的牌"]');
@@ -796,7 +811,7 @@ test.describe('phase-1 table vertical slice', () => {
 
     // Replay runs the imported 52-card order at the reduced-motion cadence.
     await expect(page.locator('.deal-summary')).toBeVisible({ timeout: 15_000 });
-    await expect(page.locator('.header-phase')).toHaveText('本副结束');
+    await expect(page.locator('.header-match-info')).toContainText('第 13 墩');
     const position = page.locator('.trial-playback-position');
     await expect(position).toHaveText('52 / 52');
 
@@ -809,7 +824,7 @@ test.describe('phase-1 table vertical slice', () => {
 
     await page.getByRole('button', { name: '重打', exact: true }).click();
     await expect(page.locator('.deal-summary')).toHaveCount(0);
-    await expect(page.locator('.header-phase')).not.toHaveText('本副结束');
+    await expect(page.locator('.header-match-info')).not.toContainText('第 13 墩');
     await expect(page.locator('.score-board-current .score-value').nth(0)).toHaveText('0');
     await expect(page.locator('.score-board-current .score-value').nth(1)).toHaveText('0');
   });

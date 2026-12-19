@@ -515,15 +515,11 @@ const fourAiSeatHands = computed<Record<Seat, readonly CardCode[]>>(() => {
   };
   return { S: read('S'), E: read('E'), N: read('N'), W: read('W') };
 });
-const phaseLabel = computed(
-  () =>
-    ({
-      LIGHTING: '亮牌阶段',
-      PLAYING: '出牌阶段',
-      DEAL_END: '本副结束',
-      MATCH_END: '盘终结算',
-    })[gameState.value?.phase ?? 'LIGHTING'],
-);
+const currentTrickNumber = computed(() => {
+  const state = gameState.value;
+  if (!state) return 1;
+  return Math.min(Math.max(state.trickNumber, 1), 13);
+});
 const litCardCodes = computed(() => gameState.value?.litCards.map(({ card }) => card) ?? []);
 const autoLitCardCodes = computed(
   () => gameState.value?.litCards.filter(({ isAuto }) => isAuto).map(({ card }) => card) ?? [],
@@ -1544,17 +1540,9 @@ watch(singleLegalCardKey, () => {
         <strong class="header-match-number" :class="{ 'is-trial': trialMode }">
           {{ trialMode ? '试打' : `第 ${currentMatchNumber ?? 1} 盘` }}
         </strong>
-        <span class="header-info-divider" aria-hidden="true">·</span>
-        <template v-if="trialMode">
-          <strong>第 {{ gameState.roundNumber }} 局</strong>
-          <span>第 {{ gameState.dealNumber }} 副</span>
-        </template>
-        <template v-else>
-          <strong>第 {{ gameState.roundNumber }} / 5 局</strong>
-          <span>第 {{ gameState.dealNumber }} / {{ gameState.dealLimit }} 副</span>
-        </template>
-        <span class="header-phase">{{ phaseLabel }}</span>
-        <span class="header-message">{{ gameState.message }}</span>
+        <strong>第 {{ gameState.roundNumber }} 局</strong>
+        <span>第 {{ gameState.dealNumber }} 副</span>
+        <span>第 {{ currentTrickNumber }} 墩</span>
       </div>
       <div v-else-if="homeView !== 'play'" class="home-nav" aria-label="主页导航">
         <button

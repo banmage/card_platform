@@ -668,8 +668,7 @@ button:disabled {
   white-space: nowrap;
 }
 
-.header-match-info strong,
-.header-phase {
+.header-match-info strong {
   color: var(--felt);
   font-weight: 800;
 }
@@ -680,17 +679,6 @@ button:disabled {
   border: 1px solid #cfe0d4;
   border-radius: 999px;
   background: #eef6ea;
-}
-
-.header-info-divider {
-  flex: none;
-  color: #a6b3aa;
-}
-
-.header-message {
-  overflow: hidden;
-  color: var(--muted);
-  text-overflow: ellipsis;
 }
 
 .header-actions select {
