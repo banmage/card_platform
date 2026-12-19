@@ -259,7 +259,7 @@ function gradeSheepStructure(s: HandStructure): Graded {
  * enough because the short side suit gives a concrete "discard the sheep to
  * partner" window; five-card suits keep the stronger existing S/A grade.
  */
-function gradeSheep(s: HandStructure, exit: LightingExitEstimate): Graded {
+function gradeSheep(hand: readonly CardCode[], s: HandStructure, exit: LightingExitEstimate): Graded {
   const sideShortSuits = sideShortSuitsOf(s, '♦');
   if (
     s.diamonds >= 4 &&
@@ -284,6 +284,30 @@ function gradeSheep(s: HandStructure, exit: LightingExitEstimate): Graded {
         forcedReason,
         `可在我方赢墩时垫出羊，脱手概率${(exit.probability * 100).toFixed(0)}%`,
         ownerRule,
+      ],
+    };
+  }
+  /*
+   * 单缺三张羊（复盘 1_1_7）：♦Jxx 本身没有 ♦A/K/Q 羊圈，通常只是 C 档
+   * 投机；但旁门存在单张/缺门、且旁门有 A/K 控制（如 ♥K 单张）时，既可以
+   * 领单张红桃示短门，也可以在我方赢墩/对手领红桃时把 ♦J 垫出，形成具体
+   * 脱手窗口。与四张单缺羊同属“单缺可垫”口径，按强制亮处理，避免被
+   * OWN_BUFFER 的 C 档闸门拦下。
+   */
+  if (
+    s.diamonds === 3 &&
+    sideShortSuits.some((suit) => s.suitLengths[suit] === 1) &&
+    sideControlCount(hand, '♦') > 0 &&
+    exit.probability >= 0.5
+  ) {
+    return {
+      grade: 'A',
+      route: 'sellSheep',
+      mandatory: true,
+      reasons: [
+        `方块${s.diamonds}张含羊，旁门${sideShortSuitLabel(s, sideShortSuits)}可垫`,
+        `旁门有控制张，脱手概率${(exit.probability * 100).toFixed(0)}%`,
+        '牌桌口径：单缺三张羊且有旁门控制，强制亮羊',
       ],
     };
   }
@@ -488,6 +512,36 @@ function transformerNegativeGoods(hand: readonly CardCode[]): readonly CardCode[
 function gradeTransformer(hand: readonly CardCode[], s: HandStructure): Graded {
   const negatives = transformerNegativeGoods(hand);
   if (negatives.length > 0) {
+    /*
+     * 复盘 1_1_7：五张长梅 ♣AQ1085 含变帽，旁门单缺（♥K 单张）且仅有一张
+     * 负分困难张（♥K）。虽不满足 T1 的“无困难且♣≤3”，也不满足纯 T2 的
+     * “无困难”，但长梅提供了具体转出路线：单缺红桃可先领出/垫牌，梅花
+     * 长套的变帽只作控制而不是被迫自收。作为窄口径例外走 longTransformer
+     * 并强制亮；带猪、多张负分红桃或无旁门单缺时仍按 V 否决。
+     */
+    const singleNegativeHeart =
+      negatives.length === 1 &&
+      negatives[0] !== undefined &&
+      cardSuit(negatives[0]) === '♥';
+    const longClubException =
+      s.clubs >= 5 &&
+      (s.hasClubA || s.hasClubK) &&
+      hasSideControl(hand, '♣') &&
+      hasSideShortSuitExcluding(s, '♣') &&
+      singleNegativeHeart;
+    if (longClubException) {
+      return {
+        grade: 'A',
+        route: 'longTransformer',
+        mandatory: true,
+        reasons: [
+          `梅花${s.clubs}张含变帽，旁门单缺且仅一张负分困难张${cardLabel(negatives[0])}`,
+          '长梅与单缺旁门提供转出/脱手路线，自收×4风险可控',
+          '牌桌口径：单负张长梅单缺，强制亮变',
+        ],
+        riskWarnings: ['SELF_CAPTURE_X4_RISK'],
+      };
+    }
     return {
       grade: 'V',
       route: 'none',
@@ -915,7 +969,7 @@ function gradeFor(
       };
     }
   } else if (card === SHEEP) {
-    base = gradeSheep(s, exit);
+    base = gradeSheep(hand, s, exit);
   } else if (card === TRANSFORMER) {
     base = gradeTransformer(hand, s);
   } else {

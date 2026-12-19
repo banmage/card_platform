@@ -81,6 +81,16 @@ export interface PlanTask {
   readonly dynamicReason?: string;
 }
 
+export interface PartnerFullRedFacts {
+  readonly status: TaskStatus;
+  readonly probability: number;
+  readonly captured: number;
+  readonly relevant: boolean;
+  readonly blockedByOwnHearts: boolean;
+  readonly blockedByOurHeartA: boolean;
+  readonly notCredible: boolean;
+}
+
 export interface TaskPlan {
   readonly seat: Seat;
   readonly partner: Seat;
@@ -91,6 +101,8 @@ export interface TaskPlan {
   readonly resolved: readonly PlanTask[];
   readonly top: PlanTask | null;
   readonly remainingTricks: number;
+  /** Public partner full-red assessment, exposed for heart-protection bias. */
+  readonly partnerFullRed: PartnerFullRedFacts;
   readonly heartsBySeat: Readonly<Record<Seat, readonly CardCode[]>>;
   readonly capturedBySeat: Readonly<Record<Seat, readonly CardCode[]>>;
   readonly lightsBySeat: Readonly<Record<Seat, readonly CardCode[]>>;
@@ -669,9 +681,20 @@ function fullRedFacts(
     target !== seat &&
     isTeammate(seat, target) &&
     unseenHearts <= ownHandHearts.length;
+  /*
+   * 同伴持有已亮或已收的 ♥A 时，己方手里的 ♥K/♥Q 等大红桃不再是全红
+   * 阻挡张：同伴的 ♥A 既能压住它们，也能在旁门赢墩上接走它们。尤其
+   * 己方只有 ♥KQ 双张时，应保留并尽量垫给同伴，而不是据此把同伴全红
+   * 判成“概率极低”。
+   */
+  const partnerHasHeartAce =
+    target !== seat &&
+    isTeammate(seat, target) &&
+    (litHeartA || heartsBySeat[target].includes(HEART_A));
   const blockedByOwnHearts =
     target !== seat &&
     isTeammate(seat, target) &&
+    !partnerHasHeartAce &&
     ownHighHearts >= 2 &&
     targetHighHearts <= 1 &&
     !ownHeartsAreFeedable;
@@ -1329,6 +1352,15 @@ export function buildTaskPlan(context: PlayDecisionContext): TaskPlan {
     resolved,
     top,
     remainingTricks,
+    partnerFullRed: {
+      status: partnerFullRed.status,
+      probability: partnerFullRed.probability,
+      captured: partnerFullRed.captured,
+      relevant: partnerFullRed.relevant,
+      blockedByOwnHearts: partnerFullRed.blockedByOwnHearts,
+      blockedByOurHeartA: partnerFullRed.blockedByOurHeartA,
+      notCredible: partnerFullRed.notCredible,
+    },
     heartsBySeat,
     capturedBySeat: context.capturedCards,
     lightsBySeat,

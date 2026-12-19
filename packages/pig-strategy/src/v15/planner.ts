@@ -23,9 +23,12 @@ import {
   isTeammate,
   knownPlayedSet,
   knownTrickWinner,
+  canUnseenCardBeat,
   observedPlays,
   offSuitThrowInThreats,
   originalHandSpadeCount,
+  partnerPubliclyVoidOrEmptied,
+  partnerShortSuitProfile,
   projectTrickWinner,
   projectedSeatScore,
   shownSuitCount,
@@ -380,6 +383,19 @@ export const TASK_SCORE = {
   PARTNER_INTENT_SHEEP_CLEAR_BOSS: 80,
   PARTNER_INTENT_SHEEP_NONBOSS: -80,
   PARTNER_INTENT_VOID_GOODS: 90,
+  /** 同伴首次非黑桃首引读作短套，打光后领小牌让其垫卖货。 */
+  PARTNER_INTENT_SHORT_EMPTY_LOW: 150,
+  /** 已无小牌时改领该门大牌，让同伴垫出次短花色。 */
+  PARTNER_INTENT_SHORT_BIG_TO_SECOND: 150,
+  /** 同伴次短花色打光后，领该门小牌给其卖货。 */
+  PARTNER_INTENT_SECOND_SHORT_LOW: 140,
+  /** 同伴亮羊且短套打光，用公开最大张领该门让同伴垫羊。 */
+  PARTNER_INTENT_SHEEP_VOID_BOSS: 200,
+  PARTNER_INTENT_SHEEP_VOID_NONBOSS: -140,
+  /** 同伴仍可能收全红时把红桃喂给同伴（含 ♥KQ 双张垫出）。 */
+  PARTNER_FULL_RED_HEART_TO_PARTNER: 150,
+  /** 己方红桃超过3张且同伴仍可能全红时，更不随意把红桃垫给敌方。 */
+  PARTNER_FULL_RED_MANY_HEARTS_PROTECT: -100,
 
   /** Lost trick while partner still owns a lit sheep: keep the boss for later. */
   PARTNER_SHEEP_PRESERVE_LOW: 110,
@@ -597,6 +613,10 @@ function partnerLitSheep(plan: TaskPlan): boolean {
   return plan.lightsBySeat[plan.partner].includes(SHEEP) && plan.sheepOwner === null;
 }
 
+function partnerLitSheepUnclaimed(plan: TaskPlan): boolean {
+  return plan.lightsBySeat[plan.partner].includes(SHEEP) && plan.sheepOwner === null;
+}
+
 type SheepShedRoute = {
   readonly card: CardCode;
   readonly confidence: 'guaranteed' | 'likely';
@@ -622,6 +642,15 @@ function sheepShedStatusForLead(
   const suit = cardSuit(lead);
   if (suit === '♦') {
     // Partner must follow diamonds because it still holds the sheep.
+    return 'guaranteed';
+  }
+  const shortProfile = partnerShortSuitProfile(context, plan.partner);
+  if (
+    shortProfile !== null &&
+    shortProfile.suit === suit &&
+    shortProfile.emptied
+  ) {
+    // 同伴首次非黑桃短套已公开打光：用公开最大张领该门，让同伴垫亮羊。
     return 'guaranteed';
   }
   const unseen = unseenSuitCards(suit, hand, known);
@@ -1198,7 +1227,8 @@ function taskBias(
         const suit = cardSuit(card);
         if (
           partnerNegativeGoods.length > 0 &&
-          shownVoidIn(context, partner, suit)
+          partnerPubliclyVoidOrEmptied(context, partner, suit) &&
+          canUnseenCardBeat(card, context, knownPlayed)
         ) {
           const suitRanks = context.hand
             .filter((held) => cardSuit(held) === suit)
@@ -2497,11 +2527,15 @@ function partnerIntentBias(
 ): { score: number; reason: string | null } {
   if (!leading) return { score: 0, reason: null };
 
+  const seat = context.seat;
   const partner = plan.partner;
   const partnerLights = plan.lightsBySeat[partner];
+  const ownLights = plan.lightsBySeat[seat];
   const partnerLitPig = partnerLights.includes(PIG);
   const partnerLitHeart = partnerLights.includes(HEART_A);
-  const partnerLitSheep = partnerLights.includes(SHEEP);
+  const partnerLitSheep = partnerLitSheepUnclaimed(plan);
+  const partnerPigUnclaimed = partnerLitPig && plan.pigOwner === null;
+  const ownLitSheep = ownLights.includes(SHEEP) && plan.sheepOwner === null;
   const lit = new Set(context.litCards);
   const suit = cardSuit(card);
   const leads = partnerLeads(context, partner);
@@ -2509,6 +2543,18 @@ function partnerIntentBias(
   const knownPlayed = knownPlayedSet(context.playedCards ?? [], context.capturedCards);
   const reasons: string[] = [];
   let score = 0;
+
+  /*
+   * 同伴亮猪时不要主动领黑桃，避免替同伴把猪收过来；唯一例外是自己亮羊、
+   * 黑桃为不超过2张的短套，想让同伴用黑桃领羊。
+   */
+  if (partnerPigUnclaimed && suit === '♠') {
+    const ownSpades = suitLength(context.hand, '♠');
+    if (!(ownLitSheep && ownSpades <= 2)) {
+      score += TASK_SCORE.OPENING_PARTNER_PIG_SPADE;
+      reasons.push('同伴亮猪：不主动领黑桃，避免替同伴收猪');
+    }
+  }
 
   if (
     partnerLitPig &&
@@ -2550,6 +2596,78 @@ function partnerIntentBias(
     );
   }
 
+  /*
+   * P-71 同伴短套卖货路线。同伴首次上手不领黑桃而改领其他花色，通常表示
+   * 该门是单张/双张（少数三张），可能有猪或猪圈；同门先大后小为偶数张，
+   * 先小后大为奇数张。短套打光后：
+   * - 自己有小牌则领最小牌让对手收墩、同伴垫货；
+   * - 已无小牌则领该门大牌，让同伴垫出次短花色，之后从次短花色卖货；
+   * - 同伴亮羊时用公开最大张领该门，让同伴把亮羊垫进我方赢墩。
+   */
+  const shortProfile = partnerShortSuitProfile(context, partner);
+  if (
+    shortProfile !== null &&
+    !(partnerLitSheep && shortProfile.suit === '♦')
+  ) {
+    const shortSuit = shortProfile.suit;
+    const shortEmpty = shortProfile.emptied;
+    if (shortEmpty && suit === shortSuit) {
+      const ranks = context.hand
+        .filter((held) => cardSuit(held) === shortSuit)
+        .map((held) => cardRank(held));
+      if (partnerLitSheep) {
+        if (isPubliclyHighestRemaining(card, knownPlayed)) {
+          score += TASK_SCORE.PARTNER_INTENT_SHEEP_VOID_BOSS;
+          reasons.push(`同伴亮羊且${shortSuit}短套打光：用公开最大张领${shortSuit}让同伴垫羊`);
+        } else {
+          score += TASK_SCORE.PARTNER_INTENT_SHEEP_VOID_NONBOSS;
+          reasons.push(`同伴亮羊且${shortSuit}短套打光：不用非最大${shortSuit}领羊，改用大牌`);
+        }
+      } else if (ranks.length > 0) {
+        const lowestRank = Math.min(...ranks);
+        const highestRank = Math.max(...ranks);
+        const hasSmall = ranks.some((entry) => entry <= 10);
+        if (
+          hasSmall &&
+          cardRank(card) === lowestRank &&
+          canUnseenCardBeat(card, context, knownPlayed)
+        ) {
+          score += TASK_SCORE.PARTNER_INTENT_SHORT_EMPTY_LOW;
+          reasons.push(
+            `同伴${shortSuit}短套已打光（${shortProfile.parity === 'EVEN' ? '偶数' : shortProfile.parity === 'ODD' ? '奇数' : '未知'}张信号）：领最小${shortSuit}给其垫货`,
+          );
+        } else if (!hasSmall && cardRank(card) === highestRank) {
+          score += TASK_SCORE.PARTNER_INTENT_SHORT_BIG_TO_SECOND;
+          reasons.push(
+            `同伴${shortSuit}短套已打光且己方无小${shortSuit}：领大牌${cardLabel(card)}让同伴垫出次短花色${shortProfile.secondShortSuit ?? ''}`,
+          );
+        }
+      }
+    }
+    if (
+      shortEmpty &&
+      shortProfile.secondShortSuit !== null &&
+      shortProfile.secondShortEmptied &&
+      suit === shortProfile.secondShortSuit
+    ) {
+      const secondSuit = shortProfile.secondShortSuit;
+      const ranks = context.hand
+        .filter((held) => cardSuit(held) === secondSuit)
+        .map((held) => cardRank(held));
+      if (ranks.length > 0) {
+        if (partnerLitSheep) {
+          if (isPubliclyHighestRemaining(card, knownPlayed)) {
+            score += TASK_SCORE.PARTNER_INTENT_SHEEP_VOID_BOSS * 0.8;
+            reasons.push(`同伴亮羊且次短${secondSuit}已打光：用公开最大张领羊`);
+          }
+        } else if (cardRank(card) === Math.min(...ranks)) {
+          score += TASK_SCORE.PARTNER_INTENT_SECOND_SHORT_LOW;
+          reasons.push(`同伴次短${secondSuit}已打光：领最小${secondSuit}给同伴卖货`);
+        }
+      }
+    }
+  }
+
   return score === 0
     ? { score: 0, reason: null }
     : { score, reason: reasons.join('；') };
@@ -2583,10 +2701,6 @@ function openingBias(
     ) {
       score += TASK_SCORE.OPENING_PARTNER_PIG_LONG_MIDDLE;
       reasons.push('开局：同伴亮猪，领最长花色中间张，靠长套小牌卖猪');
-    }
-    if (suit === '♠') {
-      score += TASK_SCORE.OPENING_PARTNER_PIG_SPADE;
-      reasons.push('开局：同伴亮猪，首轮不主动领黑桃，避免替同伴收猪');
     }
   }
 
@@ -3118,6 +3232,45 @@ export function evaluateCardWithTaskPlan(
   ) {
     score += TASK_SCORE.PARTNER_PLAN_SUIT_OVERTAKE;
     reasons.push('任务：同伴正在收全红/满贯，不能反超同伴已经稳赢的非计分墩');
+  }
+
+  /*
+   * 同伴仍可能收全红时，不随意把红桃垫给敌方（尤其己方红桃超过3张时），
+   * 同时支持把红桃（含 ♥KQ 双张）垫给同伴继续全红。
+   */
+  const partnerFullRedLive =
+    plan.partnerFullRed.status === 'ACTIVE' &&
+    !plan.partnerFullRed.notCredible;
+  if (partnerFullRedLive && !facts.leading && cardSuit(card) === '♥') {
+    const hasPartnerHeartTask = plan.tasks.some(
+      (task) =>
+        task.kind === 'HELP_PARTNER_FULL_RED' ||
+        task.kind === 'HELP_PARTNER_SLAM',
+    );
+    const ownHeartCount = suitLength(context.hand, '♥');
+    if (
+      facts.winner !== null &&
+      !isTeammate(context.seat, facts.winner) &&
+      !hasPartnerHeartTask
+    ) {
+      score += TASK_SCORE.PARTNER_FULL_RED_HEART_TO_OPPONENT;
+      reasons.push('任务：同伴仍可能收全红，不把红桃垫给敌方');
+    }
+    if (
+      facts.winner !== null &&
+      !isTeammate(context.seat, facts.winner) &&
+      ownHeartCount > 3
+    ) {
+      score += TASK_SCORE.PARTNER_FULL_RED_MANY_HEARTS_PROTECT;
+      reasons.push('任务：己方红桃超过3张且同伴仍可能收全红，保留红桃');
+    }
+    if (
+      facts.winner !== null &&
+      facts.winner === plan.partner
+    ) {
+      score += TASK_SCORE.PARTNER_FULL_RED_HEART_TO_PARTNER;
+      reasons.push('任务：同伴仍可能收全红，把红桃垫给同伴');
+    }
   }
 
   const opening = openingBias(context, plan, card);

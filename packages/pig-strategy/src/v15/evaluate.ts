@@ -707,6 +707,224 @@ export function shownVoidIn(
   return false;
 }
 
+export type SuitParity = 'EVEN' | 'ODD' | 'UNKNOWN';
+
+export interface PartnerShortSuitProfile {
+  /** Suit of partner's first lead when it was not a spade lead. */
+  readonly suit: Suit;
+  readonly firstLead: CardCode;
+  /** Public cards partner has shown in `suit`, in play order. */
+  readonly shownCards: readonly CardCode[];
+  readonly shownCount: number;
+  /** 先大后小 = EVEN, 先小后大 = ODD. */
+  readonly parity: SuitParity;
+  /** Short-suit estimate: even -> 2, odd -> 3; 2 when not yet readable. */
+  readonly inferredLength: number;
+  /** Partner has publicly emptied the short suit. */
+  readonly emptied: boolean;
+  /** Public discard / expected-shortest other suit for the big-card route. */
+  readonly secondShortSuit: Suit | null;
+  readonly secondShortEmptied: boolean;
+}
+
+/** Completed and current leads in public play order. */
+export function publicLeads(context: PlayDecisionContext): readonly TrickPlay[] {
+  return observedPlays(context).filter((_, index) => index % 4 === 0);
+}
+
+/** Public plays by one seat in one suit, in chronological order. */
+export function seatSuitPlays(
+  context: PlayDecisionContext,
+  seat: Seat,
+  suit: Suit,
+): readonly TrickPlay[] {
+  return observedPlays(context).filter(
+    (play) => play.seat === seat && cardSuit(play.card) === suit,
+  );
+}
+
+/**
+ * Count-parity signal from the first two public cards of a suit: leading or
+ * playing the larger card first signals an even count, the smaller first an
+ * odd count. It is a public read, not a hidden-hand assumption.
+ */
+export function suitCountParity(cards: readonly CardCode[]): SuitParity {
+  if (cards.length < 2) return 'UNKNOWN';
+  const first = cardRank(cards[0]);
+  const second = cardRank(cards[1]);
+  if (first === second) return 'UNKNOWN';
+  return first > second ? 'EVEN' : 'ODD';
+}
+
+/**
+ * Public plays by `seat` in `suit`, paired with whether the play was a lead
+ * or follow in that suit (as opposed to an off-suit discard). A 2 discarded
+ * off-suit is not evidence that the discarded suit itself is now empty.
+ */
+function seatSuitObservations(
+  context: PlayDecisionContext,
+  seat: Seat,
+  suit: Suit,
+): readonly { readonly card: CardCode; readonly inSuit: boolean }[] {
+  const plays = observedPlays(context);
+  const observations: { card: CardCode; inSuit: boolean }[] = [];
+  for (let index = 0; index < plays.length; index += 1) {
+    const play = plays[index];
+    if (play.seat !== seat || cardSuit(play.card) !== suit) continue;
+    const trickStart = index - (index % 4);
+    const lead = plays[trickStart];
+    const inSuit = lead !== undefined && cardSuit(lead.card) === suit;
+    observations.push({ card: play.card, inSuit });
+  }
+  return observations;
+}
+
+/**
+ * True when public facts prove (or, for the short-suit convention, strongly
+ * signal) that `seat` has emptied `suit`: a shown void, a 2 as the last
+ * in-suit public card, or the shown in-suit count reaching the
+ * parity-inferred length.
+ */
+export function seatEmptiedSuit(
+  context: PlayDecisionContext,
+  seat: Seat,
+  suit: Suit,
+): boolean {
+  if (shownVoidIn(context, seat, suit)) return true;
+  const observations = seatSuitObservations(context, seat, suit);
+  const inSuit = observations.filter((entry) => entry.inSuit);
+  if (inSuit.length === 0) return false;
+  if (cardRank(inSuit[inSuit.length - 1].card) === 2) return true;
+  const parity = suitCountParity(inSuit.map((entry) => entry.card));
+  if (parity === 'EVEN' && inSuit.length >= 2) return true;
+  if (parity === 'ODD' && inSuit.length >= 3) return true;
+  return inSuit.length >= 3;
+}
+
+/** True when an unseen card outside our hand can still beat `card`. */
+export function canUnseenCardBeat(
+  card: CardCode,
+  context: PlayDecisionContext,
+  knownPlayed: ReadonlySet<CardCode>,
+): boolean {
+  const suit = cardSuit(card);
+  const rank = cardRank(card);
+  return unseenSuitCards(suit, context.hand, knownPlayed)
+    .some((unseen) => cardRank(unseen) > rank);
+}
+
+/**
+ * P-71 同伴首次上手非黑桃首引：读取同伴短套、张数奇偶、是否打光以及
+ * 次短花色。只读取公开出牌，不查看隐藏手牌。
+ */
+export function partnerShortSuitProfile(
+  context: PlayDecisionContext,
+  partner: Seat,
+): PartnerShortSuitProfile | null {
+  const leads = observedPlays(context).filter(
+    (play, index) => index % 4 === 0 && play.seat === partner,
+  );
+  const first = leads[0];
+  if (first === undefined) return null;
+  const suit = cardSuit(first.card);
+  if (suit === '♠') return null;
+
+  const plays = seatSuitPlays(context, partner, suit);
+  const cards = plays.map((play) => play.card);
+  const inSuitCards = seatSuitObservations(context, partner, suit)
+    .filter((entry) => entry.inSuit)
+    .map((entry) => entry.card);
+  const parity = suitCountParity(inSuitCards);
+  const inferredLength = parity === 'ODD' ? 3 : parity === 'EVEN' ? 2 : 2;
+  const emptied = seatEmptiedSuit(context, partner, suit);
+
+  /*
+   * Prefer a suit partner has actually discarded while void: that is the
+   * public second-short signal created after the first short suit is emptied.
+   * Otherwise estimate the shortest remaining suit from unseen cards and our
+   * own hand without assuming any hidden distribution.
+   */
+  const knownPlayed = knownPlayedSet(context.playedCards ?? [], context.capturedCards);
+  const voidDiscardCounts = new Map<Suit, number>();
+  const observed = observedPlays(context);
+  for (let index = 0; index + 1 < observed.length; index += 4) {
+    const leadSuit = cardSuit(observed[index].card);
+    for (let offset = 1; offset < 4 && index + offset < observed.length; offset += 1) {
+      const play = observed[index + offset];
+      if (play.seat !== partner) continue;
+      if (cardSuit(play.card) === leadSuit) continue;
+      const discardSuit = cardSuit(play.card);
+      if (discardSuit === suit) continue;
+      voidDiscardCounts.set(
+        discardSuit,
+        (voidDiscardCounts.get(discardSuit) ?? 0) + 1,
+      );
+    }
+  }
+  let secondShortSuit: Suit | null = null;
+  let bestDiscardCount = 0;
+  for (const [candidate, count] of voidDiscardCounts) {
+    if (count > bestDiscardCount) {
+      secondShortSuit = candidate;
+      bestDiscardCount = count;
+    }
+  }
+  if (secondShortSuit === null) {
+    const partnerShown = observed.filter((play) => play.seat === partner).length;
+    const partnerRemaining =
+      context.handCounts?.[partner] ?? Math.max(0, 13 - partnerShown);
+    const totalUnseen = (['♠', '♥', '♦', '♣'] as const).reduce(
+      (total, entry) => total + unseenSuitCards(entry, context.hand, knownPlayed).length,
+      0,
+    );
+    let shortestEstimate = Number.POSITIVE_INFINITY;
+    for (const candidate of ['♠', '♥', '♦', '♣'] as const) {
+      if (candidate === suit) continue;
+      const shown = seatSuitPlays(context, partner, candidate).length;
+      const unseen = unseenSuitCards(candidate, context.hand, knownPlayed).length;
+      const estimate = shown + (
+        totalUnseen <= 0 ? 0 : (partnerRemaining * unseen) / totalUnseen
+      );
+      if (estimate < shortestEstimate) {
+        shortestEstimate = estimate;
+        secondShortSuit = candidate;
+      }
+    }
+  }
+
+  return {
+    suit,
+    firstLead: first.card,
+    shownCards: cards,
+    shownCount: cards.length,
+    parity,
+    inferredLength,
+    emptied,
+    secondShortSuit,
+    secondShortEmptied: secondShortSuit !== null &&
+      seatEmptiedSuit(context, partner, secondShortSuit),
+  };
+}
+
+/**
+ * Shown void or publicly emptied short suit: safe void-like target for
+ * shedding. Only the partner's first-lead short suit (or its publicly emptied
+ * second-short suit) is treated as emptied here; a bare 2 discard in another
+ * suit remains a soft signal handled by partnerIntentBias.
+ */
+export function partnerPubliclyVoidOrEmptied(
+  context: PlayDecisionContext,
+  partner: Seat,
+  suit: Suit,
+): boolean {
+  if (shownVoidIn(context, partner, suit)) return true;
+  const profile = partnerShortSuitProfile(context, partner);
+  if (profile === null) return false;
+  if (profile.suit === suit) return profile.emptied;
+  if (profile.secondShortSuit === suit) return profile.secondShortEmptied;
+  return false;
+}
+
 /**
  * A diamond strictly above the sheep that is still the highest unseen diamond.
  * Such a card is a live control: wasting it while the lit sheep is unclaimed

@@ -1274,6 +1274,142 @@ describe('V1.5.2 convention and discipline regressions', () => {
     ])).toBe('S');
   });
 
+  it('opens with a spade instead of clubs for 1_1_7 North after lighting ♣10 and ♦J', () => {
+    /*
+     * Deal 1_1_7 North: ♠10543 ♥K ♦J63 ♣AQ1085, scores {A:-720,B:-720},
+     * opening leader with no ♠Q and no ♠A/K pig pen. P-01 branch C used to
+     * treat OWN_BUFFER as danger and suppress branch A, so North led ♣Q into
+     * the long club suit. With own lights still in hand, branch A must still
+     * fire: own lit cards are not "外部亮牌" and must not block the spade
+     * opening declaration.
+     */
+    const hand = [
+      C('♠', 10), C('♠', 5), C('♠', 4), C('♠', 3),
+      C('♥', 13),
+      C('♦', 11), C('♦', 6), C('♦', 3),
+      C('♣', 14), C('♣', 12), C('♣', 10), C('♣', 8), C('♣', 5),
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand,
+      legalCards: hand,
+      litCards: [SHEEP, TRANSFORMER],
+      revealedLights: [
+        { card: SHEEP, seat: 'N', isAuto: false },
+        { card: TRANSFORMER, seat: 'N', isAuto: false },
+      ],
+      teamScores: { A: -720, B: -720 },
+      roundNumber: 1,
+      dealNumber: 7,
+      trickNumber: 1,
+      playedCards: [],
+      handCounts: { S: 13, E: 13, N: 13, W: 13 },
+      leaderSeat: 'N',
+      lightingStatus: [
+        { seat: 'S', submitted: true, count: 0 },
+        { seat: 'E', submitted: true, count: 0 },
+        { seat: 'N', submitted: true, count: 2 },
+        { seat: 'W', submitted: true, count: 0 },
+      ],
+    }));
+    expect(decision.card).toBe(C('♠', 10));
+    expect(cardSuit(decision.card)).toBe('♠');
+    expect(decision.card).not.toBe(TRANSFORMER);
+    expect(decision.reason).toContain('P-01 分支A');
+    expect(decision.reason).toContain('S-01');
+  });
+
+  it('does not drop the lit ♣10 on the 1_1_7 club continuation (T3/T4)', () => {
+    /*
+     * Follow the fixed 1_1_7 opening: T1 ♠10 wins, T2 ♣Q wins, T3 North
+     * leads ♣8 instead of cashing/dropping the lit ♣10 so East’s ♣J takes the
+     * trick. On T4 East leads ♣2 and North, holding ♣A/10/5, must play ♣5
+     * under partner South’s ♣K instead of overtaking with ♣A or dumping the
+     * lit ♣10, leaving West’s ♥A with South rather than swallowing it.
+     */
+    const lights = [SHEEP, TRANSFORMER];
+    const revealedLights = [
+      { card: SHEEP, seat: 'N' as const, isAuto: false },
+      { card: TRANSFORMER, seat: 'N' as const, isAuto: false },
+    ];
+    const opens = plays([
+      ['N', C('♠', 10)], ['W', C('♠', 8)],
+      ['S', C('♠', 9)], ['E', C('♠', 7)],
+      ['N', C('♣', 12)], ['W', C('♣', 9)],
+      ['S', C('♣', 4)], ['E', C('♣', 6)],
+    ]);
+    const t3Hand = [
+      C('♣', 14), C('♣', 10), C('♠', 4), C('♥', 13), C('♠', 3), C('♦', 3),
+      C('♠', 5), C('♣', 5), C('♦', 6), C('♦', 11), C('♣', 8),
+    ];
+    const lightsStatus = [
+      { seat: 'S' as const, submitted: true, count: 0 },
+      { seat: 'E' as const, submitted: true, count: 0 },
+      { seat: 'N' as const, submitted: true, count: 2 },
+      { seat: 'W' as const, submitted: true, count: 0 },
+    ];
+    const t3 = choosePlayV15(context({
+      seat: 'N',
+      hand: t3Hand,
+      legalCards: t3Hand,
+      litCards: lights,
+      revealedLights,
+      teamScores: { A: -720, B: -720 },
+      roundNumber: 1,
+      dealNumber: 7,
+      trickNumber: 3,
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'LED' },
+      playedCards: opens,
+      capturedCards: {
+        S: [],
+        E: [],
+        N: [C('♠', 10), C('♠', 8), C('♠', 9), C('♠', 7), C('♣', 12), C('♣', 9), C('♣', 4), C('♣', 6)],
+        W: [],
+      },
+      handCounts: { S: 11, E: 11, N: 11, W: 11 },
+      leaderSeat: 'N',
+      lightingStatus: lightsStatus,
+    }));
+    expect(t3.card).toBe(C('♣', 8));
+    expect(t3.card).not.toBe(TRANSFORMER);
+
+    const t3Trick = plays([
+      ['N', C('♣', 8)], ['W', C('♣', 7)],
+      ['S', C('♣', 3)], ['E', C('♣', 11)],
+    ]);
+    const t4Hand = [
+      C('♣', 14), C('♣', 10), C('♠', 4), C('♥', 13), C('♠', 3), C('♦', 3),
+      C('♠', 5), C('♣', 5), C('♦', 6), C('♦', 11),
+    ];
+    const t4TrickLead = plays([['E', C('♣', 2)]]);
+    const t4 = choosePlayV15(context({
+      seat: 'N',
+      hand: t4Hand,
+      legalCards: [C('♣', 14), C('♣', 10), C('♣', 5)],
+      litCards: lights,
+      revealedLights,
+      teamScores: { A: -720, B: -720 },
+      roundNumber: 1,
+      dealNumber: 7,
+      trickNumber: 4,
+      currentTrick: t4TrickLead,
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'LED' },
+      playedCards: [...opens, ...t3Trick, ...t4TrickLead],
+      capturedCards: {
+        S: [],
+        E: [C('♣', 8), C('♣', 7), C('♣', 3), C('♣', 11)],
+        N: [C('♠', 10), C('♠', 8), C('♠', 9), C('♠', 7), C('♣', 12), C('♣', 9), C('♣', 4), C('♣', 6)],
+        W: [],
+      },
+      handCounts: { S: 10, E: 10, N: 10, W: 10 },
+      leaderSeat: 'E',
+      lightingStatus: lightsStatus,
+    }));
+    expect(t4.card).toBe(C('♣', 5));
+    expect(t4.card).not.toBe(TRANSFORMER);
+    expect(t4.card).not.toBe(C('♣', 14));
+  });
+
   it('leads the larger of connected low hearts first', () => {
     const hand = [
       C('♥', 6), C('♥', 5), C('♦', 4), C('♦', 5), C('♦', 2),

@@ -859,6 +859,39 @@ describe('V1.8.1 lighting exit probability', () => {
     expect(heart?.reasons.join('\n')).toContain('3张小牌');
   });
 
+  it('lights both ♣10 and ♦J for 1_1_7 North in the -720 buffer', () => {
+    /*
+     * Deal 1_1_7 North: ♠10543 ♥K ♦J63 ♣AQ1085. The old grading vetoed the
+     * transformer because of the single singleton ♥K, and graded the sheep C
+     * because it only has three diamonds with a side singleton. The recorded
+     * North hand has concrete discard/exit windows for both: ♥K is a side
+     * singleton control and the five-card club suit gives the transformer
+     * longTransformer control instead of a forced self-capture. Both lights
+     * are mandatory, so OWN_BUFFER no longer hides them behind a C/B gate.
+     */
+    const hand = cards([
+      ['♠', 10], ['♠', 5], ['♠', 4], ['♠', 3],
+      ['♥', 13],
+      ['♦', 11], ['♦', 6], ['♦', 3],
+      ['♣', 14], ['♣', 12], ['♣', 10], ['♣', 8], ['♣', 5],
+    ]);
+    const evaluation = evaluateLightingV15(hand, ctx({ A: -720, B: -720 }, 'N', 7));
+    expect(evaluation.selected).toEqual(expect.arrayContaining([TRANSFORMER, SHEEP]));
+    expect(evaluation.selected).toHaveLength(2);
+    const transformer = evaluation.candidates.find(({ card }) => card === TRANSFORMER);
+    expect(transformer?.grade).toBe('A');
+    expect(transformer?.route).toBe('longTransformer');
+    expect(transformer?.mandatory).toBe(true);
+    expect(transformer?.recommendation).toBe('force');
+    expect(transformer?.reasons.join('\n')).toContain('单缺');
+    const sheep = evaluation.candidates.find(({ card }) => card === SHEEP);
+    expect(sheep?.grade).toBe('A');
+    expect(sheep?.route).toBe('sellSheep');
+    expect(sheep?.mandatory).toBe(true);
+    expect(sheep?.recommendation).toBe('force');
+    expect(sheep?.reasons.join('\n')).toContain('旁门有控制张');
+  });
+
   it('keeps a five-card pig with no void/singleton dark', () => {
     /*
      * Same spades, but the side suits are 2-3-3 with no void or singleton.

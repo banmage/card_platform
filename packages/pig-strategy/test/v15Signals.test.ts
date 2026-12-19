@@ -130,9 +130,15 @@ describe('V1.5-lite signal log', () => {
     ];
     const hand = [C('♠', 14), C('♠', 3), C('♥', 2), C('♥', 3), C('♥', 4), C('♥', 5)];
     const legalCards = [C('♠', 14), C('♠', 3)];
-    const trace = choosePlayV15WithTrace(context({ seat: 'W', hand, legalCards, currentTrick: trick }));
-    expect(trace.decision.card).toBe(C('♠', 3));
-    expect(ids(trace.signals)).toContain('S-14');
+    /*
+     * P-51 now prefers the higher of two remaining spades, so exercise the
+     * signal annotator with the declining low-card choice directly.
+     */
+    const logs = collectSignalLogsV15(
+      context({ seat: 'W', hand, legalCards, currentTrick: trick }),
+      { card: C('♠', 3), reason: 'test' },
+    );
+    expect(ids(logs)).toContain('S-14');
   });
 
   it('records S-15 when keeping a higher card on a lost trick', () => {
@@ -143,9 +149,11 @@ describe('V1.5-lite signal log', () => {
     ];
     const hand = [C('♠', 8), C('♠', 3), C('♥', 2), C('♥', 3), C('♥', 4), C('♥', 5)];
     const legalCards = [C('♠', 8), C('♠', 3)];
-    const trace = choosePlayV15WithTrace(context({ seat: 'W', hand, legalCards, currentTrick: trick }));
-    expect(trace.decision.card).toBe(C('♠', 3));
-    expect(ids(trace.signals)).toContain('S-15');
+    const logs = collectSignalLogsV15(
+      context({ seat: 'W', hand, legalCards, currentTrick: trick }),
+      { card: C('♠', 3), reason: 'test' },
+    );
+    expect(ids(logs)).toContain('S-15');
   });
 
   it('records S-22 for a first diamond K/Q follow that keeps a smaller diamond', () => {

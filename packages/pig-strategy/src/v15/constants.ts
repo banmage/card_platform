@@ -83,6 +83,19 @@ export const PLAY_SCORE = {
    * 2 while the suit still has several cards.
    */
   LOW_EXIT_HIGH_STEP: 2,
+  /**
+   * P-51 牌序：同门只剩两张或本门全大时先出大牌、后出小牌；同花色的
+   * 牌序只在该花色内部重排（保留该花色原有最高分，只让目标大牌压过同门
+   * 小牌），避免影响不同花色/任务之间的选择。仅作同门等价牌序偏好：
+   * 本门含计分牌（猪/羊/变/红桃）或低牌有实质价值优势时不得强行抬高高牌。
+   */
+  SUIT_ORDER_TIE_BREAK: 0.25,
+  /**
+   * P-51 最小牌纪律：除想收全红/满贯、只剩羊要控牌、残局需要用最小牌
+   * 脱手、或主动用最小牌给同伴卖货外，不轻易扔掉本门最小牌；最小牌
+   * 应留作安全脱手或末张信号（S-25）。残局例外见 endgameMinimumShedAllowed。
+   */
+  MIN_CARD_HOLD: -16,
   LONG_SUIT_ENTRY: 15,
   LEAD_LIT_PENALTY: -120,
   /** Sheep is unlit/unknown: do not voluntarily open diamonds. */

@@ -2085,3 +2085,154 @@ describe('V1.5.6 同伴让墩窄口径（P-20 负分集中）', () => {
     expect(decision.reason).not.toContain('P-20 同伴当前赢墩，让墩');
   });
 });
+
+describe('V1.5.2-lite 牌型控牌与牌序原则', () => {
+  it('follows with the higher of two remaining cards first', () => {
+    /*
+     * 用户原则：同门只剩最后两张时先出大牌、后出小牌；不能为了拒收
+     * 无分安全墩先扔掉本门最小牌♠3。
+     */
+    const trick: readonly TrickPlay[] = [
+      { seat: 'S', card: C('♠', 8) },
+      { seat: 'E', card: C('♠', 4) },
+      { seat: 'N', card: C('♠', 9) },
+    ];
+    const hand = [C('♠', 14), C('♠', 3), C('♥', 2), C('♥', 3), C('♥', 4), C('♥', 5)];
+    const decision = choosePlayV15(context({
+      seat: 'W',
+      hand,
+      legalCards: [C('♠', 14), C('♠', 3)],
+      currentTrick: trick,
+    }));
+    expect(decision.card).toBe(C('♠', 14));
+    expect(decision.reason).toContain('同门只剩两张');
+  });
+
+  it('leads the higher card of a two-card suit first', () => {
+    const hand = [
+      C('♠', 9), C('♠', 4), C('♥', 7), C('♥', 8),
+      C('♦', 7), C('♦', 8), C('♣', 7), C('♣', 8),
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'S',
+      hand,
+      legalCards: hand,
+      trickNumber: 3,
+      handCounts: { S: 8, E: 8, N: 8, W: 8 },
+      firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'LED', '♦': 'LED', '♣': 'LED' },
+    }));
+    expect(decision.card).toBe(C('♠', 9));
+    expect(decision.reason).toContain('同门只剩两张');
+  });
+
+  it('leads the biggest card first when the whole suit is big (only North has hearts)', () => {
+    /*
+     * 只有北家还有红桃♥9/♥4，其余红桃均已公开打出/收走，属于“全大”。
+     * P-51 要求先打♥9、后打♥4。
+     */
+    const capturedCards = {
+      S: [C('♥', 2), C('♥', 5), C('♥', 8), C('♥', 11)],
+      E: [C('♥', 3), C('♥', 6), C('♥', 10), C('♥', 12)],
+      N: [] as CardCode[],
+      W: [C('♥', 7), C('♥', 13), C('♥', 14)],
+    };
+    const hand = [C('♥', 9), C('♥', 4)];
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand,
+      legalCards: hand,
+      capturedCards,
+      leaderSeat: 'N',
+      trickNumber: 12,
+      handCounts: { S: 2, E: 2, N: 2, W: 2 },
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'LED', '♣': 'LED' },
+    }));
+    expect(decision.card).toBe(C('♥', 9));
+    expect(decision.reason).toContain('全大先大后小');
+  });
+
+  it('allows the smallest card to shed in the endgame instead of forcing high-first', () => {
+    const trick: readonly TrickPlay[] = [
+      { seat: 'S', card: C('♣', 4) },
+      { seat: 'E', card: C('♣', 8) },
+      { seat: 'N', card: C('♣', 7) },
+    ];
+    const hand = [C('♣', 5), C('♣', 9), C('♠', 3), C('♥', 3)];
+    const decision = choosePlayV15(context({
+      seat: 'W',
+      hand,
+      legalCards: [C('♣', 5), C('♣', 9)],
+      currentTrick: trick,
+      trickNumber: 11,
+      handCounts: { S: 4, E: 4, N: 4, W: 4 },
+      capturedCards: {
+        S: [C('♦', 14)],
+        E: [],
+        N: [C('♦', 13)],
+        W: [],
+      },
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'LED', '♣': 'LED' },
+    }));
+    expect(decision.card).toBe(C('♣', 5));
+  });
+
+  it('treats an endgame safe smallest 2 as an explicit exception to the 2 signal', () => {
+    const trick: readonly TrickPlay[] = [
+      { seat: 'S', card: C('♣', 4) },
+      { seat: 'E', card: C('♣', 8) },
+      { seat: 'N', card: C('♣', 7) },
+    ];
+    const hand = [C('♣', 2), C('♣', 9), C('♠', 3), C('♥', 3)];
+    const decision = choosePlayV15(context({
+      seat: 'W',
+      hand,
+      legalCards: [C('♣', 2), C('♣', 9)],
+      currentTrick: trick,
+      trickNumber: 11,
+      handCounts: { S: 4, E: 4, N: 4, W: 4 },
+      capturedCards: {
+        S: [C('♦', 14)],
+        E: [],
+        N: [C('♦', 13)],
+        W: [],
+      },
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'LED', '♣': 'LED' },
+    }));
+    expect(decision.card).toBe(C('♣', 2));
+    expect(decision.reason).toContain('残局最小牌安全脱手避免上手');
+  });
+
+  it('keeps the sheep instead of forcing the higher card of a two-card suit onto an opponent winner', () => {
+    const decision = choosePlayV15(context({
+      seat: 'E',
+      hand: [
+        C('♦', 11), C('♦', 3), C('♥', 8), C('♥', 5),
+        C('♣', 8), C('♥', 9), C('♥', 13),
+      ],
+      legalCards: [C('♦', 11), C('♦', 3)],
+      currentTrick: [
+        { seat: 'N', card: C('♦', 13) },
+        { seat: 'W', card: C('♦', 6) },
+        { seat: 'S', card: C('♦', 10) },
+      ],
+      trickNumber: 7,
+      handCounts: { S: 8, E: 7, N: 7, W: 7 },
+    }));
+    expect(decision.card).toBe(C('♦', 3));
+    expect(decision.reason).not.toContain('同门只剩两张');
+  });
+
+  it('keeps the pig instead of forcing the higher card of a two-card suit onto the current trick', () => {
+    const decision = choosePlayV15(context({
+      seat: 'W',
+      hand: [PIG, C('♠', 3), C('♦', 2), C('♦', 4)],
+      legalCards: [PIG, C('♠', 3)],
+      currentTrick: [{ seat: 'N', card: C('♠', 2) }],
+      trickNumber: 10,
+      handCounts: { S: 6, E: 4, N: 4, W: 4 },
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'LED', '♣': 'LED' },
+    }));
+    expect(decision.card).toBe(C('♠', 3));
+    expect(decision.reason).not.toContain('同门只剩两张');
+  });
+});

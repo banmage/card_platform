@@ -33,6 +33,8 @@ import {
   knownTrickWinner,
   projectTrickWinner,
   projectedSeatScore,
+  partnerPubliclyVoidOrEmptied,
+  partnerShortSuitProfile,
   remainingGoodsValue,
   shownVoidIn,
   suitLength,
@@ -139,12 +141,176 @@ function isRelativeMiddleCard(
     sameSuit.some((held) => cardRank(held) > rank);
 }
 
+/** Fixed 6–10 middle or a relative J/Q middle (e.g. 8/J/A or 10/Q/K). */
+function isMiddlePlay(card: CardCode, hand: readonly CardCode[]): boolean {
+  const rank = cardRank(card);
+  if (isMiddle(rank)) return true;
+  if (rank !== 11 && rank !== 12) return false;
+  /*
+   * A J/Q that has a connected higher sibling (e.g. ♦K/Q/x) is the lower half
+   * of a connected top sequence: the connected "先大后小" convention wants K
+   * before Q, so Q must stay in the J/Q secondary branch instead of being
+   * promoted to a middle-card bonus that would invert that protocol.
+   */
+  const hasHigherConnected = hand.some(
+    (held) =>
+      cardSuit(held) === cardSuit(card) &&
+      cardRank(held) === rank + 1,
+  );
+  return !hasHigherConnected && isRelativeMiddleCard(card, hand);
+}
+
 /** Connected cards (e.g. ♥5/♥6, ♥3/♥4) lead/follow with the larger one first. */
 function hasLowerConnectedCard(card: CardCode, hand: readonly CardCode[]): boolean {
   const suit = cardSuit(card);
   const rank = cardRank(card);
   return rank >= 3 && rank <= 10 &&
     hand.some((held) => cardSuit(held) === suit && cardRank(held) === rank - 1);
+}
+
+/** The lowest card we still hold of this suit. */
+function isSuitMinimumCard(card: CardCode, hand: readonly CardCode[]): boolean {
+  const sameSuit = hand.filter((held) => cardSuit(held) === cardSuit(card));
+  return sameSuit.length >= 2 &&
+    cardRank(card) === Math.min(...sameSuit.map(cardRank));
+}
+
+/** Exactly two cards left in this suit: prefer the larger one first. */
+function isHigherOfTwoCardSuit(card: CardCode, hand: readonly CardCode[]): boolean {
+  const sameSuit = hand.filter((held) => cardSuit(held) === cardSuit(card));
+  return sameSuit.length === 2 &&
+    cardRank(card) === Math.max(...sameSuit.map(cardRank));
+}
+
+/**
+ * "某花色全大": every card we still hold in this suit outranks every unseen
+ * card of the suit held outside our hand. With no unseen outside card (for
+ * example only North still has hearts), the suit is trivially all-big.
+ */
+function isAllBigSuit(
+  card: CardCode,
+  context: PlayDecisionContext,
+  knownPlayed: ReadonlySet<CardCode>,
+): boolean {
+  const suit = cardSuit(card);
+  const own = context.hand.filter((held) => cardSuit(held) === suit);
+  if (own.length < 2) return false;
+  const lowestOwn = Math.min(...own.map(cardRank));
+  return unseenSuitCards(suit, context.hand, knownPlayed)
+    .every((unseen) => cardRank(unseen) < lowestOwn);
+}
+
+/**
+ * 残局“需要用最小牌脱手”的例外。残局中最小牌若用于安全垫出（缺门垫牌，
+ * 或跟牌时本来就赢不了本墩），允许放弃“先大后小/保留最小牌”，免得为了
+ * 牌序把最小牌留到被迫上手。领出时只对非计分牌放行，避免把负分牌当脱手张。
+ */
+function endgameMinimumShedAllowed(
+  card: CardCode,
+  context: PlayDecisionContext,
+): boolean {
+  if (!isEndgame(context)) return false;
+  if (!isSuitMinimumCard(card, context.hand)) return false;
+  if (context.currentTrick.length === 0) return !isScoringCard(card);
+  const leadSuit = cardSuit(context.currentTrick[0].card);
+  const suit = cardSuit(card);
+  if (suit !== leadSuit) return true;
+  const bestLeadRank = Math.max(
+    ...context.currentTrick
+      .filter((play) => cardSuit(play.card) === suit)
+      .map((play) => cardRank(play.card)),
+  );
+  return cardRank(card) < bestLeadRank;
+}
+
+/**
+ * 残局跟牌时，若本门最小牌必输而手里还有能赢的同门牌，用最小牌安全脱手
+ * 可以避免上手。这条也是 S-25 “最小牌=末张”信号的显式例外。
+ */
+function endgameSafeMinimumAvoidsLead(
+  card: CardCode,
+  context: PlayDecisionContext,
+): boolean {
+  if (!isEndgame(context)) return false;
+  if (!isSuitMinimumCard(card, context.hand)) return false;
+  if (context.currentTrick.length === 0) return false;
+  const leadSuit = cardSuit(context.currentTrick[0].card);
+  if (cardSuit(card) !== leadSuit) return false;
+  const bestLeadRank = Math.max(
+    ...context.currentTrick
+      .filter((play) => cardSuit(play.card) === leadSuit)
+      .map((play) => cardRank(play.card)),
+  );
+  const cardLoses = cardRank(card) < bestLeadRank;
+  const otherWinningCard = context.legalCards.some((other) =>
+    other !== card &&
+    cardSuit(other) === leadSuit &&
+    cardRank(other) > bestLeadRank,
+  );
+  return cardLoses && otherWinningCard;
+}
+
+function isPartnerShortSellSuit(
+  context: PlayDecisionContext,
+  taskPlan: ReturnType<typeof buildTaskPlan>,
+  suit: Suit,
+): boolean {
+  const profile = partnerShortSuitProfile(context, taskPlan.partner);
+  if (profile === null) return false;
+  if (profile.suit === suit && profile.emptied) return true;
+  return profile.secondShortSuit === suit && profile.secondShortEmptied;
+}
+
+/**
+ * P-51 最小牌纪律的例外：收全红/满贯/收满贯时垫小留大、只剩羊需要控牌、
+ * 残局阶段需要用最小牌脱手、主动用最小牌给同伴卖货。
+ */
+function minimumCardException(
+  card: CardCode,
+  context: PlayDecisionContext,
+  taskPlan: ReturnType<typeof buildTaskPlan>,
+): boolean {
+  if (endgameMinimumShedAllowed(card, context)) return true;
+  const tasks = taskPlan.tasks;
+  if (tasks.some((task) =>
+    task.kind === 'OWN_FULL_RED' ||
+    task.kind === 'HELP_PARTNER_FULL_RED' ||
+    task.kind === 'OWN_SLAM' ||
+    task.kind === 'HELP_PARTNER_SLAM' ||
+    task.kind === 'CAPTURE_OPP_SHEEP' ||
+    task.kind === 'SELL_OWN_SHEEP' ||
+    task.kind === 'HELP_PARTNER_SELL' ||
+    task.kind === 'CLEAR_PIG_EXIT'
+  )) {
+    return true;
+  }
+  if (
+    context.hand.includes(SHEEP) ||
+    taskPlan.lightsBySeat[taskPlan.partner].includes(SHEEP)
+  ) {
+    return true;
+  }
+  if (isPartnerShortSellSuit(context, taskPlan, cardSuit(card))) return true;
+  return partnerLedSuitTwice(context, taskPlan.partner, cardSuit(card));
+}
+
+/**
+ * 首墩无猪/足长猪圈、且没有敌方亮牌时，首引小♠是 P-01/S-01 宣告，不按
+ * 常规牌序处理。自己亮出的羊/变仍在手里，不应阻断这条首引宣告。
+ */
+function isOpeningSmallSpadeLeadContext(
+  context: PlayDecisionContext,
+): boolean {
+  if (context.currentTrick.length > 0) return false;
+  if ((context.trickNumber ?? 1) !== 1) return false;
+  const hand = context.hand;
+  if (context.litCards.some((card) => !hand.includes(card))) return false;
+  if (hand.includes(PIG)) return false;
+  const spadeCount = suitLength(hand, '♠');
+  const spadePenCount = hand.filter(
+    (held) => cardSuit(held) === '♠' && cardRank(held) >= 13,
+  ).length;
+  return spadePenCount === 0 || (spadePenCount === 1 && spadeCount >= 4);
 }
 
 /**
@@ -487,6 +653,26 @@ function twoAllowedDespiteSignal(
     return true;
   }
   /*
+   * Explicit exceptions to the "smallest card = last card" convention:
+   * - 收满贯时垫小留大：满贯/配合满贯路线中允许用最小牌脱手；
+   * - 主动用最小牌给同伴卖货：卖货任务中的最小牌是配合动作；
+   * - 最后残局跟唯一最小牌避免上手：残局跟牌时若只有这张最小牌不会赢墩，
+   *   允许用它安全脱手，不要求为了信号浪费更大的牌。
+   */
+  if (plan.tasks.some((task) =>
+    task.kind === 'OWN_SLAM' ||
+    task.kind === 'HELP_PARTNER_SLAM' ||
+    task.kind === 'SELL_OWN_HEART_A' ||
+    task.kind === 'SELL_OWN_SHEEP' ||
+    task.kind === 'SELL_OWN_TRANSFORMER' ||
+    task.kind === 'HELP_PARTNER_SELL' ||
+    task.kind === 'CLEAR_PIG_EXIT'
+  )) {
+    return true;
+  }
+  if (isPartnerShortSellSuit(context, plan, suit)) return true;
+  if (endgameSafeMinimumAvoidsLead(card, context)) return true;
+  /*
    * A following 2 that cannot possibly beat the current winning card is also
    * harmless: it preserves the suit's boss/exit structure instead of forcing
    * a wasteful overtake.
@@ -532,16 +718,18 @@ function applyTwoSignalRule(
       continue;
     }
     if (twoAllowedDespiteSignal(candidate.card, context, plan, leading)) {
+      const exceptionReason = isSafeVoidTwoSignalCard(candidate.card, context)
+        ? '2字约定战术例外：缺门垫牌安全信号'
+        : endgameSafeMinimumAvoidsLead(candidate.card, context)
+          ? '2字约定战术例外：残局最小牌安全脱手避免上手'
+          : null;
       kept.push(
-        isSafeVoidTwoSignalCard(candidate.card, context)
-          ? {
+        exceptionReason === null
+          ? candidate
+          : {
               ...candidate,
-              reasons: [
-                ...candidate.reasons,
-                '2字约定战术例外：缺门垫牌安全信号',
-              ],
-            }
-          : candidate,
+              reasons: [...candidate.reasons, exceptionReason],
+            },
       );
       continue;
     }
@@ -587,13 +775,12 @@ function scoreLead(
   const suit = cardSuit(card);
   const firstTrick = (trickNumber ?? 1) === 1;
   const ownDanger = posture.kind === 'OWN_DANGER';
-  const ownBuffer = posture.kind === 'OWN_BUFFER';
   const ownSurge = posture.kind === 'OWN_SURGE';
   const pigIsLitElsewhere = lit.has(PIG) && !hand.includes(PIG);
   const otherLights = [SHEEP, TRANSFORMER, HEART_A].some(
     (keyCard) => lit.has(keyCard) && !hand.includes(keyCard),
   );
-  const noLights = lit.size === 0;
+  const noExternalLights = [...lit].every((litCard) => hand.includes(litCard));
   const hasPig = hand.includes(PIG);
   const spadeCount = suitLength(hand, '♠');
   const spadePenCount = hand.filter(
@@ -629,7 +816,12 @@ function scoreLead(
   let score = 0;
 
   if (firstTrick) {
-    const branchC = ownDanger || ownBuffer || pigIsLitElsewhere;
+    /*
+     * P-01 分支C：敌方亮猪、己方濒危（SA≤−800）或接近规则破产阈值时才改领
+     * 安全短套。OWN_BUFFER（如 −720）只是缓冲带，不应压过分支A的无猪黑桃
+     * 首引；1_1_7 北家即因此错过首引♠。
+     */
+    const branchC = ownDanger || pigIsLitElsewhere;
     if (branchC) {
       const safeExit = !isScoringCard(card) && suit !== '♥';
       if (safeExit) {
@@ -640,7 +832,7 @@ function scoreLead(
         score += PLAY_SCORE.EARLY_HEART_LEAD;
         reasons.push('P-01 分支C：避免主动领红桃');
       }
-    } else if (noLights && spadeLeadShowsNoDifficulty) {
+    } else if (noExternalLights && spadeLeadShowsNoDifficulty) {
       if (suit === '♠' && !isScoringCard(card)) {
         score += PLAY_SCORE.EARLY_SPADE_LEAD;
         reasons.push('P-01 分支A：无猪/无猪圈，非猪黑桃首引，示 S 无困难');
@@ -714,7 +906,7 @@ function scoreLead(
     if (lateNegativeShed) {
       score += PLAY_SCORE.LATE_NEGATIVE_SHED + (rank - 2) * PLAY_SCORE.LATE_NEGATIVE_SHED_STEP;
       reasons.push('P-51 后半副余牌多为负分：脱手张优先扔大牌，不机械留中间张');
-    } else if (isMiddle(rank) || (rank === 11 && isRelativeMiddleCard(card, hand))) {
+    } else if (isMiddlePlay(card, hand)) {
       score += PLAY_SCORE.MIDDLE_RANK + (rank - 6) * PLAY_SCORE.MIDDLE_RANK_HIGH_STEP;
       reasons.push('P-16 常规中间张：优先6–10，先大后小保留小牌脱手');
     } else if (rank === 11 || rank === 12) {
@@ -746,6 +938,18 @@ function scoreLead(
   ) {
     score += PLAY_SCORE.LOW_EXIT_HIGH_STEP;
     reasons.push('P-51 连张先出较大一张');
+  }
+
+  const openingSmallSpadeContext =
+    firstTrick && noExternalLights && spadeLeadShowsNoDifficulty && suit === '♠';
+  if (
+    !lateNegativeShed &&
+    !openingSmallSpadeContext &&
+    isSuitMinimumCard(card, hand) &&
+    !minimumCardException(card, context, taskPlan)
+  ) {
+    score += PLAY_SCORE.MIN_CARD_HOLD;
+    reasons.push('P-51 最小牌纪律：本门最小牌留作安全脱手/末张信号');
   }
 
   if (lit.has(card)) {
@@ -1269,7 +1473,7 @@ function scoreFollow(
     suitLength(hand, leadSuit) >= 3 &&
     !isScoringCard(card)
   ) {
-    if (isMiddle(rank) || (rank === 11 && isRelativeMiddleCard(card, hand))) {
+    if (isMiddlePlay(card, hand)) {
       score += PLAY_SCORE.MIDDLE_RANK + (rank - 6) * PLAY_SCORE.MIDDLE_RANK_HIGH_STEP;
       reasons.push('P-28/P-51 跟牌中间张：先大后小，保留小牌安全垫');
     } else if (rank === 2 || rank === 3) {
@@ -1300,6 +1504,15 @@ function scoreFollow(
   ) {
     score += PLAY_SCORE.LOW_EXIT_HIGH_STEP;
     reasons.push('P-51 连张先出较大一张');
+  }
+
+  if (
+    !lateNegativeShed &&
+    isSuitMinimumCard(card, hand) &&
+    !minimumCardException(card, context, taskPlan)
+  ) {
+    score += PLAY_SCORE.MIN_CARD_HOLD;
+    reasons.push('P-51 最小牌纪律：本门最小牌留作安全脱手/末张信号');
   }
 
   if (firstHeartCover) {
@@ -1524,6 +1737,104 @@ function applyDynamicBias(
       taskReasonCount: 0,
     };
   });
+}
+
+/**
+ * P-51 牌序：同一花色内强制“先大后小”，但不抬高该花色相对其他花色的
+ * 整体竞争力（保持该花色原有最高分，只拉大目标大牌与同门小牌的差距），
+ * 避免把“牌型选择”误变成“选择这个花色”。
+ */
+function applySuitOrderingPreference(
+  context: PlayDecisionContext,
+  taskPlan: ReturnType<typeof buildTaskPlan>,
+  candidates: readonly Candidate[],
+  knownPlayed: ReadonlySet<CardCode>,
+): Candidate[] {
+  const cloned = candidates.map((candidate) => ({
+    ...candidate,
+    reasons: [...candidate.reasons],
+  }));
+  const openingSmallSpade = isOpeningSmallSpadeLeadContext(context);
+  const suits: readonly Suit[] = ['♠', '♥', '♦', '♣'];
+  const partnerLitSheep =
+    taskPlan.lightsBySeat[taskPlan.partner].includes(SHEEP) &&
+    taskPlan.sheepOwner === null;
+  for (const suit of suits) {
+    const group = cloned.filter((candidate) => cardSuit(candidate.card) === suit);
+    if (group.length < 2) continue;
+    if (openingSmallSpade && suit === '♠') continue;
+    /*
+     * 同伴已缺门/短套打光的卖货路线必须保留最低牌；同门“两张先大后小”
+     * 不能反过来破坏给同伴垫货的低牌。同伴亮羊仍按大牌领羊，不跳过。
+     */
+    if (
+      !partnerLitSheep &&
+      (partnerPubliclyVoidOrEmptied(context, taskPlan.partner, suit) ||
+        isPartnerShortSellSuit(context, taskPlan, suit))
+    ) {
+      continue;
+    }
+    const handSuit = context.hand.filter((held) => cardSuit(held) === suit);
+    if (handSuit.length < 2) continue;
+    const twoCard = handSuit.length === 2;
+    const allBig = isAllBigSuit(group[0].card, context, knownPlayed);
+    if (!twoCard && !allBig) continue;
+    const minRank = Math.min(...handSuit.map(cardRank));
+    const minCandidate = group.find((candidate) => cardRank(candidate.card) === minRank);
+    if (
+      minCandidate !== undefined &&
+      endgameMinimumShedAllowed(minCandidate.card, context)
+    ) {
+      continue;
+    }
+    const desired = twoCard
+      ? group.find((candidate) =>
+          isHigherOfTwoCardSuit(candidate.card, context.hand))
+      : [...group].sort(
+          (left, right) => cardRank(right.card) - cardRank(left.card),
+        )[0];
+    if (desired === undefined) continue;
+    const groupMax = Math.max(...group.map((candidate) => candidate.score));
+    /*
+     * P-51 牌序是同类牌的张数/顺序约定，不能反转价值判断：
+     * 1) 本门含计分牌（猪/羊/变/红桃）时，牌的得失由任务与牌值决定，
+     *    即使低牌分更高也不能把高牌抬上来（例如对手已赢墩时不能为守
+     *    “两张先大后小”把羊垫给对手，也不能把红桃垫给赢墩的同伴）；
+     * 2) 无计分牌时只允许校正 P-51 最小牌纪律本身的小额分差，分差更大
+     *    说明低牌有真实战术价值（控牌/避墩/任务），保留原价值排序。
+     */
+    if (desired.score < groupMax) {
+      const maxOrderingGap = Math.abs(PLAY_SCORE.MIN_CARD_HOLD) + 1;
+      if (
+        group.some((candidate) => isScoringCard(candidate.card)) ||
+        groupMax - desired.score > maxOrderingGap
+      ) {
+        continue;
+      }
+      const delta = groupMax - desired.score;
+      desired.score += delta;
+      if (desired.staticScore !== undefined) desired.staticScore += delta;
+    }
+    /*
+     * Keep the suit's competitiveness unchanged: never raise the ordered card
+     * above the group's previous maximum. Only separate the lower same-suit
+     * sibling below the ordered card so the top card wins within the suit
+     * without stealing a cross-suit tie.
+     */
+    const lowerCap = groupMax - PLAY_SCORE.SUIT_ORDER_TIE_BREAK;
+    for (const candidate of group) {
+      if (candidate === desired || candidate.score <= lowerCap) continue;
+      const delta = lowerCap - candidate.score;
+      candidate.score += delta;
+      if (candidate.staticScore !== undefined) candidate.staticScore += delta;
+    }
+    desired.reasons.push(
+      allBig
+        ? 'P-51 全大先大后小：本门全大先出大牌，留小牌收尾'
+        : 'P-51 同门只剩两张：先出大牌、后出小牌',
+    );
+  }
+  return cloned;
 }
 
 function buildCandidates(
@@ -1758,6 +2069,11 @@ function buildCandidates(
     if (nonDiamond.length > 0) pool = nonDiamond;
   }
 
+  /*
+   * 同门牌序只作用于真实决策，不改变推演内部策略（withDynamic=false），
+   * 避免低样本推演因牌序细节改变对原任务路线的估值。
+   */
+  if (withDynamic) pool = applySuitOrderingPreference(context, taskPlan, pool, knownPlayed);
   // Principle c: keep the 2 signal trustworthy.
   pool = applyTwoSignalRule(context, taskPlan, pool);
   pool.sort((left, right) => right.score - left.score || left.card - right.card);

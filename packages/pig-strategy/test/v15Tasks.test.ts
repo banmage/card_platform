@@ -11,12 +11,17 @@ import {
   type Seat,
   type TrickPlay,
 } from '@card-platform/pig-domain';
+import { partnerShortSuitProfile } from '../src/v15/evaluate';
 import { choosePlayV15 } from '../src/v15/play';
 import { evaluateCardWithTaskPlan } from '../src/v15/planner';
 import { buildTaskPlan, formatTaskPlan, isOwnSellTaskKind } from '../src/v15/tasks';
 
 const C = encodeCard;
 const HEARTS = Array.from({ length: 13 }, (_, index) => C('♥', index + 2));
+
+function played(cards: readonly (readonly [Seat, CardCode])[]): TrickPlay[] {
+  return cards.map(([seat, card]) => ({ seat, card }));
+}
 
 function context(overrides: Partial<PlayDecisionContext> & {
   readonly seat: Seat;
@@ -1458,5 +1463,312 @@ describe('V1.5 task planner', () => {
     expect(plan.resolved.some(
       (task) => task.kind === 'AVOID_PIG' && task.status === 'SATISFIED',
     )).toBe(true);
+  });
+
+  it('reads partner first non-spade short lead parity and public emptying', () => {
+    const evenPlayed = played([
+      ['S', C('♣', 6)], ['E', C('♣', 8)], ['N', C('♣', 3)], ['W', C('♣', 2)],
+      ['E', C('♣', 9)], ['N', C('♣', 5)], ['W', C('♣', 10)], ['S', C('♣', 4)],
+    ]);
+    const evenCtx = context({
+      seat: 'N',
+      hand: [C('♣', 7), C('♣', 13), C('♠', 4), C('♥', 3), C('♦', 5)],
+      legalCards: [C('♣', 7), C('♣', 13), C('♠', 4), C('♥', 3), C('♦', 5)],
+      playedCards: evenPlayed,
+      trickNumber: 3,
+      leaderSeat: 'N',
+      firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'LED' },
+      handCounts: { S: 11, E: 11, N: 5, W: 11 },
+    });
+    const even = partnerShortSuitProfile(evenCtx, 'S');
+    expect(even).not.toBeNull();
+    expect(even).toMatchObject({
+      suit: '♣',
+      firstLead: C('♣', 6),
+      parity: 'EVEN',
+      inferredLength: 2,
+      emptied: true,
+      secondShortSuit: '♠',
+      secondShortEmptied: false,
+    });
+
+    const oddPlayed = played([
+      ['S', C('♣', 4)], ['E', C('♣', 9)], ['N', C('♣', 2)], ['W', C('♣', 13)],
+      ['E', C('♣', 6)], ['N', C('♣', 3)], ['W', C('♣', 14)], ['S', C('♣', 8)],
+    ]);
+    const odd = partnerShortSuitProfile(context({
+      seat: 'N',
+      hand: [C('♣', 7), C('♣', 12), C('♠', 4), C('♥', 3), C('♦', 5)],
+      legalCards: [C('♣', 7), C('♣', 12), C('♠', 4), C('♥', 3), C('♦', 5)],
+      playedCards: oddPlayed,
+      trickNumber: 3,
+      leaderSeat: 'N',
+      firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'LED' },
+      handCounts: { S: 11, E: 11, N: 5, W: 11 },
+    }), 'S');
+    expect(odd).not.toBeNull();
+    expect(odd).toMatchObject({
+      suit: '♣',
+      parity: 'ODD',
+      inferredLength: 3,
+      emptied: false,
+    });
+  });
+
+  it('leads the lowest club to let partner shed goods after short clubs empty', () => {
+    const evenPlayed = played([
+      ['S', C('♣', 6)], ['E', C('♣', 8)], ['N', C('♣', 3)], ['W', C('♣', 2)],
+      ['E', C('♣', 9)], ['N', C('♣', 5)], ['W', C('♣', 10)], ['S', C('♣', 4)],
+    ]);
+    const ctx = context({
+      seat: 'N',
+      hand: [C('♣', 7), C('♣', 13), C('♠', 4), C('♥', 3), C('♦', 5)],
+      legalCards: [C('♣', 7), C('♣', 13), C('♠', 4), C('♥', 3), C('♦', 5)],
+      playedCards: evenPlayed,
+      trickNumber: 3,
+      leaderSeat: 'N',
+      firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'LED' },
+      handCounts: { S: 11, E: 11, N: 5, W: 11 },
+    });
+    const decision = choosePlayV15(ctx);
+    expect(decision.card).toBe(C('♣', 7));
+    expect(decision.reason).toContain('同伴♣短套已打光（偶数张信号）：领最小♣给其垫货');
+  });
+
+  it('leads the big club to expose partner second shortest suit when no small club remains', () => {
+    const evenPlayed = played([
+      ['S', C('♣', 6)], ['E', C('♣', 8)], ['N', C('♣', 3)], ['W', C('♣', 2)],
+      ['E', C('♣', 9)], ['N', C('♣', 5)], ['W', C('♣', 10)], ['S', C('♣', 4)],
+    ]);
+    const ctx = context({
+      seat: 'N',
+      hand: [C('♣', 14), C('♣', 13), C('♠', 4), C('♥', 3), C('♦', 5)],
+      legalCards: [C('♣', 14), C('♣', 13), C('♠', 4), C('♥', 3), C('♦', 5)],
+      playedCards: evenPlayed,
+      trickNumber: 3,
+      leaderSeat: 'N',
+      firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'LED' },
+      handCounts: { S: 11, E: 11, N: 5, W: 11 },
+    });
+    const decision = choosePlayV15(ctx);
+    expect(decision.card).toBe(C('♣', 14));
+    expect(decision.reason).toContain(
+      '同伴♣短套已打光且己方无小♣：领大牌♣A让同伴垫出次短花色♠',
+    );
+  });
+
+  it('leads the lowest second-short heart to sell goods after that suit empties', () => {
+    const secondPlayed = played([
+      ['S', C('♣', 6)], ['E', C('♣', 8)], ['N', C('♣', 3)], ['W', C('♣', 2)],
+      ['E', C('♣', 9)], ['N', C('♣', 5)], ['W', C('♣', 10)], ['S', C('♣', 4)],
+      ['W', C('♠', 10)], ['N', C('♠', 2)], ['E', C('♠', 3)], ['S', C('♥', 6)],
+      ['E', C('♥', 3)], ['N', C('♥', 4)], ['W', C('♥', 5)], ['S', C('♥', 2)],
+    ]);
+    const ctx = context({
+      seat: 'N',
+      hand: [C('♥', 7), C('♥', 8), C('♠', 4), C('♦', 5)],
+      legalCards: [C('♥', 7), C('♥', 8), C('♠', 4), C('♦', 5)],
+      playedCards: secondPlayed,
+      trickNumber: 5,
+      leaderSeat: 'N',
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'NOT_LED', '♣': 'LED' },
+      handCounts: { S: 9, E: 9, N: 4, W: 9 },
+    });
+    const profile = partnerShortSuitProfile(ctx, 'S');
+    expect(profile).toMatchObject({
+      suit: '♣',
+      secondShortSuit: '♥',
+      secondShortEmptied: true,
+    });
+    const decision = choosePlayV15(ctx);
+    expect(decision.card).toBe(C('♥', 7));
+    expect(decision.reason).toContain('同伴次短♥已打光：领最小♥给同伴卖货');
+  });
+
+  it('leads the public highest club when partner lit sheep and emptied short clubs', () => {
+    const evenPlayed = played([
+      ['S', C('♣', 6)], ['E', C('♣', 8)], ['N', C('♣', 3)], ['W', C('♣', 2)],
+      ['E', C('♣', 9)], ['N', C('♣', 5)], ['W', C('♣', 10)], ['S', C('♣', 4)],
+    ]);
+    const ctx = context({
+      seat: 'N',
+      hand: [C('♣', 14), C('♣', 13), C('♣', 7), C('♠', 4), C('♥', 3), C('♦', 5)],
+      legalCards: [C('♣', 14), C('♣', 13), C('♣', 7), C('♠', 4), C('♥', 3), C('♦', 5)],
+      playedCards: evenPlayed,
+      trickNumber: 3,
+      leaderSeat: 'N',
+      firstLedSuitStatus: { '♠': 'NOT_LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'LED' },
+      handCounts: { S: 11, E: 11, N: 6, W: 11 },
+      litCards: [SHEEP],
+      revealedLights: [{ card: SHEEP, seat: 'S', isAuto: false }],
+    });
+    const decision = choosePlayV15(ctx);
+    expect(decision.card).toBe(C('♣', 14));
+    expect(decision.reason).toContain(
+      '同伴亮羊且♣短套打光：用公开最大张领♣让同伴垫羊',
+    );
+  });
+
+  it('avoids leading spades into a partner lit pig unless own lit sheep has at most two spades', () => {
+    const pigCtx = context({
+      seat: 'S',
+      hand: [C('♠', 7), C('♣', 8), C('♥', 8), C('♦', 8), C('♥', 4)],
+      legalCards: [C('♠', 7), C('♣', 8), C('♥', 8), C('♦', 8), C('♥', 4)],
+      trickNumber: 3,
+      leaderSeat: 'S',
+      litCards: [PIG],
+      revealedLights: [{ card: PIG, seat: 'N', isAuto: false }],
+      handCounts: { S: 5, E: 5, N: 5, W: 5 },
+    });
+    const pigPlan = buildTaskPlan(pigCtx);
+    const spade = evaluateCardWithTaskPlan(pigCtx, C('♠', 7), pigPlan, true);
+    expect(spade.reasons.join(' ')).toContain('同伴亮猪：不主动领黑桃，避免替同伴收猪');
+    const decision = choosePlayV15(pigCtx);
+    expect(cardSuit(decision.card)).not.toBe('♠');
+    expect(decision.reason).toContain('同伴亮猪');
+
+    const exceptionCtx = context({
+      seat: 'S',
+      hand: [C('♠', 14), C('♠', 7), C('♣', 8), C('♥', 8), C('♦', 8)],
+      legalCards: [C('♠', 14), C('♠', 7), C('♣', 8), C('♥', 8), C('♦', 8)],
+      trickNumber: 3,
+      leaderSeat: 'S',
+      litCards: [PIG, SHEEP],
+      revealedLights: [
+        { card: PIG, seat: 'N', isAuto: false },
+        { card: SHEEP, seat: 'S', isAuto: false },
+      ],
+      handCounts: { S: 5, E: 5, N: 5, W: 5 },
+    });
+    const exceptionPlan = buildTaskPlan(exceptionCtx);
+    const exceptionSpade = evaluateCardWithTaskPlan(
+      exceptionCtx,
+      C('♠', 14),
+      exceptionPlan,
+      true,
+    );
+    expect(exceptionSpade.reasons.join(' ')).not.toContain('同伴亮猪：不主动领黑桃');
+
+    const blockedCtx = context({
+      seat: 'S',
+      hand: [C('♠', 14), C('♠', 7), C('♠', 3), C('♣', 8), C('♥', 8), C('♦', 8)],
+      legalCards: [C('♠', 14), C('♠', 7), C('♠', 3), C('♣', 8), C('♥', 8), C('♦', 8)],
+      trickNumber: 3,
+      leaderSeat: 'S',
+      litCards: [PIG, SHEEP],
+      revealedLights: [
+        { card: PIG, seat: 'N', isAuto: false },
+        { card: SHEEP, seat: 'S', isAuto: false },
+      ],
+      handCounts: { S: 6, E: 6, N: 6, W: 6 },
+    });
+    const blockedPlan = buildTaskPlan(blockedCtx);
+    const blockedSpade = evaluateCardWithTaskPlan(
+      blockedCtx,
+      C('♠', 14),
+      blockedPlan,
+      true,
+    );
+    expect(blockedSpade.reasons.join(' ')).toContain(
+      '同伴亮猪：不主动领黑桃，避免替同伴收猪',
+    );
+  });
+
+  it('lets own ♥K/Q feed partner full red instead of marking it blocked by own hearts', () => {
+    const hand = [C('♥', 13), C('♥', 12), C('♣', 4), C('♦', 5), C('♣', 7)];
+    const ctx = context({
+      seat: 'N',
+      hand,
+      legalCards: hand,
+      currentTrick: [
+        { seat: 'S', card: C('♠', 14) },
+        { seat: 'E', card: C('♠', 4) },
+      ],
+      trickNumber: 2,
+      leaderSeat: 'S',
+      litCards: [HEART_A],
+      revealedLights: [{ card: HEART_A, seat: 'S', isAuto: false }],
+      handCounts: { S: 12, E: 12, N: 5, W: 12 },
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'NOT_LED' },
+    });
+    const plan = buildTaskPlan(ctx);
+    expect(plan.partnerFullRed).toMatchObject({
+      status: 'ACTIVE',
+      relevant: true,
+      blockedByOwnHearts: false,
+      notCredible: false,
+    });
+    const kingEval = evaluateCardWithTaskPlan(ctx, C('♥', 13), plan, false);
+    expect(kingEval.reasons.join(' ')).toContain('同伴仍可能收全红，把红桃垫给同伴');
+    const queenEval = evaluateCardWithTaskPlan(ctx, C('♥', 12), plan, false);
+    expect(queenEval.reasons.join(' ')).toContain('同伴仍可能收全红，把红桃垫给同伴');
+    const decision = choosePlayV15(ctx);
+    expect(decision.card).toBe(C('♥', 13));
+    expect(decision.reason).toContain('同伴仍可能收全红，把红桃垫给同伴');
+
+    const capturedAcePlan = buildTaskPlan(context({
+      ...ctx,
+      litCards: [],
+      revealedLights: [],
+      capturedCards: { S: [HEART_A], E: [], N: [], W: [] },
+    }));
+    expect(capturedAcePlan.partnerFullRed.blockedByOwnHearts).toBe(false);
+
+    const noAcePlan = buildTaskPlan(context({
+      ...ctx,
+      litCards: [],
+      revealedLights: [],
+      capturedCards: { S: [C('♥', 9)], E: [], N: [], W: [] },
+    }));
+    expect(noAcePlan.partnerFullRed.blockedByOwnHearts).toBe(true);
+  });
+
+  it('keeps own hearts when holding more than three and partner full red is still live', () => {
+    const hand = [
+      C('♥', 13), C('♥', 12), C('♥', 9), C('♥', 5), C('♣', 4), C('♦', 5),
+    ];
+    const ctx = context({
+      seat: 'N',
+      hand,
+      legalCards: hand,
+      currentTrick: [{ seat: 'E', card: C('♠', 14) }],
+      trickNumber: 2,
+      leaderSeat: 'E',
+      litCards: [HEART_A],
+      revealedLights: [{ card: HEART_A, seat: 'S', isAuto: false }],
+      handCounts: { S: 12, E: 12, N: 6, W: 12 },
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'NOT_LED' },
+    });
+    const plan = buildTaskPlan(ctx);
+    expect(plan.partnerFullRed).toMatchObject({
+      status: 'ACTIVE',
+      relevant: true,
+      notCredible: false,
+    });
+    const heartEval = evaluateCardWithTaskPlan(ctx, C('♥', 13), plan, false);
+    expect(heartEval.reasons.join(' ')).toContain(
+      '己方红桃超过3张且同伴仍可能收全红，保留红桃',
+    );
+    const decision = choosePlayV15(ctx);
+    expect(cardSuit(decision.card)).not.toBe('♥');
+
+    const impossibleCtx = context({
+      ...ctx,
+      litCards: [],
+      revealedLights: [],
+      capturedCards: { S: [], E: [], N: [], W: [] },
+    });
+    const impossiblePlan = buildTaskPlan(impossibleCtx);
+    expect(impossiblePlan.partnerFullRed.notCredible).toBe(true);
+    const unprotectedEval = evaluateCardWithTaskPlan(
+      impossibleCtx,
+      C('♥', 13),
+      impossiblePlan,
+      false,
+    );
+    expect(unprotectedEval.reasons.join(' ')).not.toContain('同伴仍可能收全红');
+    expect(unprotectedEval.reasons.join(' ')).not.toContain(
+      '己方红桃超过3张且同伴仍可能收全红',
+    );
   });
 });
