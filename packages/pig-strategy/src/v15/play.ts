@@ -1608,8 +1608,28 @@ export function scoreFollow(
 
   if (!weWin && projectedOpponentWins) {
     if (card === HEART_A && leadSuit !== '♥') {
-      score += PLAY_SCORE.DISCARD_HEART_A_PROTECT;
-      reasons.push('P-55 敌方赢墩时不轻易弃♥A');
+      /*
+       * P-55 保护 ♥A 是为了不要亲手拆掉敌方全红的阻挡张。若手里仍有另一张
+       * 保证阻挡张（且还有旁门可安全垫出），把 ♥A 垫给敌方赢墩只是送出
+       * −50 负分，敌方仍收不齐全红。1_1_1 T5 北家持 ♥A/K/7/5：丢弃 ♥A 后
+       * ♥K 仍是保证阻挡张，不应再用旧罚分把 ♥A 留下、改垫♠8。
+       */
+      const remainingHearts = context.hand.filter(
+        (held) => held !== HEART_A && cardSuit(held) === '♥',
+      );
+      const hasOffSuitAfterDiscard = context.hand.some(
+        (held) => held !== HEART_A && cardSuit(held) !== '♥',
+      );
+      const stillHasStopper =
+        hasOffSuitAfterDiscard &&
+        guaranteedHeartStopper(
+          remainingHearts,
+          publicUnseenHeartRanks(context, knownPlayed),
+        ) !== null;
+      if (!stillHasStopper) {
+        score += PLAY_SCORE.DISCARD_HEART_A_PROTECT;
+        reasons.push('P-55 敌方赢墩时不轻易弃♥A');
+      }
     }
     if (card === PIG) {
       reasons.push('P-24 缺门时把猪垫给敌方赢墩');
@@ -2280,7 +2300,17 @@ export function buildCandidates(
     const baseScore = leading
       ? scoreLead(card, context, posture, knownPlayed, preserveBigForSlam, taskPlan.firstLead, taskPlan, reasons)
       : scoreFollow(card, context, posture, knownPlayed, preserveBigForSlam, taskPlan, reasons);
-    const taskEvaluation = evaluateCardWithTaskPlan(context, card, taskPlan, leading);
+    /*
+     * 红桃保留前提（同伴全红已死/不可信即不再机械留红）只在真实决策启用；
+     * 推演内部沿用旧口径，避免低样本 rollout 改变既有牌序平局。
+     */
+    const taskEvaluation = evaluateCardWithTaskPlan(
+      context,
+      card,
+      taskPlan,
+      leading,
+      withDynamic,
+    );
     return {
       card,
       score: baseScore + taskEvaluation.score,

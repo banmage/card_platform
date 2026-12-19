@@ -1186,6 +1186,59 @@ describe('V1.5.2 convention and discipline regressions', () => {
     }
   });
 
+  it('discards ♥A instead of keeping hearts for an unsupported own full-red (deal 1_1_1 T5)', () => {
+    /*
+     * 1_1_1 第5墩：南家已收羊♦J 与变压器♣10、0张红桃；北家第三家缺♦，
+     * 手牌 ♠8/♣Q/♥7/♣J/♠5/♥5/♣4/♥K/♥A，自己捕获堆为空，13张红桃全未出。
+     * 旧逻辑把 ♥A/K/7/5 当成自收全红主线，重罚把红桃垫给敌方，于是北家
+     * 垫♠8 保留红桃。公开信息下这手牌没有已收进展、未亮♥A 且第三大仅♥7，
+     * 不构成可信全红；垫出♥A 后仍留♥K 作保证阻挡张，敌方全红仍不可能。
+     * 应把 ♥A 负分垫给敌方赢墩。
+     */
+    const playedBefore = plays([
+      ['W', C('♠', 10)], ['S', C('♠', 7)], ['E', C('♠', 2)], ['N', C('♠', 9)],
+      ['W', C('♦', 9)], ['S', C('♦', 13)], ['E', C('♦', 10)], ['N', C('♦', 2)],
+      ['S', C('♠', 6)], ['E', C('♠', 14)], ['N', C('♠', 12)], ['W', C('♠', 11)],
+      ['E', C('♦', 7)], ['N', TRANSFORMER], ['W', C('♦', 8)], ['S', SHEEP],
+    ]);
+    const currentTrick = plays([
+      ['S', C('♦', 6)], ['E', C('♦', 12)],
+    ]);
+    const hand = [
+      C('♠', 8), C('♣', 12), C('♥', 7), C('♣', 11), C('♠', 5),
+      C('♥', 5), C('♣', 4), C('♥', 13), HEART_A,
+    ];
+    const ctx = context({
+      seat: 'N',
+      hand,
+      legalCards: hand,
+      currentTrick,
+      capturedCards: {
+        S: [
+          C('♦', 9), C('♦', 13), C('♦', 10), C('♦', 2),
+          C('♦', 7), TRANSFORMER, C('♦', 8), SHEEP,
+        ],
+        E: [C('♠', 6), C('♠', 14), PIG, C('♠', 11)],
+        N: [],
+        W: [C('♠', 10), C('♠', 7), C('♠', 2), C('♠', 9)],
+      },
+      litCards: [SHEEP],
+      revealedLights: [{ card: SHEEP, seat: 'S', isAuto: false }],
+      trickNumber: 5,
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'NOT_LED', '♦': 'LED', '♣': 'LED' },
+      playedCards: [...playedBefore, ...currentTrick],
+      handCounts: { S: 8, E: 8, N: 9, W: 9 },
+      leaderSeat: 'S',
+    });
+    const plan = buildTaskPlan(ctx);
+    expect(plan.tasks.some((task) => task.kind === 'OWN_FULL_RED')).toBe(false);
+    const decision = choosePlayV15(ctx);
+    expect(decision.card).toBe(HEART_A);
+    expect(decision.reason).toContain('把红心负分送给敌方');
+    expect(decision.reason).toContain('把♥A送给敌方');
+    expect(decision.reason).not.toContain('P-55');
+  });
+
   it('plays the relative middle spade to keep both ends', () => {
     const hand = [
       C('♠', 11), C('♦', 12), C('♠', 10), C('♠', 5), C('♠', 13),

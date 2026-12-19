@@ -757,7 +757,29 @@ function fullRedFacts(
       ownHandHearts.map((card) => cardRank(card)),
       unseenHeartRanks(context, seat),
     );
-  const notCredible = blockedByOwnHearts || partnerFullRedNotCredible || ownFullRedImpossible;
+  /*
+   * 没有已收红桃、也没有亮♥A 表明路线时，仅持 ♥A/K 加小牌（第三大<10）且
+   * 红桃仍分散在别家，不能把自收全红当成可信主线。1_1_1 第5墩：北家持
+   * ♥A/K/7/5、已收0张红桃、13张红桃尚未出，南家已收羊与变压器，双方全红
+   * 可能性都很低。旧逻辑把 OWN_FULL_RED 排到首位，令 ♥A/K 因“红桃被敌方
+   * 收走”反被重罚，北家改垫♠8 保留红桃，错过把 ♥A 垫给敌方赢墩的负分。
+   * 保留真正有控制力或已亮/已收进展的路线；这里只收窄低结构、无进展的自收全红。
+   */
+  const ownSortedHeartRanks = ownHandHearts
+    .map((card) => cardRank(card))
+    .sort((left, right) => right - left);
+  const ownLowHeartWithoutProgress =
+    target === seat &&
+    captured === 0 &&
+    !litHeartA &&
+    ownHandHearts.length >= 3 &&
+    ownHandHearts.length <= 5 &&
+    (ownSortedHeartRanks[2] ?? 0) < 10;
+  const notCredible =
+    blockedByOwnHearts ||
+    partnerFullRedNotCredible ||
+    ownFullRedImpossible ||
+    ownLowHeartWithoutProgress;
 
   const remaining = context.handCounts?.[seat] ?? context.hand.length;
   let probability = 0.03 + captured * 0.07 + controls * 0.05 + (litHeartA ? 0.12 : 0);

@@ -858,6 +858,7 @@ function taskBias(
   card: CardCode,
   facts: CandidateFacts,
   knownPlayed: ReadonlySet<CardCode>,
+  applyPartnerFullRedGate = true,
 ): { score: number; reason: string | null; critical?: boolean } {
   const seat = context.seat;
   const partner = plan.partner;
@@ -1869,8 +1870,19 @@ function taskBias(
        * partner full-red. With no urgent burden there is no reason to commit
        * the heart before partner's card has actually held; wait for a later
        * trick where we either know partner wins or the all-red is dead.
+       *
+       * “红桃未出时不随便垫♥”只在同伴全红路线尚未被公开信息判死/判不可信时
+       * 成立。同伴全红已不可能（或已不可信）时仍机械保留红桃，会错过把红桃
+       * 负分垫给敌方赢墩的机会（1_1_1 T5：南家已收羊+变压器但0张红桃，北家
+       * 持♥A/K/7/5）。推演内部保留旧行为，避免低样本 rollout 改变既有牌序
+       * 平局；真实决策按可信度前提执行。
        */
+      const partnerFullRedPossible =
+        !applyPartnerFullRedGate ||
+        (plan.partnerFullRed.status === 'ACTIVE' &&
+          !plan.partnerFullRed.notCredible);
       if (
+        partnerFullRedPossible &&
         cardIsHeart &&
         !facts.followingSuit &&
         facts.existingWinner !== null &&
@@ -3348,6 +3360,7 @@ export function evaluateCardWithTaskPlan(
   card: CardCode,
   plan: TaskPlan,
   leading: boolean,
+  applyPartnerFullRedGate = true,
 ): TaskCardEvaluation {
   const lit = new Set(context.litCards);
   const knownPlayed = knownPlayedSet(context.playedCards ?? [], context.capturedCards);
@@ -3356,7 +3369,15 @@ export function evaluateCardWithTaskPlan(
   const reasons: string[] = [];
 
   plan.tasks.forEach((task, index) => {
-    const bias = taskBias(task, context, plan, card, facts, knownPlayed);
+    const bias = taskBias(
+      task,
+      context,
+      plan,
+      card,
+      facts,
+      knownPlayed,
+      applyPartnerFullRedGate,
+    );
     if (bias.score === 0) return;
     const critical =
       task.kind === 'AVOID_PIG' ||
