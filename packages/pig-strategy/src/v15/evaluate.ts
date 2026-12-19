@@ -548,6 +548,19 @@ export function projectTrickWinner(
       counts[seat] > 0,
   );
   const totalSlots = nonVoid.reduce((sum, seat) => sum + counts[seat], 0);
+  /*
+   * In the forced-beat (pig) branch only pending seats can still act. Seats
+   * that already played are out of the decision even though they still hold
+   * unknown cards; counting their slots in the anonymous pool overstates a
+   * pending opponent's chance of being forced to take the pig.
+   */
+  const pendingTotalSlots = pending
+    .filter(
+      (seat) => seat !== context.seat &&
+        !shownVoidIn(context, seat, leadSuit) &&
+        counts[seat] > 0,
+    )
+    .reduce((sum, seat) => sum + counts[seat], 0);
   const beatingCount = hiddenBeating.length;
 
   /*
@@ -575,14 +588,14 @@ export function projectTrickWinner(
       if (
         !shownVoidIn(context, seat, leadSuit) &&
         counts[seat] > 0 &&
-        totalSlots > 0
+        pendingTotalSlots > 0
       ) {
         const handSize = counts[seat];
-        const denominator = combinations(totalSlots, handSize);
+        const denominator = combinations(pendingTotalSlots, handSize);
         if (denominator > 0) {
-          const noDuck = combinations(totalSlots - ducking.length, handSize);
+          const noDuck = combinations(pendingTotalSlots - ducking.length, handSize);
           const noLead = combinations(
-            totalSlots - ducking.length - beating.length,
+            pendingTotalSlots - ducking.length - beating.length,
             handSize,
           );
           probability = Math.max(0, Math.min(1, (noDuck - noLead) / denominator));

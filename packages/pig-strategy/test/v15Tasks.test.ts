@@ -12,8 +12,9 @@ import {
   type TrickPlay,
 } from '@card-platform/pig-domain';
 import { partnerShortSuitProfile } from '../src/v15/evaluate';
-import { choosePlayV15 } from '../src/v15/play';
-import { evaluateCardWithTaskPlan } from '../src/v15/planner';
+import { evaluateCardWithTaskPlan, ownLitPigExitRoute } from '../src/v15/planner';
+import { applyLookahead, buildCandidates, choosePlayV15 } from '../src/v15/play';
+import { evaluateLightingPosture } from '../src/v15/posture';
 import { buildTaskPlan, formatTaskPlan, isOwnSellTaskKind } from '../src/v15/tasks';
 
 const C = encodeCard;
@@ -1771,4 +1772,190 @@ describe('V1.5 task planner', () => {
       '己方红桃超过3张且同伴仍可能收全红',
     );
   });
+  it('classifies own lit-pig hands without full-red or slam plans as the exit route', () => {
+    const exitCtx = context({
+      seat: 'N',
+      hand: [PIG, C('♥', 10), C('♣', 4), C('♦', 6), C('♠', 4)],
+      legalCards: [PIG, C('♥', 10), C('♣', 4), C('♦', 6), C('♠', 4)],
+      litCards: [PIG],
+      revealedLights: [{ card: PIG, seat: 'N', isAuto: false }],
+      handCounts: { S: 5, E: 5, N: 5, W: 5 },
+    });
+    const exitPlan = buildTaskPlan(exitCtx);
+    expect(exitPlan.tasks.some((task) =>
+      task.kind === 'OWN_FULL_RED' ||
+      task.kind === 'HELP_PARTNER_FULL_RED' ||
+      task.kind === 'OWN_SLAM' ||
+      task.kind === 'HELP_PARTNER_SLAM'
+    )).toBe(false);
+    expect(ownLitPigExitRoute(exitCtx, exitPlan)).toBe(true);
+
+    const fullRedCtx = context({
+      seat: 'N',
+      hand: [
+        C('♥', 14), C('♥', 13), C('♥', 12), C('♥', 11), C('♣', 4), PIG,
+      ],
+      legalCards: [
+        C('♥', 14), C('♥', 13), C('♥', 12), C('♥', 11), C('♣', 4), PIG,
+      ],
+      litCards: [PIG, HEART_A],
+      revealedLights: [
+        { card: PIG, seat: 'N', isAuto: false },
+        { card: HEART_A, seat: 'N', isAuto: false },
+      ],
+      handCounts: { S: 6, E: 6, N: 6, W: 6 },
+    });
+    const fullRedPlan = buildTaskPlan(fullRedCtx);
+    expect(fullRedPlan.tasks.some((task) => task.kind === 'OWN_FULL_RED')).toBe(true);
+    expect(ownLitPigExitRoute(fullRedCtx, fullRedPlan)).toBe(false);
+  });
+
+  it('follows short hearts high-first on the own-lit-pig exit route (1_1_2 T4)', () => {
+    const t1 = played([
+      ['E', C('♠', 8)], ['N', C('♠', 10)],
+      ['W', C('♠', 13)], ['S', C('♠', 5)],
+    ]);
+    const t2 = played([
+      ['W', C('♠', 7)], ['S', C('♠', 2)],
+      ['E', C('♠', 11)], ['N', C('♠', 9)],
+    ]);
+    const t3 = played([
+      ['E', C('♠', 3)], ['N', PIG],
+      ['W', C('♠', 14)], ['S', C('♦', 7)],
+    ]);
+    const currentTrick = played([
+      ['W', C('♥', 7)], ['S', C('♥', 9)], ['E', C('♥', 5)],
+    ]);
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand: [
+        C('♠', 6), C('♦', 6), C('♣', 4), C('♣', 13), C('♦', 9),
+        C('♥', 11), C('♦', 13), C('♣', 2), C('♥', 10), C('♠', 4),
+      ],
+      legalCards: [C('♥', 11), C('♥', 10)],
+      currentTrick,
+      capturedCards: {
+        S: [],
+        E: [C('♠', 7), C('♠', 2), C('♠', 11), C('♠', 9)],
+        N: [],
+        W: [
+          C('♠', 8), C('♠', 10), C('♠', 13), C('♠', 5),
+          C('♠', 3), PIG, C('♠', 14), C('♦', 7),
+        ],
+      },
+      playedCards: [...t1, ...t2, ...t3, ...currentTrick],
+      litCards: [PIG],
+      revealedLights: [{ card: PIG, seat: 'N', isAuto: false }],
+      teamScores: { A: -520, B: -200 },
+      dealNumber: 2,
+      trickNumber: 4,
+      leaderSeat: 'W',
+      handCounts: { S: 9, E: 9, N: 10, W: 9 },
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'NOT_LED' },
+    }));
+    expect(decision.card).toBe(C('♥', 11));
+    expect(decision.reason).toContain('自己亮猪走脱手牌路线');
+  });
+
+  it('leads the short heart exit on the own-lit-pig route (1_1_2 T5)', () => {
+    const t1 = played([
+      ['E', C('♠', 8)], ['N', C('♠', 10)],
+      ['W', C('♠', 13)], ['S', C('♠', 5)],
+    ]);
+    const t2 = played([
+      ['W', C('♠', 7)], ['S', C('♠', 2)],
+      ['E', C('♠', 11)], ['N', C('♠', 9)],
+    ]);
+    const t3 = played([
+      ['E', C('♠', 3)], ['N', PIG],
+      ['W', C('♠', 14)], ['S', C('♦', 7)],
+    ]);
+    const t4 = played([
+      ['W', C('♥', 7)], ['S', C('♥', 9)],
+      ['E', C('♥', 5)], ['N', C('♥', 11)],
+    ]);
+    const hand = [
+      C('♠', 6), C('♦', 6), C('♣', 4), C('♣', 13), C('♦', 9),
+      C('♦', 13), C('♣', 2), C('♥', 10), C('♠', 4),
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand,
+      legalCards: hand,
+      capturedCards: {
+        S: [],
+        E: [C('♠', 7), C('♠', 2), C('♠', 11), C('♠', 9)],
+        N: [C('♥', 7), C('♥', 9), C('♥', 5), C('♥', 11)],
+        W: [
+          C('♠', 8), C('♠', 10), C('♠', 13), C('♠', 5),
+          C('♠', 3), PIG, C('♠', 14), C('♦', 7),
+        ],
+      },
+      playedCards: [...t1, ...t2, ...t3, ...t4],
+      litCards: [PIG],
+      revealedLights: [{ card: PIG, seat: 'N', isAuto: false }],
+      teamScores: { A: -520, B: -200 },
+      dealNumber: 2,
+      trickNumber: 5,
+      leaderSeat: 'N',
+      handCounts: { S: 9, E: 9, N: 9, W: 9 },
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'NOT_LED', '♣': 'NOT_LED' },
+    }));
+    expect(decision.card).toBe(C('♥', 10));
+    expect(decision.reason).toContain('自己亮猪走脱手牌路线');
+  });
+
+  it('preserves the static club continuation lead against lookahead noise (1_1_1 T3)', () => {
+    const t1 = played([
+      ['S', C('♠', 9)], ['E', C('♠', 10)],
+      ['N', C('♠', 11)], ['W', C('♠', 7)],
+    ]);
+    const t2 = played([
+      ['N', C('♣', 9)], ['W', C('♣', 7)],
+      ['S', C('♣', 4)], ['E', C('♣', 8)],
+    ]);
+    const hand = [
+      C('♠', 8), C('♣', 13), C('♥', 3), C('♣', 12), C('♦', 7), C('♣', 6),
+      C('♠', 13), C('♦', 5), C('♥', 12), C('♦', 4), C('♣', 5),
+    ];
+    const ctx = context({
+      seat: 'N',
+      hand,
+      legalCards: hand,
+      capturedCards: {
+        S: [],
+        E: [],
+        N: [...t1.map((play) => play.card), ...t2.map((play) => play.card)],
+        W: [],
+      },
+      playedCards: [...t1, ...t2],
+      litCards: [SHEEP],
+      revealedLights: [{ card: SHEEP, seat: 'S', isAuto: false }],
+      trickNumber: 3,
+      leaderSeat: 'N',
+      handCounts: { S: 11, E: 11, N: 11, W: 11 },
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'LED' },
+    });
+    const decision = choosePlayV15(ctx);
+    expect(decision.card).toBe(C('♣', 6));
+    expect(decision.card).not.toBe(C('♥', 3));
+    expect(decision.reason).toContain('连续行动');
+
+    const plan = buildTaskPlan(ctx);
+    const posture = evaluateLightingPosture(ctx.teamScores ?? { A: 0, B: 0 }, ctx.seat, ctx.dealNumber ?? 1);
+    const candidates = buildCandidates(ctx, posture, plan, true);
+    const staticTop = [...candidates].sort(
+      (left, right) =>
+        (right.staticScore ?? right.score) - (left.staticScore ?? left.score) ||
+        left.card - right.card,
+    )[0]!;
+    expect(staticTop.card).toBe(C('♣', 6));
+    expect(staticTop.reasons.join(' ')).toContain('连续行动');
+    const looked = applyLookahead(ctx, plan, candidates);
+    const lookedTop = [...looked].sort(
+      (left, right) => right.score - left.score || left.card - right.card,
+    )[0]!;
+    expect(lookedTop.card).toBe(C('♣', 6));
+  });
+
 });

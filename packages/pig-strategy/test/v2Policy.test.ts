@@ -1,8 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
   EMPTY_FIRST_LED_STATUS,
+  HEART_A,
+  PIG,
+  SHEEP,
+  cardSuit,
   encodeCard,
   type CardCode,
+  type PlayDecisionContext,
   type Seat,
 } from '@card-platform/pig-domain';
 import {
@@ -12,6 +17,7 @@ import {
   policyObservationFromState,
   validateV2ParameterValues,
   type DealSimState,
+  type V2PolicyObservation,
 } from '../src/v2';
 import { initialContext, simulateFirstLegalUntilHands } from './v2TestFixtures';
 
@@ -177,6 +183,264 @@ describe('V2 public policy models (P2)', () => {
     expect('roundNumber' in minimalObservation).toBe(false);
     expect(minimalObservation.playedCards).toEqual([]);
     expect(minimalObservation.revealedLights).toEqual([]);
+  });
+
+  it('preserves West’s last heart stopper on the 1_1_1 trick-4 public rule', () => {
+    const C = encodeCard;
+    const t4 = (overrides: Partial<V2PolicyObservation> = {}): V2PolicyObservation => {
+      const currentTrick = [
+        { seat: 'S' as const, card: C('♥', 14) },
+        { seat: 'E' as const, card: C('♠', 5) },
+        { seat: 'N' as const, card: C('♥', 10) },
+      ];
+      return {
+        seat: 'W',
+        hand: [
+          C('♥', 13), C('♥', 4), C('♥', 3), C('♠', 10), C('♣', 14),
+          C('♠', 8), C('♣', 4), C('♦', 11), C('♦', 6), C('♦', 14),
+        ],
+        legalCards: [C('♥', 13), C('♥', 4), C('♥', 3)],
+        currentTrick,
+        playedCards: currentTrick,
+        capturedCards: {
+          S: [C('♥', 8), C('♥', 11), C('♥', 6), C('♥', 12)],
+          E: [C('♠', 13), PIG, SHEEP],
+          N: [],
+          W: [],
+        },
+        litCards: [HEART_A],
+        revealedLights: [{ card: HEART_A, seat: 'S', isAuto: false }],
+        firstLedSuitStatus: {
+          '♠': 'LED', '♥': 'LED', '♦': 'NOT_LED', '♣': 'LED',
+        },
+        teamScores: { A: 0, B: 0 },
+        ...overrides,
+      };
+    };
+    const parameters = defaultV2ParameterValues();
+    const base = policyActionDistribution(t4(), 'SAME_PACKAGE', parameters);
+    expect(base[0]!.card).toBe(C('♥', 3));
+
+    const withTen = policyActionDistribution(t4({
+      hand: [
+        C('♥', 13), C('♥', 10), C('♥', 3), C('♠', 10), C('♣', 14),
+        C('♠', 8), C('♣', 4), C('♦', 11), C('♦', 6), C('♦', 14),
+      ],
+      legalCards: [C('♥', 13), C('♥', 10), C('♥', 3)],
+    }), 'SAME_PACKAGE', parameters);
+    expect(withTen[0]!.card).toBe(C('♥', 10));
+
+    const dangerous = policyActionDistribution(t4({
+      teamScores: { A: 0, B: -800 },
+    }), 'SAME_PACKAGE', parameters);
+    expect(dangerous[0]!.card).toBe(C('♥', 13));
+  });
+
+  it('syncs the enemy-lit-sheep opening diamond gate with docs 7.1', () => {
+    const C = encodeCard;
+    const parameters = defaultV2ParameterValues();
+    const observation = (
+      seat: Seat,
+      hand: readonly CardCode[],
+    ): V2PolicyObservation => ({
+      seat,
+      hand,
+      legalCards: hand,
+      currentTrick: [],
+      playedCards: [],
+      capturedCards: { S: [], E: [], N: [], W: [] },
+      litCards: [SHEEP],
+      revealedLights: [{ card: SHEEP, seat: 'E', isAuto: false }],
+      firstLedSuitStatus: { ...EMPTY_FIRST_LED_STATUS },
+      teamScores: { A: 0, B: 0 },
+    });
+
+    const upper = policyActionDistribution(
+      observation('S', [
+        C('♦', 9), C('♦', 8), C('♠', 5), C('♣', 6), C('♥', 5), C('♥', 8),
+      ]),
+      'SAME_PACKAGE',
+      parameters,
+    );
+    expect(upper[0]!.card).toBeDefined();
+    expect(cardSuit(upper[0]!.card)).toBe('♦');
+
+    const lowerBlocked = policyActionDistribution(
+      observation('N', [
+        C('♦', 9), C('♦', 8), C('♠', 5), C('♣', 6), C('♥', 5), C('♥', 8),
+      ]),
+      'SAME_PACKAGE',
+      parameters,
+    );
+    expect(cardSuit(lowerBlocked[0]!.card)).not.toBe('♦');
+
+    const lowerAllowed = policyActionDistribution(
+      observation('N', [
+        C('♦', 14), C('♦', 9), C('♦', 8), C('♦', 7), C('♠', 5), C('♣', 6),
+      ]),
+      'SAME_PACKAGE',
+      parameters,
+    );
+    expect(cardSuit(lowerAllowed[0]!.card)).toBe('♦');
+  });
+
+  it('syncs own-lit-pig short-suit high-first and forced ♠Q public biases', () => {
+    const C = encodeCard;
+    const parameters = defaultV2ParameterValues();
+    const followT4 = (): V2PolicyObservation => {
+      const currentTrick = [
+        { seat: 'W' as const, card: C('♥', 7) },
+        { seat: 'S' as const, card: C('♥', 9) },
+        { seat: 'E' as const, card: C('♥', 5) },
+      ];
+      return {
+        seat: 'N',
+        hand: [
+          C('♠', 6), C('♦', 6), C('♣', 4), C('♣', 13), C('♦', 9),
+          C('♥', 11), C('♦', 13), C('♣', 2), C('♥', 10), C('♠', 4),
+        ],
+        legalCards: [C('♥', 11), C('♥', 10)],
+        currentTrick,
+        playedCards: currentTrick,
+        capturedCards: {
+          S: [], E: [], N: [],
+          W: [C('♠', 3), C('♠', 12), C('♠', 14), C('♦', 7)],
+        },
+        litCards: [PIG],
+        revealedLights: [{ card: PIG, seat: 'N', isAuto: false }],
+        firstLedSuitStatus: {
+          '♠': 'LED', '♥': 'LED', '♦': 'LED', '♣': 'NOT_LED',
+        },
+        teamScores: { A: -520, B: -200 },
+      };
+    };
+    const follow = policyActionDistribution(
+      followT4(),
+      'SAME_PACKAGE',
+      parameters,
+    );
+    expect(follow[0]!.card).toBe(C('♥', 11));
+
+    const leadT5 = policyActionDistribution({
+      ...followT4(),
+      currentTrick: [],
+      hand: [
+        C('♠', 6), C('♦', 6), C('♣', 4), C('♣', 13), C('♦', 9),
+        C('♦', 13), C('♣', 2), C('♥', 10), C('♠', 4),
+      ],
+      legalCards: [
+        C('♠', 6), C('♦', 6), C('♣', 4), C('♣', 13), C('♦', 9),
+        C('♦', 13), C('♣', 2), C('♥', 10), C('♠', 4),
+      ],
+      playedCards: [],
+      firstLedSuitStatus: {
+        '♠': 'LED', '♥': 'LED', '♦': 'LED', '♣': 'NOT_LED',
+      },
+    }, 'SAME_PACKAGE', parameters);
+    expect(leadT5[0]!.card).toBe(C('♥', 10));
+
+    const t3Spade: V2PolicyObservation = {
+      seat: 'N',
+      hand: [
+        C('♠', 6), C('♦', 6), C('♣', 4), C('♣', 13), C('♦', 9),
+        C('♥', 11), C('♦', 13), C('♣', 2), C('♥', 10), C('♠', 4),
+        PIG,
+      ],
+      legalCards: [C('♠', 6), C('♠', 4), PIG],
+      currentTrick: [{ seat: 'E', card: C('♠', 3) }],
+      playedCards: [
+        { seat: 'E', card: C('♠', 8) }, { seat: 'N', card: C('♠', 10) },
+        { seat: 'W', card: C('♠', 13) }, { seat: 'S', card: C('♠', 5) },
+        { seat: 'W', card: C('♠', 7) }, { seat: 'S', card: C('♠', 2) },
+        { seat: 'E', card: C('♠', 11) }, { seat: 'N', card: C('♠', 9) },
+        { seat: 'E', card: C('♠', 3) },
+      ],
+      capturedCards: {
+        S: [],
+        E: [C('♠', 7), C('♠', 2), C('♠', 11), C('♠', 9)],
+        N: [],
+        W: [C('♠', 8), C('♠', 10), C('♠', 13), C('♠', 5)],
+      },
+      litCards: [PIG],
+      revealedLights: [{ card: PIG, seat: 'N', isAuto: false }],
+      firstLedSuitStatus: {
+        '♠': 'LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'NOT_LED',
+      },
+      handCounts: { S: 10, E: 10, N: 11, W: 10 },
+      teamScores: { A: -520, B: -200 },
+    };
+    const forcedQ = policyActionDistribution(t3Spade, 'SAME_PACKAGE', parameters);
+    expect(forcedQ[0]!.card).toBe(PIG);
+    expect(forcedQ[0]!.heuristicScore).toBeGreaterThan(
+      Math.max(
+        ...forcedQ.slice(1).map((action) => action.heuristicScore),
+        -Infinity,
+      ) + 20,
+    );
+
+    const lastSeat = policyActionDistribution({
+      ...t3Spade,
+      currentTrick: [
+        { seat: 'W', card: C('♠', 7) },
+        { seat: 'S', card: C('♠', 5) },
+        { seat: 'E', card: C('♠', 3) },
+      ],
+      legalCards: [C('♠', 6), C('♠', 4), PIG],
+      handCounts: { S: 10, E: 10, N: 11, W: 10 },
+    }, 'SAME_PACKAGE', parameters);
+    expect(lastSeat[0]!.card).not.toBe(PIG);
+  });
+
+  it('penalizes off-suit heart discards into an opponent winner on 1_1_2 T3', () => {
+    const C = encodeCard;
+    const parameters = defaultV2ParameterValues();
+    const currentTrick = [
+      { seat: 'E' as const, card: C('♠', 3) },
+      { seat: 'N' as const, card: PIG },
+      { seat: 'W' as const, card: C('♠', 14) },
+    ];
+    const observation: V2PolicyObservation = {
+      seat: 'S',
+      hand: [
+        C('♦', 10), C('♦', 8), C('♣', 9), C('♣', 8), C('♦', 7),
+        C('♥', 9), C('♦', 12), C('♣', 7), C('♥', 6), C('♣', 12),
+        C('♣', 5),
+      ],
+      legalCards: [
+        C('♦', 10), C('♦', 8), C('♣', 9), C('♣', 8), C('♦', 7),
+        C('♥', 9), C('♦', 12), C('♣', 7), C('♥', 6), C('♣', 12),
+        C('♣', 5),
+      ],
+      currentTrick,
+      playedCards: [
+        { seat: 'E', card: C('♠', 8) }, { seat: 'N', card: C('♠', 10) },
+        { seat: 'W', card: C('♠', 13) }, { seat: 'S', card: C('♠', 5) },
+        { seat: 'W', card: C('♠', 7) }, { seat: 'S', card: C('♠', 2) },
+        { seat: 'E', card: C('♠', 11) }, { seat: 'N', card: C('♠', 9) },
+        ...currentTrick,
+      ],
+      capturedCards: {
+        S: [],
+        E: [C('♠', 7), C('♠', 2), C('♠', 11), C('♠', 9)],
+        N: [],
+        W: [C('♠', 8), C('♠', 10), C('♠', 13), C('♠', 5)],
+      },
+      litCards: [PIG],
+      revealedLights: [{ card: PIG, seat: 'N', isAuto: false }],
+      firstLedSuitStatus: {
+        '♠': 'LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'NOT_LED',
+      },
+      handCounts: { S: 11, E: 10, N: 11, W: 10 },
+      teamScores: { A: -520, B: -200 },
+    };
+    const actions = policyActionDistribution(observation, 'SAME_PACKAGE', parameters);
+    expect(actions[0]!.card).toBeDefined();
+    expect(cardSuit(actions[0]!.card)).not.toBe('♥');
+    for (const action of actions) {
+      if (cardSuit(action.card) === '♥') {
+        expect(action.heuristicScore).toBeLessThan(actions[0]!.heuristicScore - 20);
+      }
+    }
   });
 
   it('rejects illegal observations', () => {

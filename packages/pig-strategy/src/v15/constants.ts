@@ -171,6 +171,17 @@ export const PLAY_SCORE = {
   LATE_NEGATIVE_SHED: 10,
   LATE_NEGATIVE_SHED_STEP: 2,
   FIRST_HEART_COVER: 120,
+  /**
+   * 首次红桃领出时，自己持双大红桃（如 ♥Q/J）+ 小红桃脱手张且同伴尚未
+   * 行动：打次大红桃（♥QJ 中打 ♥J）喂同伴，让同伴用 ♥K/A 收墩，自己保留
+   * 最大红桃控制并保持捕获堆干净。
+   */
+  PARTNER_HEART_FEED: 60,
+  /**
+   * 残局持羊且另有低方片：直接领羊让同伴的高方片/♦A 收羊；先领低方片会
+   * 让同伴把控制张浪费在无羊的墩上，之后羊反而被敌方大牌带走。
+   */
+  SHEEP_ENDGAME_HANDOFF: 90,
   ENDGAME_SHED: 10,
   /**
    * P-69 敌方全红已被同伴红桃破解后，公开最大的黑桃（♠K/♠A）不再有“控全红”

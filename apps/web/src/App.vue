@@ -47,6 +47,7 @@ import { buildDealRoundScore, type CompletedMatchExport } from './dealReview';
 import { loadDealCorrections } from './dealAnnotations';
 import { nextMatchNumber } from './matchReview';
 import { parseTrialFile, type ImportedTrialFile } from './trialImport';
+import { shouldRevealOtherSeatHands } from './fastFinishReveal';
 
 const keyCards = [PIG, SHEEP, TRANSFORMER, HEART_A];
 type AppRoute = 'home' | 'training';
@@ -476,6 +477,15 @@ const visibleSouthHand = computed(() => {
  */
 const fourAiSeatOpen = ref<Record<Seat, boolean>>({ S: true, E: false, N: false, W: false });
 const fourAiActive = computed(() => gameState.value?.mode === 'FOUR_AI');
+/** 快速收尾/自动打牌阶段：打开其他三家的手牌供观察。 */
+const fastFinishReveal = computed(() =>
+  shouldRevealOtherSeatHands(gameState.value, fastFinishRunning.value),
+);
+const otherSeatHandOpen = computed<Record<'E' | 'N' | 'W', boolean>>(() => ({
+  N: fastFinishReveal.value || (fourAiActive.value && fourAiSeatOpen.value.N),
+  W: fastFinishReveal.value || (fourAiActive.value && fourAiSeatOpen.value.W),
+  E: fastFinishReveal.value || (fourAiActive.value && fourAiSeatOpen.value.E),
+}));
 /** 当前牌桌是否来自导入文件的独立试打。 */
 const trialMode = computed(() => matchController.value?.trialMode === true);
 /** 导入牌副是否带有可供「回放」使用的完整出牌顺序。 */
@@ -1970,7 +1980,7 @@ watch(singleLegalCardKey, () => {
     <section v-if="gameState" class="game-panel" aria-label="拱猪牌桌">
       <div
         class="card-table"
-        :class="{ 'is-dealing': dealing, 'is-four-ai': fourAiActive }"
+        :class="{ 'is-dealing': dealing, 'is-four-ai': fourAiActive, 'is-fast-finish-reveal': fastFinishReveal }"
         aria-label="牌桌座位"
       >
         <aside class="table-info" aria-label="对局比分与局数">
@@ -2010,12 +2020,12 @@ watch(singleLegalCardKey, () => {
               :played-cards="gameState.playedCards.map(({ card }) => card)"
             />
             <Hand
-              :cards="fourAiActive && fourAiSeatOpen.N ? fourAiSeatHands.N : []"
+              :cards="otherSeatHandOpen.N ? fourAiSeatHands.N : []"
               :count="dealtCountFor('N')"
-              :face-down="!fourAiActive || !fourAiSeatOpen.N"
-              :back-size="fourAiActive ? 'xxl' : 'xs'"
+              :face-down="!otherSeatHandOpen.N"
+              :back-size="fourAiActive || fastFinishReveal ? 'xxl' : 'xs'"
               position="N"
-              :four-ai="fourAiActive"
+              :four-ai="fourAiActive || fastFinishReveal"
             />
             <CapturedCards :cards="gameState.capturedCards.N" :auto-lit-cards="autoLitCardCodes" :lit-cards="litCardCodes" />
           </div>
@@ -2050,12 +2060,12 @@ watch(singleLegalCardKey, () => {
           />
           <div class="seat-hand-row">
             <Hand
-              :cards="fourAiActive && fourAiSeatOpen.W ? fourAiSeatHands.W : []"
+              :cards="otherSeatHandOpen.W ? fourAiSeatHands.W : []"
               :count="dealtCountFor('W')"
-              :face-down="!fourAiActive || !fourAiSeatOpen.W"
-              :back-size="fourAiActive ? 'xxl' : 'xs'"
+              :face-down="!otherSeatHandOpen.W"
+              :back-size="fourAiActive || fastFinishReveal ? 'xxl' : 'xs'"
               position="W"
-              :four-ai="fourAiActive"
+              :four-ai="fourAiActive || fastFinishReveal"
             />
             <TurnArrow v-if="isSeatTurn('W')" position="W" />
           </div>
@@ -2163,12 +2173,12 @@ watch(singleLegalCardKey, () => {
           />
           <div class="seat-hand-row">
             <Hand
-              :cards="fourAiActive && fourAiSeatOpen.E ? fourAiSeatHands.E : []"
+              :cards="otherSeatHandOpen.E ? fourAiSeatHands.E : []"
               :count="dealtCountFor('E')"
-              :face-down="!fourAiActive || !fourAiSeatOpen.E"
-              :back-size="fourAiActive ? 'xxl' : 'xs'"
+              :face-down="!otherSeatHandOpen.E"
+              :back-size="fourAiActive || fastFinishReveal ? 'xxl' : 'xs'"
               position="E"
-              :four-ai="fourAiActive"
+              :four-ai="fourAiActive || fastFinishReveal"
             />
             <TurnArrow v-if="isSeatTurn('E')" position="E" />
           </div>

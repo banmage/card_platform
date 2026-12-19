@@ -1437,6 +1437,17 @@ h2 {
   padding-bottom: 0;
 }
 
+/* 快速收尾自动打牌阶段：其他三家手牌已打开，窄屏允许横向滚动查看 */
+.card-table.is-fast-finish-reveal .seat-hand-row {
+  max-width: 100%;
+  overflow-x: auto;
+  padding-bottom: 4px;
+}
+
+.card-table.is-fast-finish-reveal:not(.is-four-ai) .hand.is-four-ai {
+  overflow-x: auto;
+}
+
 /* 中等宽度下进一步压缩叠放步长，保证四家手牌都能完整落在视区内 */
 @media (max-width: 1100px) {
   .card-table.is-four-ai .hand.is-four-ai {

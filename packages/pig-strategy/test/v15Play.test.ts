@@ -12,10 +12,17 @@ import {
   type TrickPlay,
 } from '@card-platform/pig-domain';
 import { createStrategySession } from '../src/strategySession';
-import { choosePlayV15 } from '../src/v15/play';
+import { shouldUseLookahead } from '../src/v15/lookahead';
+import { applyLookahead, buildCandidates, choosePlayV15 } from '../src/v15/play';
+import { evaluateLightingPosture } from '../src/v15/posture';
 import { knownTrickWinner, projectTrickWinner } from '../src/v15/evaluate';
+import { buildTaskPlan } from '../src/v15/tasks';
 
 const C = encodeCard;
+
+function played(entries: readonly (readonly [Seat, CardCode])[]): TrickPlay[] {
+  return entries.map(([seat, card]) => ({ seat, card }));
+}
 
 function context(overrides: Partial<PlayDecisionContext> & {
   readonly seat: Seat;
@@ -354,7 +361,13 @@ describe('V1.5-lite play core', () => {
 });
 
 describe('V1.5-lite first-lead and signal protocols', () => {
-  it('blocks an opening diamond when the sheep is lit by an opponent', () => {
+  it('leads an opening diamond from the upper seat when the sheep is lit by an opponent', () => {
+    /*
+     * Docs 7.1: when an opponent lights the sheep, the seat immediately before
+     * that lighter in action order (上家) should contest the first diamond to
+     * disrupt the opponents' 呆傻牵羊 signal. SEATS is S→E→N→W→S, so S is the
+     * upper seat of lighter E and is allowed to lead ♦.
+     */
     const hand = [C('♦', 9), C('♦', 8), C('♠', 5), C('♣', 6), C('♥', 5), C('♥', 8)];
     const decision = choosePlayV15(context({
       seat: 'S',
@@ -363,8 +376,42 @@ describe('V1.5-lite first-lead and signal protocols', () => {
       litCards: [SHEEP],
       revealedLights: [{ card: SHEEP, seat: 'E', isAuto: false }],
     }));
+    expect(cardSuit(decision.card)).toBe('♦');
+    expect(decision.card).toBe(C('♦', 9));
+    expect(decision.reason).not.toContain('首次上手方片闸门：未满足');
+  });
+
+  it('blocks an opening diamond from the lower seat when the sheep is lit by an opponent', () => {
+    /*
+     * N is the lower seat (下家) of lighter E. Without the 4+ diamonds with a
+     * sheep-pen honor (♦A/K/Q) exception, docs 7.1 forbids leading a diamond.
+     */
+    const hand = [C('♦', 9), C('♦', 8), C('♠', 5), C('♣', 6), C('♥', 5), C('♥', 8)];
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand,
+      legalCards: hand,
+      litCards: [SHEEP],
+      revealedLights: [{ card: SHEEP, seat: 'E', isAuto: false }],
+    }));
     expect(cardSuit(decision.card)).not.toBe('♦');
-    expect(decision.reason).toContain('方片闸门');
+    expect(decision.reason).toContain('首次上手方片闸门');
+  });
+
+  it('allows the lower seat to open diamonds with 4+ diamonds including a sheep pen', () => {
+    const hand = [
+      C('♦', 14), C('♦', 9), C('♦', 8), C('♦', 7),
+      C('♠', 5), C('♣', 6),
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand,
+      legalCards: hand,
+      litCards: [SHEEP],
+      revealedLights: [{ card: SHEEP, seat: 'E', isAuto: false }],
+    }));
+    expect(cardSuit(decision.card)).toBe('♦');
+    expect(decision.reason).not.toContain('首次上手方片闸门：未满足');
   });
 
   it('leads a small diamond to show ♦A and keeps the ace for the sheep', () => {
@@ -2234,5 +2281,134 @@ describe('V1.5.2-lite 牌型控牌与牌序原则', () => {
     }));
     expect(decision.card).toBe(C('♠', 3));
     expect(decision.reason).not.toContain('同门只剩两张');
+  });
+});
+
+describe('V1.5.2-lite forced-pig projection and own-lit-pig spade lock', () => {
+  it('uses only pending seats in the forced-pig projection denominator', () => {
+    /*
+     * South leads the pig and East follows ♠3; North is next and West is
+     * last. East/South still hold 10 unknown cards each, but they already
+     * played this trick and cannot act again. With only ♠K/♠A unseen above
+     * the pig and no ducking spades, West (2 cards) must be forced to beat
+     * the pig with probability 1; counting East/South's dead slots diluted
+     * West's forced probability to ~18%.
+     */
+    const ctx = context({
+      seat: 'N',
+      hand: [C('♥', 3), C('♥', 4)],
+      legalCards: [C('♥', 3), C('♥', 4)],
+      currentTrick: [],
+      playedCards: [],
+      handCounts: { S: 10, E: 10, N: 2, W: 2 },
+      leaderSeat: 'S',
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'NOT_LED' },
+    });
+    const candidateTrick: readonly TrickPlay[] = [
+      { seat: 'S', card: PIG },
+      { seat: 'E', card: C('♠', 3) },
+    ];
+    const known = new Set<CardCode>([
+      C('♠', 2), C('♠', 4), C('♠', 5), C('♠', 6), C('♠', 7),
+      C('♠', 8), C('♠', 9), C('♠', 10), C('♠', 11),
+    ]);
+    const projection = projectTrickWinner(ctx, candidateTrick, known);
+    expect(projection.winner).toBe('W');
+    expect(projection.probabilities.W).toBeCloseTo(1, 5);
+  });
+
+  it('hard-locks ♠Q and skips lookahead when only ♠A can beat the lit pig', () => {
+    const t1 = played([
+      ['E', C('♠', 8)], ['N', C('♠', 10)],
+      ['W', C('♠', 13)], ['S', C('♠', 5)],
+    ]);
+    const t2 = played([
+      ['W', C('♠', 7)], ['S', C('♠', 2)],
+      ['E', C('♠', 11)], ['N', C('♠', 9)],
+    ]);
+    const current = played([['E', C('♠', 3)]]);
+    const hand = [
+      C('♠', 6), C('♦', 6), C('♣', 4), C('♣', 13), C('♦', 9), C('♥', 11),
+      C('♦', 13), C('♣', 2), C('♥', 10), C('♠', 4), PIG,
+    ];
+    const ctx = context({
+      seat: 'N',
+      hand,
+      legalCards: [C('♠', 6), C('♠', 4), PIG],
+      currentTrick: current,
+      capturedCards: {
+        S: [],
+        E: [C('♠', 7), C('♠', 2), C('♠', 11), C('♠', 9)],
+        N: [],
+        W: [C('♠', 8), C('♠', 10), C('♠', 13), C('♠', 5)],
+      },
+      playedCards: [...t1, ...t2, ...current],
+      litCards: [PIG, TRANSFORMER],
+      revealedLights: [
+        { card: PIG, seat: 'N', isAuto: false },
+        { card: TRANSFORMER, seat: 'E', isAuto: false },
+      ],
+      teamScores: { A: -520, B: -200 },
+      dealNumber: 2,
+      trickNumber: 3,
+      leaderSeat: 'E',
+      handCounts: { S: 10, E: 10, N: 11, W: 10 },
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'NOT_LED' },
+    });
+    expect(shouldUseLookahead(ctx, { firstLead: buildTaskPlan(ctx).firstLead })).toBe(true);
+    const plan = buildTaskPlan(ctx);
+    const posture = evaluateLightingPosture(ctx.teamScores ?? { A: 0, B: 0 }, ctx.seat, ctx.dealNumber ?? 1);
+    const candidates = buildCandidates(ctx, posture, plan, false);
+    expect(candidates).toHaveLength(1);
+    expect(candidates[0]!.card).toBe(PIG);
+    expect(candidates[0]!.reasons.join(' ')).toContain('坚决打♠Q');
+    const looked = applyLookahead(ctx, plan, candidates);
+    expect(looked).toEqual(candidates);
+    expect(looked[0]!.reasons.join(' ')).not.toContain('固定深度推演');
+  });
+
+  it('does not hard-lock ♠Q when partner is already winning the spade trick', () => {
+    const t1 = played([
+      ['E', C('♠', 8)], ['N', C('♠', 10)],
+      ['W', C('♠', 13)], ['S', C('♠', 5)],
+    ]);
+    const t2 = played([
+      ['W', C('♠', 7)], ['S', C('♠', 2)],
+      ['E', C('♠', 11)], ['N', C('♠', 9)],
+    ]);
+    const current = played([
+      ['E', C('♠', 3)], ['S', C('♠', 13)],
+    ]);
+    const hand = [
+      C('♠', 6), C('♦', 6), C('♣', 4), C('♣', 13), C('♦', 9), C('♥', 11),
+      C('♦', 13), C('♣', 2), C('♥', 10), C('♠', 4), PIG,
+    ];
+    const ctx = context({
+      seat: 'N',
+      hand,
+      legalCards: [C('♠', 6), C('♠', 4), PIG],
+      currentTrick: current,
+      capturedCards: {
+        S: [],
+        E: [C('♠', 7), C('♠', 2), C('♠', 11), C('♠', 9)],
+        N: [],
+        W: [C('♠', 8), C('♠', 10), C('♠', 14), C('♠', 5)],
+      },
+      playedCards: [...t1, ...t2, ...current],
+      litCards: [PIG],
+      revealedLights: [{ card: PIG, seat: 'N', isAuto: false }],
+      teamScores: { A: -520, B: -200 },
+      dealNumber: 2,
+      trickNumber: 3,
+      leaderSeat: 'E',
+      handCounts: { S: 10, E: 10, N: 11, W: 10 },
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'NOT_LED' },
+    });
+    const plan = buildTaskPlan(ctx);
+    const posture = evaluateLightingPosture(ctx.teamScores ?? { A: 0, B: 0 }, ctx.seat, ctx.dealNumber ?? 1);
+    const candidates = buildCandidates(ctx, posture, plan, false);
+    expect(candidates.some((candidate) =>
+      candidate.reasons.some((reason) => reason.includes('坚决打♠Q')),
+    )).toBe(false);
   });
 });

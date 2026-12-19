@@ -469,7 +469,7 @@ function unseenHeartRanks(
  * 因为其他三张足以吸收唯一更大的♥A）。正确打法是不要用 ♥K 抢东家的 ♥J，
  * 把大负分红桃垫给东家，并保留一张更大的阻挡张把全红彻底锁死。
  */
-function guaranteedHeartStopper(
+export function guaranteedHeartStopper(
   ownHandHearts: readonly CardCode[],
   unseenRanks: readonly number[],
 ): CardCode | null {

@@ -157,6 +157,17 @@ export const TASK_SCORE = {
   CLEAR_PROTECT_PARTNER: -240,
 
   /**
+   * Own lit-pig exit route. When this seat lit the pig and has no slam/full-red
+   * plan, it must stop hoarding high cards: finish its own short suits (e.g.
+   * ♥J then ♥10) or clear easy-win suits, then sell the pig. The route is
+   * public only (revealed light + own hand) and overrides generic middle-card
+   * ties that keep the smaller card.
+   */
+  LIT_PIG_EXIT_SHORT_LEAD: 140,
+  LIT_PIG_EXIT_SHORT_LENGTH_STEP: 30,
+  LIT_PIG_EXIT_SHORT_RANK: 8,
+
+  /**
    * Lead a partner's shown void so the partner can shed its lit pig/♥A.
    * The short step is deliberately large: when the suit is led, only the
    * lowest card maximises the chance an opponent wins the trick and takes the
@@ -805,6 +816,26 @@ function taskBias(
         return { score: 0, reason: null };
       }
       if (!targetHasProgress && facts.leadSuit !== '♥') {
+        /*
+         * Even before the target has captured a heart, discarding a heart
+         * off-suit into a trick the target is already winning directly starts
+         * its full-red progress. In 1_1_2 T3 West's ♠A wins while ♠Q is in the
+         * trick; South must not dump ♥9 onto it (♦10 is the safe discard).
+         * Keep ordinary non-heart tricks untouched.
+         */
+        if (
+          cardIsHeart &&
+          !facts.followingSuit &&
+          !facts.leading &&
+          facts.winner !== null &&
+          facts.winner === task.target
+        ) {
+          return {
+            score: TASK_SCORE.BREAK_TARGET_KEEPS_HEART,
+            reason: `任务：${task.reason}，不能把红桃垫给正在收墩的${task.target}家助其全红`,
+            critical: true,
+          };
+        }
         return { score: 0, reason: null };
       }
       if (!facts.trickHasHeart || facts.winner === null) return { score: 0, reason: null };
@@ -2052,6 +2083,22 @@ function transformerBias(
   }
 
   if (facts.leading && card === TRANSFORMER) {
+    /*
+     * 自己手里仍有未解决的负分红桃（或已收进负分堆）时，不能主动领出
+     * 变压器。此时领出很可能把倍率搬进己方/同伴的负分堆：即便当前敌方
+     * 捕获堆合计为负，也不能只看那一点小负分就给“送变给敌方”的正分。
+     * 先解决负分红桃、保留变压器等待真正干净的负分敌方收容。
+     */
+    if (
+      hasNegatives &&
+      !teamCollectingRun &&
+      throwInRiskBias(context, plan, card, facts, true).score <= 0
+    ) {
+      return {
+        score: TASK_SCORE.TRANSFORMER_TEAM_NEGATIVE,
+        reason: '任务：变压器管理，自己仍有未解决负分红桃，不主动领出变压器，避免倍率落入己方负分堆',
+      };
+    }
     const knownPlayed = knownPlayedSet(context.playedCards ?? [], context.capturedCards);
     const likelySelfWin = isHighestRemaining(TRANSFORMER, context.hand, knownPlayed);
     const before = projectedSeatScore(context.capturedCards[seat], lit, context.redDoubled);
@@ -2096,7 +2143,8 @@ function transformerBias(
       !facts.leading &&
       facts.ourTeamWins &&
       facts.raw < 0 &&
-      !ownFullRedHeartGain
+      !ownFullRedHeartGain &&
+      !facts.firstHeartCover
     ) {
       return {
         score: TASK_SCORE.TRANSFORMER_TEAM_NEGATIVE,
@@ -2509,6 +2557,25 @@ function partnerLastPlayed(
 }
 
 /**
+ * Public own-lit-pig exit route: this seat is the pig lighter and no own or
+ * partner full-red/slam plan owns the hand. In that posture the hand follows
+ * the disposition route (clear short suits, then sell the pig), not partner
+ * sell declarations or card-hoarding conventions.
+ */
+export function ownLitPigExitRoute(
+  context: PlayDecisionContext,
+  plan: TaskPlan,
+): boolean {
+  if (!plan.lightsBySeat[context.seat].includes(PIG)) return false;
+  return !plan.tasks.some((task) =>
+    task.kind === 'OWN_FULL_RED' ||
+    task.kind === 'HELP_PARTNER_FULL_RED' ||
+    task.kind === 'OWN_SLAM' ||
+    task.kind === 'HELP_PARTNER_SLAM'
+  );
+}
+
+/**
  * Principle b: read partner's public declarations and move in the same
  * direction. Three concrete declarations are recognised:
  *
@@ -2526,6 +2593,12 @@ function partnerIntentBias(
   leading: boolean,
 ): { score: number; reason: string | null } {
   if (!leading) return { score: 0, reason: null };
+  /*
+   * A seat that lit the pig has its own exit route. Do not let partner-intent
+   * "lead the partner's short/void suit" bonuses (e.g. 1_1_2 T9 ♣2) hijack the
+   * own short-suit/pig-sale plan.
+   */
+  if (ownLitPigExitRoute(context, plan)) return { score: 0, reason: null };
 
   const seat = context.seat;
   const partner = plan.partner;
@@ -2679,6 +2752,16 @@ function openingBias(
   card: CardCode,
 ): { score: number; reason: string | null } {
   if (!plan.firstLead) return { score: 0, reason: null };
+  /*
+   * `firstLead` only means we have not led yet this deal; it can still be true
+   * at trick 5 or 9 after ducking several leads. The opening declaration
+   * biases describe the early opening only. At trick 9 in 1_1_2 North's first
+   * lead with ♠Q/♥10/♦K/♣2 was scored as "开局…短方片/最短套", overvaluing
+   * ♦K over the short-heart exit. Restrict these biases to the early deal.
+   */
+  if ((context.trickNumber ?? 1) > 3) {
+    return { score: 0, reason: null };
+  }
   const suit = cardSuit(card);
   const rank = cardRank(card);
   const partnerLights = plan.lightsBySeat[plan.partner];
@@ -2784,9 +2867,13 @@ function openingBias(
 
   const litNow = new Set(context.litCards);
   const ownLitPigInHand = litNow.has(PIG) && context.hand.includes(PIG);
-  const sellTask = ownLitPigInHand || plan.tasks.some(
-    (task) => isOwnSellTaskKind(task.kind) || task.kind === 'HELP_PARTNER_SELL',
-  );
+  /*
+   * 短套领出是为了给自己制造缺门卖货；仅“配合同伴亮羊/卖货”而自己手里
+   * 没有任何可卖的负货时，不该把最短套当卖货信号打出去（例如 1_1_1 T3
+   * 北家配合南家亮羊却无货可卖，应先按牌型领高张，不能误领♥3）。
+   */
+  const sellTask = ownLitPigInHand ||
+    plan.tasks.some((task) => isOwnSellTaskKind(task.kind));
   if (sellTask && suitLength(context.hand, suit) <= 2) {
     const lengths = (['♠', '♥', '♦', '♣'] as const)
       .map((entry) => [entry, suitLength(context.hand, entry)] as const)
@@ -3049,6 +3136,56 @@ export function evaluateCardWithTaskPlan(
     score += bias.score * weight;
     if (bias.reason !== null) reasons.push(bias.reason);
   });
+
+  /*
+   * 自己亮猪且没有收全红/满贯计划：走脱手牌路线。先打自己的短套，短套内
+   * 先出大牌（如 1_1_2 的 ♥J→♥10），别为了保留“安全小牌”把大牌留到最后
+   * 被迫收墩。领出短套的权重要压过普通中间张偏好；跟同伴已赢着的短套时
+   * 也优先卸大牌，而不是机械保留小牌。
+   */
+  if (ownLitPigExitRoute(context, plan)) {
+    const suit = cardSuit(card);
+    const suitCards = context.hand.filter((held) => cardSuit(held) === suit);
+    const shortSideSuit =
+      suit !== '♠' && suitCards.length > 0 && suitCards.length <= 2;
+    /*
+     * Do not hijack a partner lit-sheep shed route with our own short-suit
+     * exit lead (e.g. 1_2_1 T6 ♠K must stay the public boss sheep-shed card).
+     */
+    const partnerSheepSellRoute =
+      plan.lightsBySeat[plan.partner].includes(SHEEP) &&
+      plan.sheepOwner === null;
+    /*
+     * When our previous lead was already a short side suit and we still hold
+     * it, continue that suit first; switching to another singleton just
+     * because its rank bonus is higher abandons the declared sell route
+     * (1_1_tasks: first ♦2 then ♦3 with 连续行动).
+     */
+    const continueShortLead =
+      plan.lastOwnLeadSuit !== null &&
+      plan.lastOwnLeadSuit !== '♠' &&
+      plan.lastOwnLeadSuit !== suit &&
+      suitLength(context.hand, plan.lastOwnLeadSuit) > 0 &&
+      suitLength(context.hand, plan.lastOwnLeadSuit) <= 2;
+    if (shortSideSuit) {
+      if (facts.leading) {
+        if (!partnerSheepSellRoute && !continueShortLead) {
+          score +=
+            TASK_SCORE.LIT_PIG_EXIT_SHORT_LEAD +
+            TASK_SCORE.LIT_PIG_EXIT_SHORT_LENGTH_STEP * (2 - suitCards.length) +
+            TASK_SCORE.LIT_PIG_EXIT_SHORT_RANK * (cardRank(card) - 2);
+          reasons.push(
+            `任务：自己亮猪走脱手牌路线，先领短套${suit}${cardLabel(card)}，避免把大牌留到最后`,
+          );
+        }
+      } else if (facts.followingSuit) {
+        score += TASK_SCORE.LIT_PIG_EXIT_SHORT_RANK * (cardRank(card) - 2);
+        reasons.push(
+          `任务：自己亮猪走脱手牌路线，跟短套${suit}时先卸大牌${cardLabel(card)}，避免把大牌留到最后`,
+        );
+      }
+    }
+  }
 
   /*
    * 自己已经收下变压器时，手里的负分红桃是“迟早会进倍率堆”的责任牌。

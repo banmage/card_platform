@@ -16,7 +16,9 @@ import {
   knownPlayedSet,
   projectTrickWinner,
 } from '../src/v15/evaluate';
+import { evaluateCardWithTaskPlan } from '../src/v15/planner';
 import { choosePlayV15 } from '../src/v15/play';
+import { buildTaskPlan } from '../src/v15/tasks';
 
 const C = encodeCard;
 
@@ -1044,7 +1046,7 @@ describe('V1.5.2 convention and discipline regressions', () => {
     expect(decision.reason).toContain('不盖同伴');
   });
 
-  it('does not overtake an opponent’s heart when all-red is already broken', () => {
+  it('dumps its lowest heart when the opponent’s all-red is already broken', () => {
     const hand = [
       C('♥', 12), C('♥', 8), C('♥', 5), C('♣', 2), C('♠', 3),
     ];
@@ -1063,8 +1065,125 @@ describe('V1.5.2 convention and discipline regressions', () => {
       handCounts: { S: 5, E: 5, N: 5, W: 5 },
       leaderSeat: 'E',
     }));
-    expect(decision.card).toBe(C('♥', 8));
-    expect(decision.reason).toContain('不盖对手');
+    expect(decision.card).toBe(C('♥', 5));
+    expect(decision.reason).not.toContain('不盖对手');
+    expect(decision.reason).toContain('避免收红心负分');
+  });
+
+  it('preserves ♥K as the last full-red stopper on 1_1_1 trick 4', () => {
+    /*
+     * 1_1_1 T4: South lit ♥A, covered North’s ♥J with ♥Q on T3 (capturing
+     * four hearts), and now cashes ♥A. West holds ♥K/♥4/♥3. Giving ♥K to
+     * ♥A removes the only guaranteed stopper and hands South the all-red;
+     * West must keep ♥K and follow low with ♥3 instead.
+     */
+    const currentTrick = plays([
+      ['S', C('♥', 14)],
+      ['E', C('♠', 5)],
+      ['N', C('♥', 10)],
+    ]);
+    const decision = choosePlayV15(context({
+      seat: 'W',
+      hand: [
+        C('♥', 13), C('♥', 4), C('♥', 3), C('♠', 10), C('♣', 14),
+        C('♠', 8), C('♣', 4), C('♦', 11), C('♦', 6), C('♦', 14),
+      ],
+      legalCards: [C('♥', 13), C('♥', 4), C('♥', 3)],
+      currentTrick,
+      capturedCards: {
+        S: [C('♥', 8), C('♥', 11), C('♥', 6), C('♥', 12)],
+        E: [C('♠', 13), C('♠', 12), C('♦', 11)],
+        N: [],
+        W: [],
+      },
+      litCards: [HEART_A],
+      revealedLights: [{ card: HEART_A, seat: 'S', isAuto: false }],
+      redDoubled: true,
+      teamScores: { A: 0, B: 0 },
+      trickNumber: 4,
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'NOT_LED', '♣': 'LED' },
+      playedCards: currentTrick,
+      handCounts: { S: 10, E: 10, N: 10, W: 10 },
+      leaderSeat: 'S',
+    }));
+    expect(decision.card).toBe(C('♥', 3));
+    expect(decision.reason).toContain('P-73');
+    expect(decision.reason).toContain('保留最后保证阻挡张♥K');
+    expect(decision.reason).toContain('♥3');
+  });
+
+  it('allows cashing ♥K when another guaranteed heart stopper (♥10) remains', () => {
+    const currentTrick = plays([
+      ['S', C('♥', 14)],
+      ['E', C('♠', 5)],
+      ['N', C('♥', 9)],
+    ]);
+    const decision = choosePlayV15(context({
+      seat: 'W',
+      hand: [
+        C('♥', 13), C('♥', 10), C('♥', 3), C('♠', 10), C('♣', 14),
+        C('♠', 8), C('♣', 4), C('♦', 11), C('♦', 6), C('♦', 14),
+      ],
+      legalCards: [C('♥', 13), C('♥', 10), C('♥', 3)],
+      currentTrick,
+      capturedCards: {
+        S: [C('♥', 8), C('♥', 11), C('♥', 6), C('♥', 12)],
+        E: [C('♠', 13), C('♠', 12), C('♦', 11)],
+        N: [],
+        W: [],
+      },
+      litCards: [HEART_A],
+      revealedLights: [{ card: HEART_A, seat: 'S', isAuto: false }],
+      redDoubled: true,
+      teamScores: { A: 0, B: 0 },
+      trickNumber: 4,
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'NOT_LED', '♣': 'LED' },
+      playedCards: currentTrick,
+      handCounts: { S: 10, E: 10, N: 10, W: 10 },
+      leaderSeat: 'S',
+    }));
+    expect(decision.card).toBe(C('♥', 13));
+    expect(decision.reason).not.toContain('P-73');
+  });
+
+  it('allows spending the stopper when keeping it risks the transformer at danger or bankruptcy', () => {
+    const currentTrick = plays([
+      ['S', C('♥', 14)],
+      ['E', C('♠', 5)],
+      ['N', C('♥', 10)],
+    ]);
+    const t4 = (teamScores: { A: number; B: number }) => choosePlayV15(context({
+      seat: 'W',
+      hand: [
+        C('♥', 13), C('♥', 4), C('♥', 3), C('♠', 10), C('♣', 14),
+        C('♠', 8), C('♣', 4), C('♦', 11), C('♦', 6), C('♦', 14),
+      ],
+      legalCards: [C('♥', 13), C('♥', 4), C('♥', 3)],
+      currentTrick,
+      capturedCards: {
+        S: [C('♥', 8), C('♥', 11), C('♥', 6), C('♥', 12)],
+        E: [C('♠', 13), C('♠', 12), C('♦', 11)],
+        N: [],
+        W: [],
+      },
+      litCards: [HEART_A],
+      revealedLights: [{ card: HEART_A, seat: 'S', isAuto: false }],
+      redDoubled: true,
+      teamScores,
+      trickNumber: 4,
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'LED', '♦': 'NOT_LED', '♣': 'LED' },
+      playedCards: currentTrick,
+      handCounts: { S: 10, E: 10, N: 10, W: 10 },
+      leaderSeat: 'S',
+    }));
+    const safe = t4({ A: 0, B: -620 });
+    expect(safe.card).toBe(C('♥', 3));
+    expect(safe.reason).toContain('P-73');
+    for (const teamScores of [{ A: 0, B: -650 }, { A: 0, B: -1050 }]) {
+      const risky = t4(teamScores);
+      expect(risky.card).toBe(C('♥', 13));
+      expect(risky.reason).not.toContain('P-73');
+    }
   });
 
   it('plays the relative middle spade to keep both ends', () => {
@@ -1433,4 +1552,298 @@ describe('V1.5.2 convention and discipline regressions', () => {
     expect(decision.card).toBe(C('♥', 6));
     expect(decision.reason).toContain('连张先出较大一张');
   });
+  it('plays ♠J instead of ♠8 on 1_1_1 trick 1', () => {
+    const hand = [
+      C('♠', 8), C('♣', 13), C('♥', 3), C('♠', 11), C('♣', 12),
+      C('♦', 7), C('♣', 6), C('♠', 13), C('♣', 9), C('♦', 5),
+      C('♥', 12), C('♦', 4), C('♣', 5),
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand,
+      legalCards: [C('♠', 8), C('♠', 11), C('♠', 13)],
+      currentTrick: plays([['S', C('♠', 9)], ['E', C('♠', 10)]]),
+      playedCards: plays([['S', C('♠', 9)], ['E', C('♠', 10)]]),
+      litCards: [SHEEP],
+      revealedLights: [{ card: SHEEP, seat: 'S', isAuto: false }],
+      trickNumber: 1,
+      handCounts: { S: 12, E: 12, N: 13, W: 13 },
+      leaderSeat: 'S',
+    }));
+    expect(decision.card).toBe(C('♠', 11));
+    expect(decision.card).not.toBe(C('♠', 8));
+    expect(decision.reason).toContain('中间张');
+  });
+
+  it('leads a diamond from the upper seat of the opponent-lit sheep on 1_1_1 T2', () => {
+    const t1 = plays([
+      ['S', C('♠', 9)], ['E', C('♠', 10)],
+      ['N', C('♠', 8)], ['W', C('♠', 14)],
+    ]);
+    const hand = [
+      C('♣', 7), C('♥', 6), C('♠', 7), C('♣', 11), C('♦', 10),
+      C('♣', 10), C('♠', 5), C('♥', 13), C('♦', 9), C('♥', 8),
+      C('♦', 3), C('♦', 8),
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'W',
+      hand,
+      legalCards: hand,
+      capturedCards: {
+        S: [],
+        E: [],
+        N: [],
+        W: [C('♠', 9), C('♠', 10), C('♠', 8), C('♠', 14)],
+      },
+      playedCards: t1,
+      litCards: [SHEEP],
+      revealedLights: [{ card: SHEEP, seat: 'S', isAuto: false }],
+      trickNumber: 2,
+      leaderSeat: 'W',
+      handCounts: { S: 12, E: 12, N: 12, W: 12 },
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'NOT_LED' },
+    }));
+    expect(decision.card).toBe(C('♦', 10));
+  });
+
+  it('follows the 1_1_1 club trick with ♣9 and keeps continuing clubs', () => {
+    const t1 = plays([
+      ['S', C('♠', 9)], ['E', C('♠', 10)],
+      ['N', C('♠', 8)], ['W', C('♠', 14)],
+    ]);
+    const t2Current = plays([
+      ['W', C('♣', 7)], ['S', C('♣', 4)], ['E', C('♣', 8)],
+    ]);
+    const followHand = [
+      C('♣', 13), C('♥', 3), C('♠', 11), C('♣', 12), C('♦', 7), C('♣', 6),
+      C('♠', 13), C('♣', 9), C('♦', 5), C('♥', 12), C('♦', 4), C('♣', 5),
+    ];
+    const followDecision = choosePlayV15(context({
+      seat: 'N',
+      hand: followHand,
+      legalCards: [C('♣', 13), C('♣', 12), C('♣', 6), C('♣', 9), C('♣', 5)],
+      currentTrick: t2Current,
+      capturedCards: {
+        S: [],
+        E: [],
+        N: [],
+        W: [C('♠', 9), C('♠', 10), C('♠', 8), C('♠', 14)],
+      },
+      playedCards: [...t1, ...t2Current],
+      litCards: [SHEEP],
+      revealedLights: [{ card: SHEEP, seat: 'S', isAuto: false }],
+      trickNumber: 2,
+      leaderSeat: 'W',
+      handCounts: { S: 11, E: 11, N: 12, W: 11 },
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'NOT_LED' },
+    }));
+    expect(followDecision.card).toBe(C('♣', 9));
+
+    const t2Played = plays([
+      ['W', C('♣', 7)], ['S', C('♣', 4)],
+      ['E', C('♣', 8)], ['N', C('♣', 9)],
+    ]);
+    const leadHand = [
+      C('♥', 3), C('♠', 11), C('♣', 12), C('♦', 7), C('♣', 6), C('♠', 13),
+      C('♣', 13), C('♦', 5), C('♥', 12), C('♦', 4), C('♣', 5),
+    ];
+    const leadDecision = choosePlayV15(context({
+      seat: 'N',
+      hand: leadHand,
+      legalCards: leadHand,
+      capturedCards: {
+        S: [],
+        E: [],
+        N: [C('♣', 7), C('♣', 4), C('♣', 8), C('♣', 9)],
+        W: [C('♠', 9), C('♠', 10), C('♠', 8), C('♠', 14)],
+      },
+      playedCards: [...t1, ...t2Played],
+      litCards: [SHEEP],
+      revealedLights: [{ card: SHEEP, seat: 'S', isAuto: false }],
+      trickNumber: 3,
+      leaderSeat: 'N',
+      handCounts: { S: 11, E: 11, N: 11, W: 11 },
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'LED' },
+    }));
+    expect(cardSuit(leadDecision.card)).toBe('♣');
+    expect(leadDecision.card).not.toBe(C('♥', 3));
+  });
+
+  it('forces ♠Q from the lit-pig holder on 1_1_2 T3', () => {
+    const t1 = plays([
+      ['E', C('♠', 8)], ['N', C('♠', 10)],
+      ['W', C('♠', 13)], ['S', C('♠', 5)],
+    ]);
+    const t2 = plays([
+      ['W', C('♠', 7)], ['S', C('♠', 2)],
+      ['E', C('♠', 11)], ['N', C('♠', 9)],
+    ]);
+    const current = plays([['E', C('♠', 3)]]);
+    const hand = [
+      C('♠', 6), C('♦', 6), C('♣', 4), C('♣', 13), C('♦', 9), C('♥', 11),
+      C('♦', 13), C('♣', 2), C('♥', 10), C('♠', 4), PIG,
+    ];
+    const decision = choosePlayV15(context({
+      seat: 'N',
+      hand,
+      legalCards: [C('♠', 6), C('♠', 4), PIG],
+      currentTrick: current,
+      capturedCards: {
+        S: [],
+        E: [C('♠', 7), C('♠', 2), C('♠', 11), C('♠', 9)],
+        N: [],
+        W: [C('♠', 8), C('♠', 10), C('♠', 13), C('♠', 5)],
+      },
+      playedCards: [...t1, ...t2, ...current],
+      litCards: [PIG],
+      revealedLights: [{ card: PIG, seat: 'N', isAuto: false }],
+      teamScores: { A: -520, B: -200 },
+      dealNumber: 2,
+      trickNumber: 3,
+      leaderSeat: 'E',
+      handCounts: { S: 10, E: 10, N: 11, W: 10 },
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'NOT_LED' },
+    }));
+    expect(decision.card).toBe(PIG);
+    expect(decision.reason).toContain('坚决打♠Q');
+  });
+
+  it('discards ♦10 rather than ♥9 on 1_1_2 T3 South, and keeps non-heart discards in the natural line', () => {
+    const t1 = plays([
+      ['E', C('♠', 8)], ['N', C('♠', 10)],
+      ['W', C('♠', 13)], ['S', C('♠', 5)],
+    ]);
+    const t2 = plays([
+      ['W', C('♠', 7)], ['S', C('♠', 2)],
+      ['E', C('♠', 11)], ['N', C('♠', 9)],
+    ]);
+    const hand = [
+      C('♦', 10), C('♦', 8), C('♣', 9), C('♣', 8), C('♦', 7), C('♥', 9),
+      C('♦', 12), C('♣', 7), C('♥', 6), C('♣', 12), C('♣', 5),
+    ];
+    const makeContext = (current: readonly TrickPlay[]) => context({
+      seat: 'S',
+      hand,
+      legalCards: hand,
+      currentTrick: current,
+      capturedCards: {
+        S: [],
+        E: [C('♠', 7), C('♠', 2), C('♠', 11), C('♠', 9)],
+        N: [],
+        W: [C('♠', 8), C('♠', 10), C('♠', 13), C('♠', 5)],
+      },
+      playedCards: [...t1, ...t2, ...current],
+      litCards: [PIG],
+      revealedLights: [{ card: PIG, seat: 'N', isAuto: false }],
+      teamScores: { A: -520, B: -200 },
+      dealNumber: 2,
+      trickNumber: 3,
+      leaderSeat: 'E',
+      handCounts: { S: 11, E: 10, N: 10, W: 10 },
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'NOT_LED' },
+    });
+    const recorded = makeContext(plays([
+      ['E', C('♠', 3)], ['N', C('♠', 6)], ['W', C('♠', 14)],
+    ]));
+    const recordedDecision = choosePlayV15(recorded);
+    expect(recordedDecision.card).toBe(C('♦', 10));
+    expect(cardSuit(recordedDecision.card)).not.toBe('♥');
+    const heartEval = evaluateCardWithTaskPlan(
+      recorded,
+      C('♥', 9),
+      buildTaskPlan(recorded),
+      false,
+    );
+    expect(heartEval.reasons.join(' ')).toContain('不能把红桃垫给正在收墩的W家助其全红');
+
+    const natural = makeContext(plays([
+      ['E', C('♠', 3)], ['N', PIG], ['W', C('♠', 14)],
+    ]));
+    const naturalDecision = choosePlayV15(natural);
+    expect(cardSuit(naturalDecision.card)).not.toBe('♥');
+    expect(naturalDecision.card).toBe(C('♦', 7));
+  });
+
+  it('follows ♦6 and ♣4 on 1_1_2 T4/T5 instead of burning ♦9/♦K or ♣K', () => {
+    const t1 = plays([
+      ['E', C('♠', 8)], ['N', C('♠', 10)],
+      ['W', C('♠', 13)], ['S', C('♠', 5)],
+    ]);
+    const t2 = plays([
+      ['W', C('♠', 7)], ['S', C('♠', 2)],
+      ['E', C('♠', 11)], ['N', C('♠', 9)],
+    ]);
+    const t3 = plays([
+      ['E', C('♠', 3)], ['N', C('♠', 6)],
+      ['W', C('♠', 14)], ['S', C('♦', 10)],
+    ]);
+    const t4Current = plays([
+      ['W', C('♦', 4)], ['S', C('♦', 8)], ['E', C('♦', 5)],
+    ]);
+    const t4Hand = [
+      C('♦', 6), C('♣', 4), C('♣', 13), C('♦', 9), C('♥', 11), C('♦', 13),
+      C('♣', 2), C('♥', 10), C('♠', 4), PIG,
+    ];
+    const t4 = choosePlayV15(context({
+      seat: 'N',
+      hand: t4Hand,
+      legalCards: [C('♦', 6), C('♦', 9), C('♦', 13)],
+      currentTrick: t4Current,
+      capturedCards: {
+        S: [],
+        E: [C('♠', 7), C('♠', 2), C('♠', 11), C('♠', 9)],
+        N: [],
+        W: [
+          C('♠', 8), C('♠', 10), C('♠', 13), C('♠', 5),
+          C('♠', 3), C('♠', 6), C('♠', 14), C('♦', 10),
+        ],
+      },
+      playedCards: [...t1, ...t2, ...t3, ...t4Current],
+      litCards: [PIG],
+      revealedLights: [{ card: PIG, seat: 'N', isAuto: false }],
+      teamScores: { A: -520, B: -200 },
+      dealNumber: 2,
+      trickNumber: 4,
+      leaderSeat: 'W',
+      handCounts: { S: 9, E: 9, N: 10, W: 9 },
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'NOT_LED', '♦': 'NOT_LED', '♣': 'NOT_LED' },
+    }));
+    expect(t4.card).toBe(C('♦', 6));
+
+    const t4Played = plays([
+      ['W', C('♦', 4)], ['S', C('♦', 8)],
+      ['E', C('♦', 5)], ['N', C('♦', 6)],
+    ]);
+    const t5Current = plays([['S', C('♣', 9)], ['E', C('♣', 11)]]);
+    const t5Hand = [
+      C('♣', 4), C('♣', 13), C('♦', 9), C('♥', 11), C('♦', 13),
+      C('♣', 2), C('♥', 10), C('♠', 4), PIG,
+    ];
+    const t5 = choosePlayV15(context({
+      seat: 'N',
+      hand: t5Hand,
+      legalCards: [C('♣', 4), C('♣', 13), C('♣', 2)],
+      currentTrick: t5Current,
+      capturedCards: {
+        S: [C('♦', 4), C('♦', 8), C('♦', 5), C('♦', 6)],
+        E: [C('♠', 7), C('♠', 2), C('♠', 11), C('♠', 9)],
+        N: [],
+        W: [
+          C('♠', 8), C('♠', 10), C('♠', 13), C('♠', 5),
+          C('♠', 3), C('♠', 6), C('♠', 14), C('♦', 10),
+        ],
+      },
+      playedCards: [...t1, ...t2, ...t3, ...t4Played, ...t5Current],
+      litCards: [PIG],
+      revealedLights: [{ card: PIG, seat: 'N', isAuto: false }],
+      teamScores: { A: -520, B: -200 },
+      dealNumber: 2,
+      trickNumber: 5,
+      leaderSeat: 'S',
+      handCounts: { S: 8, E: 8, N: 9, W: 9 },
+      firstLedSuitStatus: { '♠': 'LED', '♥': 'NOT_LED', '♦': 'LED', '♣': 'NOT_LED' },
+    }));
+    expect(t5.card).toBe(C('♣', 4));
+  });
+
 });
